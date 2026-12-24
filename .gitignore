@@ -1,0 +1,14 @@
+node_modules/
+out/
+dist/
+release/
+bin/
+obj/
+.vs/
+*.user
+*.suo
+.env
+.env.*
+*.log
+Thumbs.db
+.DS_Store

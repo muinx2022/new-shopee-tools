@@ -1,0 +1,560 @@
+import { describe, expect, it, vi } from 'vitest';
+import type {
+  MktFinalizeProgramRunInput,
+  MktGlobalSettingsDto,
+  MktProfileSummaryDto,
+  MktProgramKind,
+  MktProgramPlanDto,
+  MktRecordShopResultInput,
+  MktUpdateFlashSkuProgressInput
+} from '@new-shopee-tools/shared-contracts';
+import {
+  loadMarketingVendorModules,
+  runMarketingFlow,
+  sortProgramsByPriority,
+  type MarketingFlowDeps,
+  type MarketingVendorMessage,
+  type MarketingVendorModules
+} from '../src/main/flows/marketing-flow';
+
+function makeProfile(overrides: Partial<MktProfileSummaryDto> = {}): MktProfileSummaryDto {
+  return {
+    profileId: 10,
+    name: 'MKT Profile A',
+    lane: 'marketing',
+    loginType: 'subaccount',
+    subaccountUser: 'sub_a',
+    proxyUrl: null,
+    notes: null,
+    partitionKey: 'persist:profile-10',
+    shopCount: 2,
+    createdAt: '2026-12-24T00:00:00.000Z',
+    updatedAt: '2026-12-24T00:00:00.000Z',
+    config: {
+      profileId: 10,
+      tuDong: true,
+      soNgay: 180,
+      phanTram: 5,
+      gioBatDau: '09:00',
+      gioKetThuc: '23:00',
+      lanChayCuoi: null,
+      lanThuTuDong: null,
+      cfgUpdatedAt: null,
+      ownerMachine: 'DEV',
+      comboBat: true,
+      comboGioBatDau: '09:00',
+      comboGioKetThuc: '23:00',
+      comboLoai: 3,
+      comboMuaSl: 2,
+      comboGiam: 2000,
+      comboGioiHan: 3,
+      comboLanChayCuoi: null,
+      comboLanThuTuDong: null,
+      flashBat: true,
+      flashLanChayCuoi: null,
+      flashLanThuTuDong: null,
+      flashPhanTramGiam: 5,
+      flashSoLuongThamGia: 10,
+      flashCheDo: 0,
+      chonKm: true,
+      chonCombo: true,
+      chonFlash: true,
+      autoAttemptDay: null,
+      autoAttemptsKm: 0,
+      autoAttemptsCombo: 0,
+      autoAttemptsFlash: 0
+    },
+    ...overrides
+  };
+}
+
+function makeDefaultSettings(overrides: Partial<MktGlobalSettingsDto> = {}): MktGlobalSettingsDto {
+  return {
+    parallelCount: 1,
+    restMinSeconds: 0,
+    restMaxSeconds: 0,
+    autoScheduleEnabled: true,
+    ...overrides
+  };
+}
+
+function makeMockVendor(hooks: {
+  onFlash?: (ctx: { shopTabId: number | null; send: (m: MarketingVendorMessage) => void }, ts: Record<string, unknown>, token: string) => Promise<void>;
+  onKm?: (ctx: { shopTabId: number | null; send: (m: MarketingVendorMessage) => void }, ts: Record<string, unknown>, token: string) => Promise<void>;
+  onCombo?: (ctx: { shopTabId: number | null; send: (m: MarketingVendorMessage) => void }, ts: Record<string, unknown>, token: string) => Promise<void>;
+  onDumpFlash?: (shop?: string) => Promise<void>;
+  onDumpKm?: () => Promise<void>;
+  onDumpCombo?: () => Promise<void>;
+}): MarketingVendorModules {
+  let registeredOnMessage: ((m: MarketingVendorMessage) => void) | null = null;
+  const ctx = {
+    listTabId: null as number | null,
+    shopTabId: null as number | null,
+    lastTabUrls: [] as string[],
+    theHeTabShop: 0,
+    shopPageMap: {} as Record<string, number>,
+    workerShopTabs: {} as Record<string, number>,
+    theHeWorkerTabs: 0
+  };
+  const send = (m: MarketingVendorMessage) => registeredOnMessage?.(m);
+
+  return {
+    core: {
+      ctx,
+      configureMarketingAdapter: (adapterHooks) => {
+        registeredOnMessage = adapterHooks.onMessage;
+      },
+      resetMarketingAdapter: () => {
+        registeredOnMessage = null;
+        ctx.shopTabId = null;
+      }
+    },
+    exec: { pageInstallHelpers: () => undefined },
+    flowChung: {},
+    flowFlash: {
+      doChayFlashSale: async (ts, token) => {
+        if (hooks.onFlash) {
+          await hooks.onFlash({ shopTabId: ctx.shopTabId, send }, ts, token);
+          return;
+        }
+        send({
+          action: 'pageData',
+          kind: 'flashKetQua',
+          token,
+          data: JSON.stringify({ daTao: true, soSanPham: 10, soKhungDaTao: 1, soTaiChe: 0, canhBao: [] })
+        });
+      },
+      doDumpFlashSale: async (shop) => {
+        await hooks.onDumpFlash?.(shop);
+        send({
+          action: 'pageData',
+          kind: 'flashDump',
+          data: JSON.stringify({ ketQua: { daTao: false, soSanPham: 0, canhBao: [] }, buoc: [] })
+        });
+      }
+    },
+    flowKm: {
+      doChayKm: async (ts, token) => {
+        if (hooks.onKm) {
+          await hooks.onKm({ shopTabId: ctx.shopTabId, send }, ts, token);
+          return;
+        }
+        send({
+          action: 'pageData',
+          kind: 'kmKetQua',
+          token,
+          data: JSON.stringify({ daTao: true, soSanPham: 20, canhBao: [] })
+        });
+      },
+      doDumpKm: async () => {
+        await hooks.onDumpKm?.();
+        send({
+          action: 'pageData',
+          kind: 'kmDump',
+          data: JSON.stringify({ ketQua: { daTao: true, soSanPham: 5, canhBao: [] }, buoc: [] })
+        });
+      }
+    },
+    flowCombo: {
+      doChayCombo: async (ts, token) => {
+        if (hooks.onCombo) {
+          await hooks.onCombo({ shopTabId: ctx.shopTabId, send }, ts, token);
+          return;
+        }
+        send({
+          action: 'pageData',
+          kind: 'kmKetQua',
+          token,
+          data: JSON.stringify({ daTao: true, soSanPham: 15, canhBao: [] })
+        });
+      },
+      doDumpCombo: async () => {
+        await hooks.onDumpCombo?.();
+        send({
+          action: 'pageData',
+          kind: 'kmDump',
+          data: JSON.stringify({ ketQua: { daTao: true, soSanPham: 4, canhBao: [] }, buoc: [] })
+        });
+      }
+    }
+  };
+}
+
+describe('marketing vendored modules and pure helpers', () => {
+  it('loads all real vendored marketing ESM modules and exports expected pure functions', async () => {
+    const mods = await loadMarketingVendorModules(true);
+
+    expect(typeof mods.flowKm.doChayKm).toBe('function');
+    expect(typeof mods.flowKm.doDumpKm).toBe('function');
+    expect(typeof mods.flowCombo.doChayCombo).toBe('function');
+    expect(typeof mods.flowCombo.doDumpCombo).toBe('function');
+    expect(typeof mods.flowFlash.doChayFlashSale).toBe('function');
+    expect(typeof mods.flowFlash.doDumpFlashSale).toBe('function');
+
+    const gomCanhBao = mods.flowChung.gomCanhBao as (ds: unknown[], tran?: number) => string[];
+    const docMocNgay = mods.flowChung.docMocNgay as (o: unknown) => { loi: string | null; ngayDayDu: string | null };
+    const cauLoiThamSo = mods.flowChung.cauLoiThamSo as (loi: Record<string, string>, nhan: string) => string | null;
+    const soTrangLonNhat = mods.flowChung.soTrangLonNhat as (coSan: string[]) => number;
+
+    // gomCanhBao
+    const grouped = gomCanhBao([
+      { loai: 'dup', cau: 'cảnh báo 1', gom: 'trùng', chiTiet: 'trang 1' },
+      { loai: 'dup', cau: 'cảnh báo 2', gom: 'trùng', chiTiet: 'trang 2' },
+      { loai: 'solo', cau: 'duy nhất' }
+    ], 10);
+    expect(grouped).toEqual(['2 lần — trùng (trang 1, trang 2)', 'duy nhất']);
+
+    // docMocNgay
+    expect(docMocNgay({ ngayTrongThang: 24, thang: 12, nam: 2026, ngayDayDu: '24-12-2026' }).loi).toBeNull();
+    expect(docMocNgay({ ngayTrongThang: 24, thang: 12, nam: 2026, ngayDayDu: '25-12-2026' }).loi).toContain('KHÔNG khớp');
+
+    // cauLoiThamSo
+    expect(cauLoiThamSo({}, 'KM')).toBeNull();
+    expect(cauLoiThamSo({ phanTram: 'sai' }, 'Combo')).toContain('tham số lượt Combo KHÔNG dùng được');
+
+    // soTrangLonNhat
+    expect(soTrangLonNhat(['1', '2', '…', '24'])).toBe(24);
+    expect(soTrangLonNhat(['…'])).toBe(0);
+
+    // flow-flashsale pure functions
+    const docThamSoFlash = mods.flowFlash.docThamSoFlash as (ts: Record<string, unknown>) => {
+      loi: string | null;
+      cheDo: number;
+      daChayItemIds: string[];
+    };
+    const chonDongTheoSku = mods.flowFlash.chonDongTheoSku as (
+      dsDong: Array<{ chiSo: number; itemId: string | null; disabled: boolean }>,
+      skuByItemId: Record<string, string>,
+      daChaySet: Set<string>,
+      daChonSkuSet: Set<string>,
+      daChonItemSet: Set<string>,
+      gioiHan: number,
+      choPhepDaChay: boolean
+    ) => { chon: Array<{ chiSo: number; itemId: string; skuKey: string }>; soBoQuaTrungSku: number; soUnrunThay: number };
+    const khungChuaDung = mods.flowFlash.khungChuaDung as (
+      dsKhung: Array<{ chiSo: number; value: string; disabled: boolean; nhan: string }>,
+      daDung: string[],
+      rng?: () => number
+    ) => { chiSo: number; value: string | null };
+    const trangChoKhung = mods.flowFlash.trangChoKhung as (soKhungDaTao: number, soTrang: number) => number;
+    const ngayKeTiep = mods.flowFlash.ngayKeTiep as (d: number, m: number, y: number) => { ngay: number; thang: number; nam: number };
+
+    // docThamSoFlash fail-closed
+    expect(docThamSoFlash({ ngay: 25, thang: 12, nam: 2026 }).loi).toContain('%giảm');
+    const okFlash = docThamSoFlash({
+      ngay: 25,
+      thang: 12,
+      nam: 2026,
+      phanTramGiam: 10,
+      soLuongThamGia: 15,
+      cheDo: 1,
+      daChayItemIds: ['1001', 1002, '1001']
+    });
+    expect(okFlash.loi).toBeNull();
+    expect(okFlash.cheDo).toBe(1);
+    expect(okFlash.daChayItemIds).toEqual(['1001', '1002']);
+
+    // chonDongTheoSku deduplicates normalized base SKU
+    const pick = chonDongTheoSku(
+      [
+        { chiSo: 0, itemId: '1', disabled: false },
+        { chiSo: 1, itemId: '2', disabled: false },
+        { chiSo: 2, itemId: '3', disabled: false },
+        { chiSo: 3, itemId: '4', disabled: false }
+      ],
+      { '1': 'N0038-MELXB', '2': 'N0038-ABCDE', '3': 'SP01-XYZAB', '4': '' },
+      new Set(),
+      new Set(),
+      new Set(),
+      10,
+      false
+    );
+    expect(pick.chon.map((x) => x.itemId)).toEqual(['1', '3', '4']);
+    expect(pick.soBoQuaTrungSku).toBe(1);
+    expect(pick.soUnrunThay).toBe(4);
+
+    // khungChuaDung prioritizes 06-22h slots
+    const pickedSlot = khungChuaDung(
+      [
+        { chiSo: 0, value: 'v00', disabled: false, nhan: '00:00 - 02:00' },
+        { chiSo: 1, value: 'v09', disabled: false, nhan: '09:00 - 12:00' },
+        { chiSo: 2, value: 'v12', disabled: false, nhan: '12:00 - 15:00' }
+      ],
+      ['v09'],
+      () => 0
+    );
+    expect(pickedSlot.chiSo).toBe(2);
+    expect(pickedSlot.value).toBe('v12');
+
+    // trangChoKhung wraps around
+    expect([0, 1, 2, 3, 4].map((n) => trangChoKhung(n, 3))).toEqual([1, 2, 3, 1, 2]);
+
+    // ngayKeTiep handles leap year and year rollover
+    expect(ngayKeTiep(28, 2, 2024)).toEqual({ ngay: 29, thang: 2, nam: 2024 });
+    expect(ngayKeTiep(28, 2, 2026)).toEqual({ ngay: 1, thang: 3, nam: 2026 });
+    expect(ngayKeTiep(31, 12, 2026)).toEqual({ ngay: 1, thang: 1, nam: 2027 });
+  });
+});
+
+describe('sortProgramsByPriority', () => {
+  it('orders programs strictly flash -> km -> combo and deduplicates', () => {
+    const ordered = sortProgramsByPriority(['combo', 'km', 'flash', 'km', 'combo'] as MktProgramKind[]);
+    expect(ordered).toEqual(['flash', 'km', 'combo']);
+  });
+});
+
+describe('runMarketingFlow', () => {
+  function createBaseDeps(overrides: Partial<MarketingFlowDeps> = {}) {
+    const recorded: MktRecordShopResultInput[] = [];
+    const finalized: MktFinalizeProgramRunInput[] = [];
+    const skuCommits: MktUpdateFlashSkuProgressInput[] = [];
+    const closedTabs: string[] = [];
+    const attentionTabs: Array<{ tabId: string; reason: 'verify' | 'login' }> = [];
+
+    const deps: MarketingFlowDeps = {
+      sidecar: {
+        mktGetSettings: vi.fn(async () => makeDefaultSettings()),
+        mktListProfiles: vi.fn(async () => [makeProfile()]),
+        mktBuildProgramPlan: vi.fn(async (req): Promise<MktProgramPlanDto> => ({
+          ok: true,
+          error: null,
+          profileId: req.profileId,
+          loai: req.loai,
+          loaiName: req.loai === 2 ? 'Flash Sale' : req.loai === 0 ? 'KM' : 'Combo',
+          dayKey: '2026-12-24',
+          ngayDichFlash: '2026-12-25',
+          hanChotIso: null,
+          moTa: 'Test plan',
+          totalShops: 2,
+          skippedDoneCount: 0,
+          skippedDoneShopKeys: [],
+          flashSoShopTungThay: req.loai === 2 ? 2 : 0,
+          shops: [
+            { shopKey: 's1', shopName: 'Shop 1', shopLogin: 'shop1', shopId: 1001, rowKey: '101', thamSo: { test: 1 } },
+            { shopKey: 's2', shopName: 'Shop 2', shopLogin: 'shop2', shopId: 1002, rowKey: '102', thamSo: { test: 2 } }
+          ]
+        })),
+        mktRecordShopResult: vi.fn(async (entry) => { recorded.push(entry); }),
+        mktUpdateFlashSkuProgress: vi.fn(async (entry) => { skuCommits.push(entry); }),
+        mktFinalizeProgramRun: vi.fn(async (entry) => { finalized.push(entry); })
+      },
+      ensurePickerAndReadShops: vi.fn(async () => ({
+        ok: true,
+        message: 'OK',
+        shops: [
+          { rowKey: '101', shopId: 1001, shopName: 'Shop 1', shopLogin: 'shop1' },
+          { rowKey: '102', shopId: 1002, shopName: 'Shop 2', shopLogin: 'shop2' }
+        ]
+      })),
+      openShopTab: vi.fn(async (_pid, rowKey) => ({ ok: true, tabId: `tab-${rowKey}`, sameTab: false, message: 'OK' })),
+      closeShopTab: vi.fn(async (tabId) => { closedTabs.push(tabId); }),
+      getTabUrl: vi.fn(() => 'https://banhang.shopee.vn/portal/marketing'),
+      execInWebContents: vi.fn(async () => null),
+      ensureDbg: vi.fn(async () => undefined),
+      trustedClick: vi.fn(async () => undefined),
+      dbgSend: vi.fn(async () => ({})),
+      markTabAttention: (tabId, reason) => { attentionTabs.push({ tabId, reason }); },
+      sleep: vi.fn(async () => undefined),
+      ...overrides
+    };
+
+    return { deps, recorded, finalized, skuCommits, closedTabs, attentionTabs };
+  }
+
+  it('executes multiple programs strictly in flash -> km -> combo priority order', async () => {
+    const order: string[] = [];
+    const vendor = makeMockVendor({
+      onFlash: async ({ send }, _ts, token) => {
+        order.push('flash');
+        send({ action: 'pageData', kind: 'flashKetQua', token, data: JSON.stringify({ daTao: true, soSanPham: 10, soKhungDaTao: 1 }) });
+      },
+      onKm: async ({ send }, _ts, token) => {
+        order.push('km');
+        send({ action: 'pageData', kind: 'kmKetQua', token, data: JSON.stringify({ daTao: true, soSanPham: 20 }) });
+      },
+      onCombo: async ({ send }, _ts, token) => {
+        order.push('combo');
+        send({ action: 'pageData', kind: 'kmKetQua', token, data: JSON.stringify({ daTao: true, soSanPham: 15 }) });
+      }
+    });
+
+    const { deps, finalized } = createBaseDeps({ vendorModules: vendor });
+    const status = await runMarketingFlow(
+      { profileIds: [10], programs: ['combo', 'km', 'flash'], manual: true },
+      deps
+    );
+
+    expect(order).toEqual(['flash', 'flash', 'km', 'km', 'combo', 'combo']);
+    expect(finalized.map((f) => f.loai)).toEqual([2, 0, 1]);
+    expect(finalized[0].shops?.map((s) => s.shopKey)).toEqual(['s1', 's2']);
+    expect(finalized[0].ngayDich).toBe('2026-12-25');
+    expect(finalized[0].soShopTungThay).toBe(2);
+    expect(status.ok).toBe(true);
+    expect(status.completedShops).toBe(6);
+  });
+
+  it('stops starting new Flash shops when auto cutoff (22:15) has passed', async () => {
+    const vendor = makeMockVendor({});
+    const { deps, finalized } = createBaseDeps({
+      vendorModules: vendor,
+      now: () => Date.parse('2026-12-24T15:16:00.000Z') // past 22:15+07:00
+    });
+    (deps.sidecar.mktBuildProgramPlan as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      ok: true,
+      error: null,
+      profileId: 10,
+      loai: 2,
+      loaiName: 'Flash Sale',
+      dayKey: '2026-12-24',
+      ngayDichFlash: '2026-12-25',
+      hanChotIso: '2026-12-24T15:15:00.000Z',
+      moTa: 'Flash plan',
+      totalShops: 2,
+      skippedDoneCount: 0,
+      skippedDoneShopKeys: [],
+      flashSoShopTungThay: 2,
+      shops: [
+        { shopKey: 's1', shopName: 'Shop 1', shopLogin: 'shop1', shopId: 1001, rowKey: '101', thamSo: {} },
+        { shopKey: 's2', shopName: 'Shop 2', shopLogin: 'shop2', shopId: 1002, rowKey: '102', thamSo: {} }
+      ]
+    });
+
+    const status = await runMarketingFlow(
+      { profileIds: [10], programs: ['flash'], manual: false },
+      deps
+    );
+
+    expect(deps.openShopTab).not.toHaveBeenCalled();
+    expect(finalized).toHaveLength(1);
+    expect(finalized[0].hetKhung).toBe(true);
+    expect(finalized[0].soShopChuaChay).toBe(2);
+    expect(status.summaryText).toContain('22:15');
+  });
+
+  it('forwards incremental flashSkuTienDo updates before recording final shop result', async () => {
+    const events: string[] = [];
+    const vendor = makeMockVendor({
+      onFlash: async ({ send }, _ts, token) => {
+        send({
+          action: 'pageData',
+          kind: 'flashSkuTienDo',
+          token,
+          data: JSON.stringify({ itemIdsDaChay: ['111', '222'], skuDaResetChuKy: true })
+        });
+        send({
+          action: 'pageData',
+          kind: 'flashKetQua',
+          token,
+          data: JSON.stringify({ daTao: true, soSanPham: 2, soKhungDaTao: 1, itemIdsDaChay: ['111', '222'], skuDaResetChuKy: true })
+        });
+      }
+    });
+
+    const { deps, skuCommits, recorded } = createBaseDeps({ vendorModules: vendor });
+    (deps.sidecar.mktUpdateFlashSkuProgress as ReturnType<typeof vi.fn>).mockImplementation(async (entry) => {
+      events.push('sku');
+      skuCommits.push(entry);
+    });
+    (deps.sidecar.mktRecordShopResult as ReturnType<typeof vi.fn>).mockImplementation(async (entry) => {
+      events.push('record');
+      recorded.push(entry);
+    });
+
+    await runMarketingFlow({ profileIds: [10], programs: ['flash'], manual: true }, deps);
+
+    expect(skuCommits).toHaveLength(2);
+    expect(skuCommits[0]).toMatchObject({
+      profileId: 10,
+      shopKey: 's1',
+      itemIdsDaChay: ['111', '222'],
+      skuDaResetChuKy: true
+    });
+    expect(events).toEqual(['sku', 'record', 'sku', 'record']);
+  });
+
+  it('stops shop loop immediately on captcha and finalizes with captcha: true', async () => {
+    let calls = 0;
+    const vendor = makeMockVendor({
+      onKm: async ({ send }, _ts, token) => {
+        calls++;
+        send({ action: 'captcha', message: 'https://banhang.shopee.vn/verify/traffic/error' });
+        send({
+          action: 'pageData',
+          kind: 'kmKetQua',
+          token,
+          data: JSON.stringify({ daTao: false, soSanPham: 0, captcha: true, buocHong: [{ ten: '1', loi: 'verify' }] })
+        });
+      }
+    });
+
+    const { deps, finalized, attentionTabs } = createBaseDeps({ vendorModules: vendor });
+    const status = await runMarketingFlow(
+      { profileIds: [10], programs: ['km', 'combo'], manual: true },
+      deps
+    );
+
+    expect(calls).toBe(1);
+    expect(status.captcha).toBe(true);
+    expect(status.ok).toBe(false);
+    expect(attentionTabs).toEqual([{ tabId: 'tab-101', reason: 'verify' }]);
+    expect(finalized).toHaveLength(1);
+    expect(finalized[0].captcha).toBe(true);
+    expect(finalized[0].soShopChuaChay).toBe(1);
+  });
+
+  it('skips profile when same subaccountUser is busy in Product Man', async () => {
+    const vendor = makeMockVendor({});
+    const { deps, finalized } = createBaseDeps({
+      vendorModules: vendor,
+      isSubaccountBusyByProductMan: (u) => u === 'sub_a'
+    });
+
+    const status = await runMarketingFlow(
+      { profileIds: [10], programs: ['km'], manual: true },
+      deps
+    );
+
+    expect(deps.ensurePickerAndReadShops).not.toHaveBeenCalled();
+    expect(finalized).toHaveLength(0);
+    expect(status.summaryText).toContain('Xung đột PM: 1 hồ sơ');
+  });
+
+  it('stops cleanly when AbortSignal is aborted', async () => {
+    const controller = new AbortController();
+    const vendor = makeMockVendor({
+      onKm: async ({ send }, _ts, token) => {
+        controller.abort();
+        send({ action: 'pageData', kind: 'kmKetQua', token, data: JSON.stringify({ daTao: true, soSanPham: 10 }) });
+      }
+    });
+
+    const { deps, finalized } = createBaseDeps({ vendorModules: vendor, signal: controller.signal });
+    const status = await runMarketingFlow(
+      { profileIds: [10], programs: ['km'], manual: true },
+      deps
+    );
+
+    expect(deps.openShopTab).toHaveBeenCalledTimes(1);
+    expect(finalized).toHaveLength(1);
+    expect(finalized[0].soShopChuaChay).toBe(1);
+    expect(status.ok).toBe(false);
+    expect(status.summaryText).toContain('Đã dừng theo yêu cầu');
+  });
+
+  it('runs diagnostic dump on only the first shop without recording or finalizing', async () => {
+    const onDumpFlash = vi.fn(async () => undefined);
+    const vendor = makeMockVendor({ onDumpFlash });
+    const { deps, recorded, finalized } = createBaseDeps({ vendorModules: vendor });
+
+    const status = await runMarketingFlow(
+      { profileIds: [10], programs: ['km'], manual: true, diagnosticMode: 'flash' },
+      deps
+    );
+
+    expect(onDumpFlash).toHaveBeenCalledTimes(1);
+    expect(onDumpFlash).toHaveBeenCalledWith('Shop 1');
+    expect(recorded).toHaveLength(0);
+    expect(finalized).toHaveLength(0);
+    expect(status.ok).toBe(true);
+  });
+});

@@ -1,0 +1,569 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { describe, expect, it, vi } from 'vitest';
+import type {
+  BrowserProfileDto,
+  HarvestDownloadVideoInput,
+  HarvestPlanRunResultDto,
+  HarvestSaveItemResultDto,
+  HarvestSettingsDto,
+  HarvestTodoRowDto,
+  MktGlobalSettingsDto,
+  MktProfileSummaryDto,
+  MktProgramPlanDto
+} from '@new-shopee-tools/shared-contracts';
+import { FlowCoordinator } from '../src/main/flow-coordinator';
+import {
+  runHarvestScrapeFlow,
+  type CdpPdpCaptureEvent,
+  type CdpPdpCaptureHandle,
+  type HarvestSidecarApi
+} from '../src/main/flows/harvest-scrape-flow';
+import {
+  runMarketingFlow,
+  type MarketingVendorModules
+} from '../src/main/flows/marketing-flow';
+import { resolveSidecarLaunchTarget } from '../src/main/sidecar-client';
+
+function createDeferred<T = void>() {
+  let resolveFn!: (value: T | PromiseLike<T>) => void;
+  let rejectFn!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolveFn = res;
+    rejectFn = rej;
+  });
+  return { promise, resolve: resolveFn, reject: rejectFn };
+}
+
+function makeMktProfile(id: number, name: string, subaccountUser: string): MktProfileSummaryDto {
+  return {
+    profileId: id,
+    name,
+    lane: 'marketing',
+    loginType: 'subaccount',
+    subaccountUser,
+    proxyUrl: null,
+    notes: null,
+    partitionKey: `persist:profile-${id}`,
+    shopCount: 1,
+    createdAt: '2026-12-24T00:00:00.000Z',
+    updatedAt: '2026-12-24T00:00:00.000Z',
+    config: {
+      profileId: id,
+      tuDong: true,
+      soNgay: 180,
+      phanTram: 5,
+      gioBatDau: '09:00',
+      gioKetThuc: '23:00',
+      lanChayCuoi: null,
+      lanThuTuDong: null,
+      cfgUpdatedAt: null,
+      ownerMachine: 'DEV',
+      comboBat: false,
+      comboGioBatDau: '09:00',
+      comboGioKetThuc: '23:00',
+      comboLoai: 3,
+      comboMuaSl: 2,
+      comboGiam: 2000,
+      comboGioiHan: 3,
+      comboLanChayCuoi: null,
+      comboLanThuTuDong: null,
+      flashBat: false,
+      flashLanChayCuoi: null,
+      flashLanThuTuDong: null,
+      flashPhanTramGiam: 5,
+      flashSoLuongThamGia: 10,
+      flashCheDo: 0,
+      chonKm: true,
+      chonCombo: false,
+      chonFlash: false,
+      autoAttemptDay: null,
+      autoAttemptsKm: 0,
+      autoAttemptsCombo: 0,
+      autoAttemptsFlash: 0
+    }
+  };
+}
+
+describe('FlowCoordinator (Stage 6 multi-lane)', () => {
+  it('allows concurrent orders, marketing, and harvest on distinct profiles', () => {
+    const fc = new FlowCoordinator();
+    const o = fc.tryStart({ lane: 'orders', action: 'orders:startCheck', profileIds: [1] });
+    const m = fc.tryStart({
+      lane: 'marketing',
+      action: 'marketing:run',
+      profileIds: [2],
+      subaccountUsers: ['MKT@shop.vn']
+    });
+    const h = fc.tryStart({ lane: 'harvest', action: 'harvest:run', profileIds: [3] });
+
+    expect(o.ok).toBe(true);
+    expect(m.ok).toBe(true);
+    expect(h.ok).toBe(true);
+    expect(fc.hasAnyRunning()).toBe(true);
+    expect(fc.listActive()).toHaveLength(3);
+  });
+
+  it('blocks duplicate run on the same lane and releases cleanly on finish', () => {
+    const fc = new FlowCoordinator();
+    const first = fc.tryStart({ lane: 'orders', action: 'orders:startCheck', profileIds: [1] });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+
+    const dup = fc.tryStart({ lane: 'orders', action: 'orders:redownloadSlip', profileIds: [2] });
+    expect(dup.ok).toBe(false);
+
+    fc.finish(first.handle);
+    const retry = fc.tryStart({ lane: 'orders', action: 'orders:redownloadSlip', profileIds: [2] });
+    expect(retry.ok).toBe(true);
+  });
+
+  it('blocks same profileId across lanes', () => {
+    const fc = new FlowCoordinator();
+    const first = fc.tryStart({ lane: 'orders', action: 'orders:startCheck', profileIds: [42] });
+    expect(first.ok).toBe(true);
+
+    const conflict = fc.tryStart({ lane: 'harvest', action: 'harvest:run', profileIds: [42] });
+    expect(conflict.ok).toBe(false);
+    expect(conflict.ok ? '' : conflict.message).toContain('#42');
+  });
+
+  it('blocks bidirectional xem <-> marketing subaccount conflict (case-insensitive)', () => {
+    const fc = new FlowCoordinator();
+    const xem = fc.tryStart({
+      lane: 'xem',
+      action: 'productMan:startAutoUpload',
+      profileIds: [10],
+      subaccountUsers: ['  Team.A@Shop.VN ']
+    });
+    expect(xem.ok).toBe(true);
+    expect(fc.isSubaccountBusyInLane('xem', 'team.a@shop.vn')).toBe(true);
+    expect(fc.isSubaccountBusyInOtherLane('marketing', 'TEAM.A@SHOP.VN')).toBe(true);
+
+    const mktConflict = fc.tryStart({
+      lane: 'marketing',
+      action: 'marketing:run',
+      profileIds: [20],
+      subaccountUsers: ['team.a@shop.vn']
+    });
+    expect(mktConflict.ok).toBe(false);
+
+    if (xem.ok) fc.finish(xem.handle);
+
+    const mkt = fc.tryStart({
+      lane: 'marketing',
+      action: 'marketing:run',
+      profileIds: [20],
+      subaccountUsers: ['Team.A@Shop.VN']
+    });
+    expect(mkt.ok).toBe(true);
+    expect(fc.isSubaccountBusyInLane('marketing', 'team.a@shop.vn')).toBe(true);
+
+    const xemConflict = fc.tryStart({
+      lane: 'xem',
+      action: 'productMan:runDeleteLive',
+      profileIds: [10],
+      subaccountUsers: ['team.a@shop.vn']
+    });
+    expect(xemConflict.ok).toBe(false);
+  });
+
+  it('abortProfile only aborts the lane holding that profile and keeps other lanes alive', () => {
+    const fc = new FlowCoordinator();
+    const o = fc.tryStart({ lane: 'orders', action: 'orders:startCheck', profileIds: [1] });
+    const m = fc.tryStart({ lane: 'marketing', action: 'marketing:run', profileIds: [2] });
+    expect(o.ok && m.ok).toBe(true);
+    if (!o.ok || !m.ok) return;
+
+    const aborted = fc.abortProfile(1, 'verify');
+    expect(aborted).toBe(true);
+    expect(o.handle.signal.aborted).toBe(true);
+    expect(fc.getAbortReason(o.handle)).toBe('verify');
+    expect(m.handle.signal.aborted).toBe(false);
+    expect(fc.getAbortReason(m.handle)).toBeNull();
+  });
+});
+
+describe('AsyncLocalStorage parallel Marketing (vendor core.js)', () => {
+  it('runs 2 profiles concurrently with isolated ctx.shopTabId, cookies, tokens, and results', async () => {
+    const coreUrl = pathToFileURL(
+      resolve(__dirname, '../src/main/flows/vendor/marketing/core.js')
+    ).href;
+    const realCore = (await import(/* @vite-ignore */ coreUrl)) as MarketingVendorModules['core'] & {
+      send: (obj: unknown) => void;
+    };
+
+    const p1Entered = createDeferred();
+    const p2Entered = createDeferred();
+    const events: string[] = [];
+    const seenByProfile = new Map<string, {
+      tabBefore: number | null;
+      tabAfter: number | null;
+      cookie: string | null;
+      token: string;
+    }>();
+
+    const vendor: MarketingVendorModules = {
+      core: realCore,
+      exec: { pageInstallHelpers: () => undefined },
+      flowChung: {},
+      flowFlash: {
+        doChayFlashSale: async () => undefined,
+        doDumpFlashSale: async () => undefined
+      },
+      flowCombo: {
+        doChayCombo: async () => undefined,
+        doDumpCombo: async () => undefined
+      },
+      flowKm: {
+        doChayKm: async (ts, token) => {
+          const shopKey = String(ts.shopKey ?? '');
+          const tabBefore = realCore.ctx.shopTabId;
+          events.push(`enter:${shopKey}`);
+
+          if (shopKey === 'shop-1') {
+            p1Entered.resolve();
+            await p2Entered.promise;
+          } else {
+            p2Entered.resolve();
+            await p1Entered.promise;
+          }
+
+          const cookieRes = await (globalThis as unknown as {
+            chrome: { cookies: { get: (d: { name: string }) => Promise<{ value: string } | null> } };
+          }).chrome.cookies.get({ name: 'SPC_CDS' });
+          const tabAfter = realCore.ctx.shopTabId;
+          seenByProfile.set(shopKey, {
+            tabBefore,
+            tabAfter,
+            cookie: cookieRes?.value ?? null,
+            token
+          });
+          events.push(`exit:${shopKey}`);
+
+          realCore.send({
+            action: 'pageData',
+            kind: 'kmKetQua',
+            token,
+            data: JSON.stringify({
+              daTao: true,
+              soSanPham: shopKey === 'shop-1' ? 11 : 22,
+              canhBao: []
+            })
+          });
+        },
+        doDumpKm: async () => undefined
+      }
+    };
+
+    const p1 = makeMktProfile(101, 'Profile 1', 'sub1@shop.vn');
+    const p2 = makeMktProfile(102, 'Profile 2', 'sub2@shop.vn');
+    const recordedResults: Array<{ profileId: number; shopKey: string; soSanPham: number }> = [];
+    const settings: MktGlobalSettingsDto = {
+      parallelCount: 2,
+      restMinSeconds: 0,
+      restMaxSeconds: 0,
+      autoScheduleEnabled: false
+    };
+
+    const res = await runMarketingFlow(
+      { profileIds: [101, 102], programs: ['km'], manual: true },
+      {
+        vendorModules: vendor,
+        sidecar: {
+          mktGetSettings: vi.fn(async () => settings),
+          mktListProfiles: vi.fn(async () => [p1, p2]),
+          mktBuildProgramPlan: vi.fn(async (input): Promise<MktProgramPlanDto> => {
+            const idx = input.profileId === 101 ? 1 : 2;
+            return {
+              ok: true,
+              error: null,
+              profileId: input.profileId,
+              loai: 0,
+              loaiName: 'KM của Shop',
+              dayKey: '2026-12-24',
+              ngayDichFlash: null,
+              hanChotIso: null,
+              moTa: 'Test KM plan',
+              totalShops: 1,
+              skippedDoneCount: 0,
+              skippedDoneShopKeys: [],
+              flashSoShopTungThay: 0,
+              shops: [
+                {
+                  rowKey: `rk-${idx}`,
+                  shopKey: `shop-${idx}`,
+                  shopId: 1000 + idx,
+                  shopName: `Shop ${idx}`,
+                  shopLogin: `shop${idx}`,
+                  thamSo: { shopKey: `shop-${idx}` }
+                }
+              ]
+            };
+          }),
+          mktRecordShopResult: vi.fn(async (input) => {
+            recordedResults.push({
+              profileId: input.profileId,
+              shopKey: input.shopKey,
+              soSanPham: input.soSanPham
+            });
+            return { ok: true };
+          }),
+          mktUpdateFlashSkuProgress: vi.fn(async () => ({ ok: true })),
+          mktFinalizeProgramRun: vi.fn(async () => ({ ok: true }))
+        },
+        ensurePickerAndReadShops: vi.fn(async (profile) => ({
+          ok: true,
+          message: 'ok',
+          shops: [
+            {
+              rowKey: `rk-${profile.profileId === 101 ? 1 : 2}`,
+              shopId: profile.profileId === 101 ? 1001 : 1002,
+              shopName: profile.name,
+              shopLogin: `shop${profile.profileId}`
+            }
+          ]
+        })),
+        openShopTab: vi.fn(async (profileId) => ({
+          ok: true,
+          tabId: `tab-${profileId}`,
+          sameTab: false,
+          message: 'ok'
+        })),
+        closeShopTab: vi.fn(async () => undefined),
+        getTabUrl: (tabId) => `https://banhang.shopee.vn/${tabId}`,
+        execInWebContents: vi.fn(async () => null),
+        ensureDbg: vi.fn(async () => undefined),
+        trustedClick: vi.fn(async () => undefined),
+        dbgSend: vi.fn(async () => ({})),
+        getCookie: vi.fn(async (profileId) => `cookie-for-${profileId}`),
+        sleep: async () => undefined
+      }
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.completedShops).toBe(2);
+    // Both entered before either exited -> genuine overlapping concurrency
+    expect(events.slice(0, 2).sort()).toEqual(['enter:shop-1', 'enter:shop-2']);
+
+    const s1 = seenByProfile.get('shop-1')!;
+    const s2 = seenByProfile.get('shop-2')!;
+    expect(s1.tabBefore).not.toBeNull();
+    expect(s2.tabBefore).not.toBeNull();
+    expect(s1.tabBefore).not.toBe(s2.tabBefore);
+    expect(s1.tabAfter).toBe(s1.tabBefore);
+    expect(s2.tabAfter).toBe(s2.tabBefore);
+    expect(s1.cookie).toBe('cookie-for-101');
+    expect(s2.cookie).toBe('cookie-for-102');
+    expect(s1.token).not.toBe(s2.token);
+
+    expect(recordedResults).toEqual(
+      expect.arrayContaining([
+        { profileId: 101, shopKey: 'shop-1', soSanPham: 11 },
+        { profileId: 102, shopKey: 'shop-2', soSanPham: 22 }
+      ])
+    );
+    expect((globalThis as Record<string, unknown>).chrome).toBeUndefined();
+  });
+});
+
+describe('Harvest video download routing', () => {
+  it('calls harvestDownloadVideo for video tasks and NOT fetchImageInTab', async () => {
+    const profile: BrowserProfileDto = {
+      id: 7,
+      name: 'Harvest #7',
+      lane: 'harvest',
+      loginType: 'direct',
+      subaccountUser: null,
+      proxyUrl: null,
+      notes: null,
+      partitionKey: 'persist:harvest-7',
+      shopCount: 0,
+      createdAt: '2026-12-24T00:00:00Z',
+      updatedAt: '2026-12-24T00:00:00Z'
+    };
+    const settings: HarvestSettingsDto = {
+      workbookPath: 'C:\\data\\products.xlsx',
+      maxAgeDays: 7,
+      rowsPerAccount: 10,
+      restMinSeconds: 0,
+      restMaxSeconds: 0,
+      uncheckedSheetKeys: [],
+      sheetRanges: {},
+      autoSaveMedia: true,
+      pushSourceImagesToHub: false,
+      localImagesDir: 'C:\\data\\images',
+      localVideosDir: 'C:\\data\\videos'
+    };
+    const row: HarvestTodoRowDto = {
+      sheetKey: 'Sheet1',
+      sheet: 'Sheet1',
+      rowNumber: 1,
+      excelRowNumber: 2,
+      link: 'https://shopee.vn/sp-i.1001.555',
+      itemKey: '1001_555',
+      expectedItemId: 555,
+      expectedShopId: 1001
+    };
+    const plan: HarvestPlanRunResultDto = {
+      runId: 'run-vid',
+      workbookPath: settings.workbookPath,
+      maxAgeDays: 7,
+      hubWarning: null,
+      totalTodo: 1,
+      todoRows: [row],
+      sheets: [
+        {
+          sheetKey: 'Sheet1',
+          sheet: 'Sheet1',
+          fromRow: 1,
+          toRow: 1,
+          totalDataRows: 1,
+          doneRows: 0,
+          todoRows: 1,
+          skippedRows: 0,
+          linkColumnName: 'Link',
+          warning: null,
+          checked: true
+        }
+      ]
+    };
+    const videoCalls: HarvestDownloadVideoInput[] = [];
+    const fetchImageInTab = vi.fn(async () => ({
+      ok: true as const,
+      base64: 'AAAA',
+      contentType: 'image/jpeg',
+      size: 3
+    }));
+    const captures: CdpPdpCaptureEvent[] = [];
+    const sidecar: HarvestSidecarApi = {
+      harvestGetSettings: vi.fn(async () => settings),
+      harvestPlanRun: vi.fn(async () => plan),
+      harvestSaveItem: vi.fn(async (): Promise<HarvestSaveItemResultDto> => ({
+        ok: true,
+        rejected: false,
+        reason: null,
+        itemId: 555,
+        shopId: 1001,
+        name: 'Video Product',
+        queuedOutbox: false,
+        mediaTasks: [
+          {
+            itemId: 555,
+            imageId: 'vid-abc-123',
+            baseName: '555_video',
+            kind: 'video',
+            url: 'https://down-aka-vn.vod.susercontent.com/api/v4/11110105/mms/vid-abc-123.mp4',
+            needLocalSave: true,
+            needHubUpload: false,
+            durationSec: 18
+          }
+        ]
+      })),
+      harvestRecordFailure: vi.fn(async () => ({ recorded: true, keys: [] })),
+      harvestSaveFetchedMedia: vi.fn(async () => ({
+        ok: true,
+        savedLocal: false,
+        skippedLocal: false,
+        localPath: null,
+        uploadedHub: false,
+        hubExisted: false,
+        error: null
+      })),
+      harvestDownloadVideo: vi.fn(async (input) => {
+        videoCalls.push(input);
+        return {
+          ok: true,
+          savedLocal: true,
+          skippedLocal: false,
+          localPath: 'C:\\data\\videos\\555.mp4',
+          bytes: 2048,
+          error: null
+        };
+      }),
+      harvestFlushOutbox: vi.fn(async () => ({
+        drained: true,
+        pending: 0,
+        failed: 0,
+        lastError: null
+      }))
+    };
+
+    const res = await runHarvestScrapeFlow(
+      { profileIds: [7] },
+      {
+        sidecar,
+        listProfiles: async () => [profile],
+        openTabForProfile: async () => ({ tabId: 'tab-h7' }),
+        navigateTab: async (_tabId, url) => {
+          captures.push({
+            url: `${url}?/api/v4/pdp/get_pc`,
+            status: 200,
+            body: JSON.stringify({
+              error: 0,
+              data: { item: { item_id: 555, shop_id: 1001, title: 'Video Product' } }
+            }),
+            receivedAtMs: Date.now()
+          });
+        },
+        reloadTab: async () => undefined,
+        getTabUrl: async () => row.link,
+        attachCapture: async (): Promise<CdpPdpCaptureHandle> => ({
+          getCaptures: () => captures,
+          clear: () => { captures.length = 0; },
+          dispose: () => undefined
+        }),
+        fetchImageInTab,
+        markTabAttention: () => undefined,
+        sleep: async () => undefined,
+        pdpWaitMs: 500,
+        pdpPollMs: 10
+      }
+    );
+
+    expect(res.ok).toBe(true);
+    expect(fetchImageInTab).not.toHaveBeenCalled();
+    expect(videoCalls).toEqual([
+      {
+        itemId: 555,
+        videoUrl: 'https://down-aka-vn.vod.susercontent.com/api/v4/11110105/mms/vid-abc-123.mp4',
+        shopeeVideoId: 'vid-abc-123',
+        durationSec: 18
+      }
+    ]);
+  });
+});
+
+describe('resolveSidecarLaunchTarget packaged resourcesPath', () => {
+  it('prefers packaged sidecar exe and dll under resourcesPath before dev builds', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'nst-sidecar-res-'));
+    const prevEnv = process.env.SHOPEE_SIDECAR_PATH;
+    delete process.env.SHOPEE_SIDECAR_PATH;
+    try {
+      const sidecarDir = join(tempDir, 'sidecar');
+      mkdirSync(sidecarDir, { recursive: true });
+      const exePath = join(sidecarDir, 'Shopee.Sidecar.exe');
+      const dllPath = join(sidecarDir, 'Shopee.Sidecar.dll');
+
+      writeFileSync(dllPath, 'dll');
+      const dllTarget = resolveSidecarLaunchTarget({ resourcesPath: tempDir });
+      expect(dllTarget.command).toBe('dotnet');
+      expect(dllTarget.resolvedPath).toBe(resolve(dllPath));
+
+      writeFileSync(exePath, 'exe');
+      const exeTarget = resolveSidecarLaunchTarget({ resourcesPath: tempDir });
+      expect(exeTarget.command).toBe(resolve(exePath));
+      expect(exeTarget.args).toEqual([]);
+      expect(exeTarget.resolvedPath).toBe(resolve(exePath));
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.SHOPEE_SIDECAR_PATH;
+      } else {
+        process.env.SHOPEE_SIDECAR_PATH = prevEnv;
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});

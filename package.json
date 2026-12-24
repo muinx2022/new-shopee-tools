@@ -1,0 +1,21 @@
+{
+  "name": "new-shopee-tools",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@9.15.4",
+  "scripts": {
+    "dev": "pnpm --filter @new-shopee-tools/shared-contracts build && pnpm --filter @new-shopee-tools/browser-shell dev",
+    "build": "pnpm --filter @new-shopee-tools/shared-contracts build && pnpm --filter @new-shopee-tools/browser-shell build",
+    "typecheck": "pnpm --filter @new-shopee-tools/shared-contracts build && pnpm -r typecheck",
+    "test": "pnpm --filter @new-shopee-tools/shared-contracts build && pnpm -r test",
+    "smoke": "pnpm --filter @new-shopee-tools/browser-shell smoke",
+    "package:dir": "pnpm --filter @new-shopee-tools/browser-shell build && pnpm --filter @new-shopee-tools/browser-shell package:dir",
+    "shortcut": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/create-desktop-shortcut.ps1"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "electron",
+      "esbuild"
+    ]
+  }
+}

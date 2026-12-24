@@ -1,0 +1,16 @@
+appId: com.newshopeetools.browser
+productName: New Shopee Tools
+directories:
+  output: release
+files:
+  - out/**/*
+  - package.json
+extraResources:
+  - from: ../../sidecar/Shopee.Sidecar/bin/Release/net8.0
+    to: sidecar
+    filter:
+      - "**/*"
+win:
+  icon: ../../assets/new-shopee-tools.ico
+  target:
+    - dir
