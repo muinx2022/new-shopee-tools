@@ -184,6 +184,131 @@ describe('FlowCoordinator (Stage 6 multi-lane)', () => {
     expect(m.handle.signal.aborted).toBe(false);
     expect(fc.getAbortReason(m.handle)).toBeNull();
   });
+
+  it('allows all 6 slots concurrently on distinct profiles and subaccounts and exposes active snapshot helpers', () => {
+    const fc = new FlowCoordinator();
+    const o = fc.tryStart({ lane: 'orders', action: 'orders:startCheck', profileIds: [6], subaccountUsers: ['s6@shop.vn'] });
+    const m = fc.tryStart({ lane: 'marketing', action: 'marketing:run', profileIds: [2], subaccountUsers: ['s2@shop.vn'] });
+    const h = fc.tryStart({ lane: 'harvest', action: 'harvest:run', profileIds: [5] });
+    const x = fc.tryStart({ lane: 'xem', action: 'flows:syncSelectedShops', profileIds: [1], subaccountUsers: ['s1@shop.vn'] });
+    const u = fc.tryStart({ lane: 'xem_upload', action: 'productMan:startAutoUpload', profileIds: [4], subaccountUsers: ['s4@shop.vn'] });
+    const v = fc.tryStart({ lane: 'xem_video', action: 'productMan:startAttachVideo', profileIds: [3], subaccountUsers: ['s3@shop.vn'] });
+
+    expect(o.ok && m.ok && h.ok && x.ok && u.ok && v.ok).toBe(true);
+    expect(fc.listActive()).toHaveLength(6);
+    expect(fc.getActiveSlots().sort()).toEqual([
+      'harvest',
+      'marketing',
+      'orders',
+      'xem',
+      'xem_upload',
+      'xem_video'
+    ]);
+    expect(fc.getActiveProfileIds()).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(fc.getActionForProfile(1)).toBe('flows:syncSelectedShops');
+    expect(fc.getActionForProfile(4)).toBe('productMan:startAutoUpload');
+    expect(fc.getActionForProfile(3)).toBe('productMan:startAttachVideo');
+    expect(fc.getActionForProfile(999)).toBeNull();
+  });
+
+  it('blocks xem_upload <-> xem_video on same profileId or subaccountUser (case-insensitive) and allows distinct ones', () => {
+    const fc = new FlowCoordinator();
+    const u = fc.tryStart({
+      lane: 'xem_upload',
+      action: 'productMan:startAutoUpload',
+      profileIds: [11],
+      subaccountUsers: ['  Team.Upload@Shop.VN ']
+    });
+    expect(u.ok).toBe(true);
+
+    const sameProfile = fc.tryStart({
+      lane: 'xem_video',
+      action: 'productMan:startAttachVideo',
+      profileIds: [11],
+      subaccountUsers: ['other@shop.vn']
+    });
+    expect(sameProfile.ok).toBe(false);
+
+    const sameSub = fc.tryStart({
+      lane: 'xem_video',
+      action: 'productMan:startAttachVideo',
+      profileIds: [12],
+      subaccountUsers: ['team.upload@shop.vn']
+    });
+    expect(sameSub.ok).toBe(false);
+
+    const distinct = fc.tryStart({
+      lane: 'xem_video',
+      action: 'productMan:startAttachVideo',
+      profileIds: [12],
+      subaccountUsers: ['team.video@shop.vn']
+    });
+    expect(distinct.ok).toBe(true);
+    expect(fc.isSubaccountBusyInSlots(['xem', 'xem_upload', 'xem_video'], 'TEAM.UPLOAD@SHOP.VN')).toBe(true);
+    expect(fc.isSubaccountBusyInSlots(['xem', 'xem_upload', 'xem_video'], 'TEAM.VIDEO@SHOP.VN')).toBe(true);
+    expect(fc.isSubaccountBusyInSlots(['xem', 'xem_upload', 'xem_video'], 'nobody@shop.vn')).toBe(false);
+  });
+
+  it('allows orders + marketing on same subaccountUser with distinct profiles while blocking xem/xem_upload/xem_video <-> marketing', () => {
+    const fc = new FlowCoordinator();
+    const o = fc.tryStart({
+      lane: 'orders',
+      action: 'orders:startCheck',
+      profileIds: [101],
+      subaccountUsers: ['shared@shop.vn']
+    });
+    const m = fc.tryStart({
+      lane: 'marketing',
+      action: 'marketing:run',
+      profileIds: [102],
+      subaccountUsers: ['SHARED@SHOP.VN']
+    });
+    expect(o.ok).toBe(true);
+    expect(m.ok).toBe(true);
+
+    expect(
+      fc.tryStart({ lane: 'xem', action: 'flows:readShopList', profileIds: [103], subaccountUsers: ['shared@shop.vn'] }).ok
+    ).toBe(false);
+    expect(
+      fc.tryStart({ lane: 'xem_upload', action: 'productMan:startAutoUpload', profileIds: [104], subaccountUsers: ['shared@shop.vn'] }).ok
+    ).toBe(false);
+    expect(
+      fc.tryStart({ lane: 'xem_video', action: 'productMan:startAttachVideo', profileIds: [105], subaccountUsers: ['shared@shop.vn'] }).ok
+    ).toBe(false);
+
+    if (m.ok) fc.finish(m.handle);
+
+    const v = fc.tryStart({
+      lane: 'xem_video',
+      action: 'productMan:startAttachVideo',
+      profileIds: [105],
+      subaccountUsers: ['shared@shop.vn']
+    });
+    expect(v.ok).toBe(true);
+    expect(
+      fc.tryStart({ lane: 'marketing', action: 'marketing:run', profileIds: [102], subaccountUsers: ['SHARED@SHOP.VN'] }).ok
+    ).toBe(false);
+  });
+
+  it('abortLane(xem_video) only aborts xem_video and leaves all other 5 slots running', () => {
+    const fc = new FlowCoordinator();
+    const o = fc.tryStart({ lane: 'orders', action: 'orders:startCheck', profileIds: [1] });
+    const m = fc.tryStart({ lane: 'marketing', action: 'marketing:run', profileIds: [2] });
+    const h = fc.tryStart({ lane: 'harvest', action: 'harvest:run', profileIds: [3] });
+    const x = fc.tryStart({ lane: 'xem', action: 'flows:readShopList', profileIds: [4] });
+    const u = fc.tryStart({ lane: 'xem_upload', action: 'productMan:startAutoUpload', profileIds: [5] });
+    const v = fc.tryStart({ lane: 'xem_video', action: 'productMan:startAttachVideo', profileIds: [6] });
+    expect(o.ok && m.ok && h.ok && x.ok && u.ok && v.ok).toBe(true);
+    if (!o.ok || !m.ok || !h.ok || !x.ok || !u.ok || !v.ok) return;
+
+    expect(fc.abortLane('xem_video')).toBe(true);
+    expect(v.handle.signal.aborted).toBe(true);
+    expect(u.handle.signal.aborted).toBe(false);
+    expect(x.handle.signal.aborted).toBe(false);
+    expect(o.handle.signal.aborted).toBe(false);
+    expect(m.handle.signal.aborted).toBe(false);
+    expect(h.handle.signal.aborted).toBe(false);
+  });
 });
 
 describe('AsyncLocalStorage parallel Marketing (vendor core.js)', () => {

@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import type { ProfileLane } from '@new-shopee-tools/shared-contracts';
+import type { FlowSlot } from '@new-shopee-tools/shared-contracts';
+
+const SELLER_SUBACCOUNT_SLOTS: ReadonlySet<FlowSlot> = new Set<FlowSlot>([
+  'xem',
+  'xem_upload',
+  'xem_video',
+  'marketing'
+]);
 
 export function normalizeSubaccountUser(user: string | null | undefined): string | null {
   const cleaned = (user ?? '').trim().toLowerCase();
@@ -8,7 +15,7 @@ export function normalizeSubaccountUser(user: string | null | undefined): string
 
 export interface FlowRunHandle {
   readonly id: string;
-  readonly lane: ProfileLane;
+  readonly lane: FlowSlot;
   readonly action: string;
   readonly signal: AbortSignal;
   readonly profileIds: ReadonlySet<number>;
@@ -16,7 +23,7 @@ export interface FlowRunHandle {
 }
 
 export interface FlowStartOptions {
-  lane: ProfileLane;
+  lane: FlowSlot;
   action: string;
   profileIds?: Iterable<number>;
   subaccountUsers?: Iterable<string | null | undefined>;
@@ -33,18 +40,18 @@ interface ActiveLaneEntry {
 }
 
 export class FlowCoordinator {
-  private readonly activeByLane = new Map<ProfileLane, ActiveLaneEntry>();
+  private readonly activeByLane = new Map<FlowSlot, ActiveLaneEntry>();
 
-  isLaneBusy(lane: ProfileLane): boolean {
-    return this.activeByLane.has(lane);
+  isLaneBusy(slot: FlowSlot): boolean {
+    return this.activeByLane.has(slot);
   }
 
-  getLaneAction(lane: ProfileLane): string | null {
-    return this.activeByLane.get(lane)?.handle.action ?? null;
+  getLaneAction(slot: FlowSlot): string | null {
+    return this.activeByLane.get(slot)?.handle.action ?? null;
   }
 
-  laneHoldsProfile(lane: ProfileLane, profileId: number): boolean {
-    return this.activeByLane.get(lane)?.handle.profileIds.has(profileId) ?? false;
+  laneHoldsProfile(slot: FlowSlot, profileId: number): boolean {
+    return this.activeByLane.get(slot)?.handle.profileIds.has(profileId) ?? false;
   }
 
   isProfileBusy(profileId: number): boolean {
@@ -54,20 +61,57 @@ export class FlowCoordinator {
     return false;
   }
 
-  isSubaccountBusyInLane(lane: ProfileLane, subaccountUser: string | null | undefined): boolean {
-    const normalized = normalizeSubaccountUser(subaccountUser);
-    if (!normalized) return false;
-    return this.activeByLane.get(lane)?.handle.subaccountUsers.has(normalized) ?? false;
+  getActiveProfileIds(): number[] {
+    const ids = new Set<number>();
+    for (const entry of this.activeByLane.values()) {
+      for (const pid of entry.handle.profileIds) {
+        ids.add(pid);
+      }
+    }
+    return [...ids].sort((a, b) => a - b);
   }
 
-  isSubaccountBusyInOtherLane(
-    myLane: ProfileLane,
+  getActiveSlots(): FlowSlot[] {
+    return [...this.activeByLane.keys()];
+  }
+
+  getActionForProfile(profileId: number): string | null {
+    for (const entry of this.activeByLane.values()) {
+      if (entry.handle.profileIds.has(profileId)) {
+        return entry.handle.action;
+      }
+    }
+    return null;
+  }
+
+  isSubaccountBusyInLane(slot: FlowSlot, subaccountUser: string | null | undefined): boolean {
+    const normalized = normalizeSubaccountUser(subaccountUser);
+    if (!normalized) return false;
+    return this.activeByLane.get(slot)?.handle.subaccountUsers.has(normalized) ?? false;
+  }
+
+  isSubaccountBusyInSlots(
+    slots: Iterable<FlowSlot>,
     subaccountUser: string | null | undefined
   ): boolean {
     const normalized = normalizeSubaccountUser(subaccountUser);
     if (!normalized) return false;
-    for (const [lane, entry] of this.activeByLane.entries()) {
-      if (lane === myLane) continue;
+    for (const slot of slots) {
+      if (this.activeByLane.get(slot)?.handle.subaccountUsers.has(normalized)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  isSubaccountBusyInOtherLane(
+    mySlot: FlowSlot,
+    subaccountUser: string | null | undefined
+  ): boolean {
+    const normalized = normalizeSubaccountUser(subaccountUser);
+    if (!normalized) return false;
+    for (const [slot, entry] of this.activeByLane.entries()) {
+      if (slot === mySlot) continue;
       if (entry.handle.subaccountUsers.has(normalized)) return true;
     }
     return false;
@@ -110,9 +154,9 @@ export class FlowCoordinator {
       }
     }
 
-    const checksSubaccountConflict = opts.lane === 'xem' || opts.lane === 'marketing';
+    const checksSubaccountConflict = SELLER_SUBACCOUNT_SLOTS.has(opts.lane);
     for (const [otherLane, entry] of this.activeByLane.entries()) {
-      if (!checksSubaccountConflict && otherLane !== 'xem' && otherLane !== 'marketing') {
+      if (!checksSubaccountConflict || !SELLER_SUBACCOUNT_SLOTS.has(otherLane)) {
         continue;
       }
       for (const sub of subaccountUsers) {
@@ -145,8 +189,8 @@ export class FlowCoordinator {
     }
   }
 
-  abortLane(lane: ProfileLane, reason?: 'verify' | 'login'): boolean {
-    const entry = this.activeByLane.get(lane);
+  abortLane(slot: FlowSlot, reason?: 'verify' | 'login'): boolean {
+    const entry = this.activeByLane.get(slot);
     if (!entry) return false;
     if (reason) entry.abortReason = reason;
     if (!entry.abort.signal.aborted) {
@@ -204,7 +248,7 @@ export class FlowCoordinator {
   }
 
   listActive(): Array<{
-    lane: ProfileLane;
+    lane: FlowSlot;
     action: string;
     profileIds: number[];
     subaccountUsers: string[];

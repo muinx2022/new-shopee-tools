@@ -8,7 +8,8 @@ import type { OrdersSubTabKey } from './types';
 interface OrdersPanelProps {
   profiles: BrowserProfileDto[];
   selectedProfile: BrowserProfileDto | null;
-  flowRunning: boolean;
+  flowRunning?: boolean;
+  busyProfileIds?: number[];
   sidecarConnected: boolean;
   onError: (msg: string | null) => void;
 }
@@ -23,6 +24,7 @@ export function OrdersPanel({
   profiles,
   selectedProfile,
   flowRunning,
+  busyProfileIds,
   sidecarConnected,
   onError
 }: OrdersPanelProps): React.ReactElement {
@@ -67,6 +69,7 @@ export function OrdersPanel({
             profiles={profiles}
             selectedProfile={selectedProfile}
             flowRunning={flowRunning}
+            busyProfileIds={busyProfileIds}
             sidecarConnected={sidecarConnected}
             onDataUpdated={handleDataUpdated}
             onError={onError}

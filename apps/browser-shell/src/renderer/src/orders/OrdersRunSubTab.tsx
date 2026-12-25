@@ -18,7 +18,8 @@ import {
 interface OrdersRunSubTabProps {
   profiles: BrowserProfileDto[];
   selectedProfile: BrowserProfileDto | null;
-  flowRunning: boolean;
+  flowRunning?: boolean;
+  busyProfileIds?: number[];
   sidecarConnected: boolean;
   onDataUpdated: () => void;
   onError: (msg: string | null) => void;
@@ -49,7 +50,7 @@ function shopLabel(shop: DiscoveredShopDto): string {
 export function OrdersRunSubTab({
   profiles,
   selectedProfile,
-  flowRunning,
+  busyProfileIds,
   sidecarConnected,
   onDataUpdated,
   onError
@@ -497,10 +498,13 @@ export function OrdersRunSubTab({
     prepareOrders && (!pickupProvince.trim() || !invoiceDir.trim());
 
   const isBusy = starting || status.running;
+  const activeProfileBusyElsewhere = Boolean(
+    activeProfile && !status.running && (busyProfileIds?.includes(activeProfile.id) ?? false)
+  );
   const startDisabled =
     !sidecarConnected ||
-    flowRunning ||
     isBusy ||
+    activeProfileBusyElsewhere ||
     !activeProfile ||
     selectedRowKeys.size === 0;
 
@@ -543,7 +547,7 @@ export function OrdersRunSubTab({
   };
 
   const handleStartCheck = async () => {
-    if (!activeProfile || selectedRowKeys.size === 0 || isBusy || flowRunning) return;
+    if (!activeProfile || selectedRowKeys.size === 0 || isBusy || activeProfileBusyElsewhere) return;
 
     const clampedMaxFinals = clampInt(maxFinals, 30, 1, 100);
     const clampedMaxPages = clampInt(maxPages, 10, 1, 50);
@@ -1749,9 +1753,9 @@ export function OrdersRunSubTab({
           </button>
         </div>
 
-        {flowRunning && !isBusy && (
+        {activeProfileBusyElsewhere && !isBusy && (
           <div className="muted">
-            Đang có một luồng khác chạy trên trình duyệt — chờ xong hoặc dừng luồng đó trước khi chạy Check đơn.
+            Hồ sơ này đang bận ở một luồng khác trên trình duyệt — chờ xong hoặc dừng luồng đó trước khi chạy Check đơn.
           </div>
         )}
       </section>

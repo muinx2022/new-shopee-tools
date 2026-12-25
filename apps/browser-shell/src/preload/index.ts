@@ -193,7 +193,7 @@ const api: ShopeeShellApi = {
       rowKeys: string[],
       options?: { pushToHub?: boolean; includeExtraLists?: boolean; delayMs?: number }
     ) => ipcRenderer.invoke('flows:syncSelectedShops', profileId, rowKeys, options),
-    stopActiveFlow: () => ipcRenderer.invoke('flows:stopActiveFlow'),
+    stopActiveFlow: (slot) => ipcRenderer.invoke('flows:stopActiveFlow', slot),
     getProgress: () => ipcRenderer.invoke('flows:getProgress')
   },
   orders: {

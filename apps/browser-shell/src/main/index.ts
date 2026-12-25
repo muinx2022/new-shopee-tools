@@ -54,7 +54,7 @@ import type {
   PmStartExportInput,
   SaveHubConfigInput,
   SaveProfileInput,
-  ProfileLane,
+  FlowSlot,
   ViewportBounds
 } from '@new-shopee-tools/shared-contracts';
 import { applyShopeeChromiumFlags, buildCleanChromeUserAgent } from './chromium-flags';
@@ -152,11 +152,19 @@ const flowCoordinator = new FlowCoordinator();
 let suppressLoginAttentionCount = 0;
 const autoSsoCoordinator = new SubaccountAutoSsoCoordinator();
 let loginHandlerRegistered = false;
-let currentProgress: FlowProgressState = {
+let xemProgressBase: Omit<FlowProgressState, 'activeSlots' | 'busyProfileIds'> = {
   running: false,
   action: null,
   message: 'Sẵn sàng'
 };
+function buildFullProgress(): FlowProgressState {
+  return {
+    ...xemProgressBase,
+    activeSlots: flowCoordinator.getActiveSlots(),
+    busyProfileIds: flowCoordinator.getActiveProfileIds()
+  };
+}
+let currentProgress: FlowProgressState = buildFullProgress();
 let autoUploadStatus: PmAutoUploadRunStatusDto = createIdleAutoUploadStatus();
 let attachVideoStatus: PmAttachVideoRunStatusDto = createIdleAttachVideoStatus();
 let ordersCheckStatus: OrdersCheckRunStatusDto = createIdleOrdersCheckStatus();
@@ -186,7 +194,7 @@ let pmAutoDeleteStatus: PmAutoDeleteWorkerStatusDto = {
 };
 
 function isSubaccountBusyByProductMan(subaccountUser: string | null): boolean {
-  return flowCoordinator.isSubaccountBusyInLane('xem', subaccountUser);
+  return flowCoordinator.isSubaccountBusyInSlots(['xem', 'xem_upload', 'xem_video'], subaccountUser);
 }
 
 function setOrdersAutoLoopStatus(next: OrdersAutoLoopStatusDto): void {
@@ -276,45 +284,15 @@ function emitLog(level: LogLevel, source: string, message: string): void {
   sendToRenderer('event:log', entry);
 }
 
+function broadcastCoordinatorSnapshot(): void {
+  currentProgress = buildFullProgress();
+  sendToRenderer('event:progress', currentProgress);
+}
+
 function setProgress(state: FlowProgressState): void {
-  currentProgress = state;
-  if (
-    state.running &&
-    autoUploadStatus.running &&
-    String(autoUploadStatus.runId ?? '').startsWith('boot-') &&
-    state.message
-  ) {
-    autoUploadStatus = {
-      ...autoUploadStatus,
-      phaseText: state.message,
-      message: state.message
-    };
-  }
-  if (
-    state.running &&
-    attachVideoStatus.running &&
-    String(attachVideoStatus.runId ?? '').startsWith('boot-') &&
-    state.message
-  ) {
-    attachVideoStatus = {
-      ...attachVideoStatus,
-      phaseText: state.message,
-      message: state.message
-    };
-  }
-  if (
-    state.running &&
-    ordersCheckStatus.running &&
-    String(ordersCheckStatus.runId ?? '').startsWith('boot-') &&
-    state.message
-  ) {
-    ordersCheckStatus = {
-      ...ordersCheckStatus,
-      phaseText: state.message,
-      message: state.message
-    };
-  }
-  sendToRenderer('event:progress', state);
+  const { activeSlots: _activeSlots, busyProfileIds: _busyProfileIds, ...base } = state;
+  xemProgressBase = base;
+  broadcastCoordinatorSnapshot();
 }
 
 function emitMktLog(level: LogLevel, source: string, message: string): void {
@@ -495,56 +473,56 @@ async function fetchCdnImageInWebContents(
   };
 }
 
-function stopLaneFlowCore(lane: ProfileLane | 'all', source: string, logMessage: string): boolean {
-  if (lane === 'all' || lane === 'xem') {
+function stopLaneFlowCore(slot: FlowSlot | 'all', source: string, logMessage: string): boolean {
+  if (slot === 'all' || slot === 'xem') {
     autoSsoCoordinator.clearAllPending();
   }
   let stoppedAny = false;
-  if (lane === 'all') {
+  if (slot === 'all') {
     stoppedAny = flowCoordinator.hasAnyRunning();
     flowCoordinator.abortAll();
   } else {
-    stoppedAny = flowCoordinator.abortLane(lane);
+    stoppedAny = flowCoordinator.abortLane(slot);
   }
   if (stoppedAny) {
     emitLog('warn', source, logMessage);
   }
-  if ((lane === 'all' || lane === 'xem') && autoUploadStatus.running) {
+  if ((slot === 'all' || slot === 'xem_upload') && autoUploadStatus.running) {
     autoUploadStatus = {
       ...autoUploadStatus,
       phaseText: 'Đang dừng Auto Upload...',
       message: 'Đang dừng Auto Upload...'
     };
   }
-  if ((lane === 'all' || lane === 'xem') && attachVideoStatus.running) {
+  if ((slot === 'all' || slot === 'xem_video') && attachVideoStatus.running) {
     attachVideoStatus = {
       ...attachVideoStatus,
       phaseText: 'Đang dừng Gắn video...',
       message: 'Đang dừng Gắn video...'
     };
   }
-  if ((lane === 'all' || lane === 'orders') && ordersCheckStatus.running) {
+  if ((slot === 'all' || slot === 'orders') && ordersCheckStatus.running) {
     ordersCheckStatus = {
       ...ordersCheckStatus,
       phaseText: 'Đang dừng kiểm tra đơn hàng...',
       message: 'Đang dừng kiểm tra đơn hàng...'
     };
   }
-  if ((lane === 'all' || lane === 'marketing') && mktRunStatus.running) {
+  if ((slot === 'all' || slot === 'marketing') && mktRunStatus.running) {
     setMktRunStatus({
       ...mktRunStatus,
       phaseText: 'Đang dừng Marketing...',
       message: 'Đang dừng Marketing...'
     });
   }
-  if ((lane === 'all' || lane === 'harvest') && harvestRunStatus.running) {
+  if ((slot === 'all' || slot === 'harvest') && harvestRunStatus.running) {
     setHarvestRunStatus({
       ...harvestRunStatus,
       phaseText: 'Đang dừng Harvest...',
       message: 'Đang dừng Harvest...'
     });
   }
-  if (lane === 'all' || lane === 'xem') {
+  if (slot === 'all' || slot === 'xem_upload') {
     void sidecarClient?.pmCancelAutoUploadSession().catch(() => undefined);
   }
   return stoppedAny;
@@ -608,7 +586,7 @@ function buildExportDefaultFilename(shopName: string, filterLabel: string, now =
 }
 
 async function runExclusiveFlow<T extends FlowActionResult>(
-  lane: ProfileLane,
+  slot: FlowSlot,
   action: string,
   runner: (signal: AbortSignal, getAbortReason: () => 'verify' | 'login' | null) => Promise<T>,
   profileIds?: number | readonly number[] | null
@@ -621,7 +599,7 @@ async function runExclusiveFlow<T extends FlowActionResult>(
   const subaccountUsers = await resolveProfileSubaccounts(normalizedProfileIds);
 
   const started = flowCoordinator.tryStart({
-    lane,
+    lane: slot,
     action,
     profileIds: normalizedProfileIds,
     subaccountUsers
@@ -635,33 +613,22 @@ async function runExclusiveFlow<T extends FlowActionResult>(
 
   const handle = started.handle;
   const getAbortReason = () => flowCoordinator.getAbortReason(handle);
-  setProgress({ running: true, action, message: `Đang chạy ${action}...` });
+  if (slot === 'xem') {
+    setProgress({ running: true, action, message: `Đang chạy ${action}...` });
+  } else {
+    broadcastCoordinatorSnapshot();
+  }
 
-  const settleProgress = (needsHuman: boolean | undefined, message: string) => {
-    const remaining = flowCoordinator.listActive().filter((entry) => entry.lane !== lane);
-    if (remaining.length === 0) {
-      setProgress({
-        running: false,
-        action: null,
-        needsHuman,
-        message
-      });
-    } else {
-      setProgress({
-        running: true,
-        action: remaining[0].action,
-        needsHuman,
-        message
-      });
-    }
-  };
+  let pendingXemSettle: FlowProgressState | null = null;
 
   try {
     const result = await runner(handle.signal, getAbortReason);
     const reason = getAbortReason();
     if (reason && !result.needsHuman) {
       const msg = formatHumanAbortMessage(reason);
-      settleProgress(true, msg);
+      if (slot === 'xem') {
+        pendingXemSettle = { running: false, action: null, needsHuman: true, message: msg };
+      }
       return {
         ...result,
         ok: false,
@@ -669,21 +636,37 @@ async function runExclusiveFlow<T extends FlowActionResult>(
         message: msg
       };
     }
-    settleProgress(result.needsHuman, result.message);
+    if (slot === 'xem') {
+      pendingXemSettle = {
+        running: false,
+        action: null,
+        needsHuman: result.needsHuman,
+        message: result.message
+      };
+    }
     return result;
   } catch (err) {
     const reason = getAbortReason();
     if (reason) {
       const msg = formatHumanAbortMessage(reason);
-      settleProgress(true, msg);
+      if (slot === 'xem') {
+        pendingXemSettle = { running: false, action: null, needsHuman: true, message: msg };
+      }
       return { ok: false, needsHuman: true, message: msg } as T;
     }
     const msg = err instanceof Error ? err.message : String(err);
     emitLog('error', action, msg);
-    settleProgress(undefined, msg);
+    if (slot === 'xem') {
+      pendingXemSettle = { running: false, action: null, needsHuman: undefined, message: msg };
+    }
     return { ok: false, message: msg } as T;
   } finally {
     flowCoordinator.finish(handle);
+    if (slot === 'xem' && pendingXemSettle) {
+      setProgress(pendingXemSettle);
+    } else {
+      broadcastCoordinatorSnapshot();
+    }
   }
 }
 
@@ -975,11 +958,13 @@ function registerIpcHandlers(): void {
     },
     withLoginAttentionSuppressed,
     readShopList: (profile, pickerTabId, signal) => {
-      setProgress({
-        running: true,
-        action: 'openPortalShop',
-        message: `[${profile.name}] Đã vào /portal/shop — đang tự động đọc danh sách shop...`
-      });
+      if (flowCoordinator.isLaneBusy('xem')) {
+        setProgress({
+          running: true,
+          action: 'openPortalShop',
+          message: `[${profile.name}] Đã vào /portal/shop — đang tự động đọc danh sách shop...`
+        });
+      }
       return readShopListFromPicker(flowDeps(), profile, pickerTabId, signal);
     },
     onLog: emitLog
@@ -1016,7 +1001,7 @@ function registerIpcHandlers(): void {
     if (allowFastPath) {
       const existingPicker = tabManager!.findPickerTab(profile.id);
       if (existingPicker && !existingPicker.state.attentionRequired) {
-        tabManager!.activateTab(existingPicker.state.id);
+        tabManager!.activateTab(existingPicker.state.id, { force: true });
         tabManager!.closeSubaccountAndLoginTabs(profile.id, existingPicker.state.id);
         autoSsoCoordinator.clearPending(profile.id);
         return { ...existingPicker.state };
@@ -1024,7 +1009,7 @@ function registerIpcHandlers(): void {
     }
 
     const flowRes = await runExclusiveFlow(
-      profile.lane,
+      'xem',
       'openPortalShop',
       async (signal) => {
         const res = await openAndOptionallyReadShopList(profile, createShopListEntryIo(), {
@@ -1087,7 +1072,9 @@ function registerIpcHandlers(): void {
     return tabManager!.openTab(profile, parsed.toString(), { activate: true });
   });
   ipcMain.handle('browser:listTabs', () => tabManager!.listTabs());
-  ipcMain.handle('browser:activateTab', (_e, tabId: string) => tabManager!.activateTab(tabId));
+  ipcMain.handle('browser:activateTab', (_e, tabId: string) =>
+    tabManager!.activateTab(tabId, { force: true })
+  );
   ipcMain.handle('browser:closeTab', (_e, tabId: string) => {
     const closingTab = tabManager!.getTab(tabId);
     const closingProfileId = closingTab?.profile.id ?? null;
@@ -1110,9 +1097,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle('browser:setViewportBounds', (_e, bounds: ViewportBounds) => tabManager!.setViewportBounds(bounds));
   ipcMain.handle('browser:setOverlayVisible', (_e, visible: boolean) => tabManager!.setOverlayVisible(visible));
 
-  ipcMain.handle('flows:stopActiveFlow', () => {
-    const targetLane = flowCoordinator.isLaneBusy('xem') ? 'xem' : 'all';
-    stopLaneFlowCore(targetLane, 'flow', 'Đang yêu cầu dừng luồng hiện tại...');
+  ipcMain.handle('flows:stopActiveFlow', (_e, slot?: FlowSlot | 'all') => {
+    stopLaneFlowCore(slot ?? 'xem', 'flow', 'Đang yêu cầu dừng luồng hiện tại...');
   });
   ipcMain.handle('flows:getProgress', () => currentProgress);
 
@@ -1580,7 +1566,7 @@ function registerIpcHandlers(): void {
     'productMan:startAutoUpload',
     async (_e, input: PmAutoUploadRunInput): Promise<PmAutoUploadRunStatusDto> => {
       const res = await runExclusiveFlow<PmAutoUploadRunStatusDto>(
-        'xem',
+        'xem_upload',
         'productMan:startAutoUpload',
         async (signal, getAbortReason) => {
           const bootRunId = `boot-${randomUUID()}`;
@@ -1640,14 +1626,6 @@ function registerIpcHandlers(): void {
                 openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, signal),
                 onStatusChange: (next) => {
                   autoUploadStatus = next;
-                  setProgress({
-                    running: next.running,
-                    action: next.running ? 'productMan:startAutoUpload' : null,
-                    message: next.phaseText,
-                    currentIndex: next.currentShopIndex || undefined,
-                    total: next.totalShops || undefined,
-                    needsHuman: next.needsHuman
-                  });
                 },
                 onLog: emitLog,
                 onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
@@ -1683,7 +1661,7 @@ function registerIpcHandlers(): void {
 
       // Nếu runExclusiveFlow từ chối vì đang có luồng khác hoặc không trả về snapshot đầy đủ
       if (!Array.isArray((res as Partial<PmAutoUploadRunStatusDto>).shops)) {
-        if (!flowCoordinator.isLaneBusy('xem') && String(autoUploadStatus.runId ?? '').startsWith('boot-')) {
+        if (!flowCoordinator.isLaneBusy('xem_upload') && String(autoUploadStatus.runId ?? '').startsWith('boot-')) {
           autoUploadStatus = {
             ...autoUploadStatus,
             ok: false,
@@ -1707,7 +1685,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('productMan:getAutoUploadStatus', () => autoUploadStatus);
 
   ipcMain.handle('productMan:stopAutoUpload', () => {
-    stopLaneFlowCore('xem', 'auto-upload', 'Đang yêu cầu dừng luồng Auto Upload...');
+    stopLaneFlowCore('xem_upload', 'auto-upload', 'Đang yêu cầu dừng luồng Auto Upload...');
   });
 
   // Product Man M4 IPC handlers (Attach Video)
@@ -1737,7 +1715,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('productMan:getAttachVideoStatus', () => attachVideoStatus);
 
   ipcMain.handle('productMan:stopAttachVideo', () => {
-    stopLaneFlowCore('xem', 'attach-video', 'Đang yêu cầu dừng luồng Gắn video...');
+    stopLaneFlowCore('xem_video', 'attach-video', 'Đang yêu cầu dừng luồng Gắn video...');
   });
 
   ipcMain.handle('productMan:getAutoDeleteWorkerStatus', () => pmAutoDeleteStatus);
@@ -1754,7 +1732,7 @@ function registerIpcHandlers(): void {
     'productMan:startAttachVideo',
     async (_e, input: PmAttachVideoRunInput): Promise<PmAttachVideoRunStatusDto> => {
       const res = await runExclusiveFlow<PmAttachVideoRunStatusDto>(
-        'xem',
+        'xem_video',
         'productMan:startAttachVideo',
         async (signal, getAbortReason) => {
           const bootRunId = `boot-${randomUUID()}`;
@@ -1818,14 +1796,6 @@ function registerIpcHandlers(): void {
                 openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, signal),
                 onStatusChange: (next) => {
                   attachVideoStatus = next;
-                  setProgress({
-                    running: next.running,
-                    action: next.running ? 'productMan:startAttachVideo' : null,
-                    message: next.phaseText,
-                    currentIndex: next.currentShopIndex || undefined,
-                    total: next.totalShops || undefined,
-                    needsHuman: next.needsHuman
-                  });
                 },
                 onLog: emitLog,
                 onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
@@ -1860,7 +1830,7 @@ function registerIpcHandlers(): void {
       );
 
       if (!Array.isArray((res as Partial<PmAttachVideoRunStatusDto>).shops)) {
-        if (!flowCoordinator.isLaneBusy('xem') && String(attachVideoStatus.runId ?? '').startsWith('boot-')) {
+        if (!flowCoordinator.isLaneBusy('xem_video') && String(attachVideoStatus.runId ?? '').startsWith('boot-')) {
           attachVideoStatus = {
             ...attachVideoStatus,
             ok: false,
@@ -2465,14 +2435,6 @@ async function startOrdersCheckInternal(
           openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, signal),
           onStatusChange: (next) => {
             ordersCheckStatus = next;
-            setProgress({
-              running: next.running,
-              action: next.running ? 'orders:startCheck' : null,
-              message: next.phaseText,
-              currentShop: next.currentShopName ?? undefined,
-              currentIndex: next.currentShopIndex || undefined,
-              total: next.totalShops || undefined
-            });
           },
           onLog: emitLog,
           signal
@@ -2588,14 +2550,6 @@ async function startHarvestRunInternal(input: HarvestRunInput): Promise<HarvestR
           },
           onStatusChange: (next) => {
             setHarvestRunStatus(next);
-            setProgress({
-              running: next.running,
-              action: next.running ? 'harvest:run' : null,
-              message: next.phaseText,
-              currentIndex: next.processed || undefined,
-              total: next.totalTodo || undefined,
-              needsHuman: next.blockedByVerify || undefined
-            });
           },
           onLog: emitHarvestLog,
           signal
@@ -2642,6 +2596,25 @@ async function startHarvestRunInternal(input: HarvestRunInput): Promise<HarvestR
 const pickerTabByProfile = new Map<number, string>();
 
 async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStatusDto> {
+  let lockProfileIds: readonly number[] = input.profileIds;
+  if (input.profileIds.length > 1 && sidecarClient?.getStatus().connected) {
+    try {
+      const profiles = await sidecarClient.listProfiles();
+      const byId = new Map(profiles.map((p) => [p.id, p]));
+      const eligibleProfileIds = input.profileIds.filter((pid) => {
+        if (flowCoordinator.isProfileBusy(pid)) return false;
+        const sub = byId.get(pid)?.subaccountUser ?? null;
+        if (sub && isSubaccountBusyByProductMan(sub)) return false;
+        return true;
+      });
+      if (eligibleProfileIds.length > 0 && eligibleProfileIds.length < input.profileIds.length) {
+        lockProfileIds = eligibleProfileIds;
+      }
+    } catch {
+      // Fallback to full profileIds
+    }
+  }
+
   const res = await runExclusiveFlow<FlowActionResult & MktRunStatusDto>(
     'marketing',
     'marketing:run',
@@ -2790,15 +2763,6 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
           isSubaccountBusyByProductMan,
           onStatusChange: (next) => {
             setMktRunStatus(next);
-            setProgress({
-              running: next.running,
-              action: next.running ? 'marketing:run' : null,
-              message: next.phaseText,
-              currentShop: next.currentShop ?? undefined,
-              currentIndex: next.currentShopIndex || undefined,
-              total: next.totalShops || undefined,
-              needsHuman: next.captcha || undefined
-            });
           },
           onLog: emitMktLog,
           signal
@@ -2836,7 +2800,7 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
         pickerTabByProfile.clear();
       }
     },
-    input.profileIds
+    lockProfileIds
   );
 
   if (typeof (res as Partial<MktRunStatusDto>).running !== 'boolean') {
@@ -3009,7 +2973,7 @@ async function handleOrdersHubCommand(cmd: {
       }
       const mktProfile = await getProfileById(cmd.marketingProfileId);
       const sub = mktProfile.subaccountUser || cmd.login || null;
-      if (sub && flowCoordinator.isSubaccountBusyInLane('xem', sub)) {
+      if (sub && isSubaccountBusyByProductMan(sub)) {
         await ack('failed', `Subaccount "${sub}" đang bận ở Product Man.`);
         return;
       }
@@ -3195,14 +3159,20 @@ async function runPmAutoDeleteTick(): Promise<void> {
       );
       if (!shopMatch) continue;
       const profile = xemProfiles.get(shopMatch.profileId)!;
+      if (flowCoordinator.isProfileBusy(profile.id)) {
+        continue;
+      }
       if (
         profile.subaccountUser &&
-        flowCoordinator.isSubaccountBusyInLane('marketing', profile.subaccountUser)
+        flowCoordinator.isSubaccountBusyInSlots(
+          ['marketing', 'xem_upload', 'xem_video'],
+          profile.subaccountUser
+        )
       ) {
         emitLog(
           'info',
           'pm-autodelete',
-          `Tạm hoãn xoá shop #${req.shopId}: subaccount "${profile.subaccountUser}" đang bận ở Marketing.`
+          `Tạm hoãn xoá shop #${req.shopId}: subaccount "${profile.subaccountUser}" đang bận ở luồng khác.`
         );
         continue;
       }
@@ -3309,8 +3279,9 @@ async function createMainWindow(): Promise<void> {
     onTabsChanged: (payload) => sendToRenderer('event:tabsChanged', payload),
     onLog: emitLog,
     onAttention: (tab, attention) => {
+      const profileAction = flowCoordinator.getActionForProfile(tab.profileId);
       const isSsoFlow =
-        currentProgress.action === 'gotoSellerCentre' || currentProgress.action === 'openPortalShop';
+        profileAction === 'gotoSellerCentre' || profileAction === 'openPortalShop';
       if (attention === 'login' && (suppressLoginAttentionCount > 0 || isSsoFlow)) {
         // Để luồng SSO tự chờ trang ổn định và xác nhận xem có bị đẩy về login thật hay không
         return;
@@ -3319,14 +3290,17 @@ async function createMainWindow(): Promise<void> {
         // Harvest tự xoay hồ sơ khi mất đăng nhập hoặc tạm dừng có kiểm soát khi gặp /verify
         return;
       }
+      const wasXem = flowCoordinator.laneHoldsProfile('xem', tab.profileId);
       const aborted = flowCoordinator.abortProfile(tab.profileId, attention);
-      if (aborted || !flowCoordinator.hasAnyRunning()) {
+      if (wasXem || (!flowCoordinator.hasAnyRunning() && !aborted)) {
         setProgress({
-          running: flowCoordinator.hasAnyRunning(),
-          action: flowCoordinator.listActive()[0]?.action ?? null,
+          running: false,
+          action: null,
           needsHuman: true,
           message: formatHumanAbortMessage(attention)
         });
+      } else {
+        broadcastCoordinatorSnapshot();
       }
     },
     onSubaccountSettled: (tab) => {
@@ -3345,7 +3319,7 @@ async function createMainWindow(): Promise<void> {
           triggerSsoToShopList: async (pid, tid) => {
             const profile = await getProfileById(pid);
             return runExclusiveFlow(
-              profile.lane,
+              'xem',
               'openPortalShop',
               async (signal) => {
                 const ssoRes = await withLoginAttentionSuppressed(() =>

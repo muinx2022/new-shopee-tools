@@ -92,6 +92,8 @@ export function SyncDeleteSubTab({
   onError
 }: SyncDeleteSubTabProps): React.ReactElement {
   const api = window.shopeeApp;
+  const xemOrProfileBusy =
+    progress.running || Boolean(progress.busyProfileIds?.includes(selectedProfile.id));
 
   // Data source: Local SQLite snapshot vs Hub
   const [dataSource, setDataSource] = useState<PmDataSource>('local');
@@ -1177,7 +1179,7 @@ export function SyncDeleteSubTab({
           <button
             type="button"
             className="btn btn-xs btn-success"
-            disabled={progress.running || selectedRowKeys.size === 0}
+            disabled={xemOrProfileBusy || selectedRowKeys.size === 0}
             onClick={() =>
               setPendingDraftConfirm({ action: 'publish', rowKeys: [...selectedRowKeys] })
             }
@@ -1187,7 +1189,7 @@ export function SyncDeleteSubTab({
           <button
             type="button"
             className="btn btn-xs btn-danger"
-            disabled={progress.running || selectedRowKeys.size === 0}
+            disabled={xemOrProfileBusy || selectedRowKeys.size === 0}
             onClick={() =>
               setPendingDraftConfirm({ action: 'delete', rowKeys: [...selectedRowKeys] })
             }
@@ -1240,7 +1242,7 @@ export function SyncDeleteSubTab({
                 className={`btn btn-xs ${
                   pendingDraftConfirm.action === 'delete' ? 'btn-danger' : 'btn-success'
                 }`}
-                disabled={progress.running}
+                disabled={xemOrProfileBusy}
                 onClick={() => void handleConfirmDraftAction()}
               >
                 {pendingDraftConfirm.action === 'delete'
@@ -1402,7 +1404,7 @@ export function SyncDeleteSubTab({
                         <button
                           type="button"
                           className="btn btn-xs"
-                          disabled={!hasLocal || progress.running}
+                          disabled={!hasLocal || xemOrProfileBusy}
                           title={!hasLocal ? 'Shop chưa có trên acc này' : 'Mở shop'}
                           onClick={() =>
                             hasLocal &&
@@ -1416,7 +1418,7 @@ export function SyncDeleteSubTab({
                         <button
                           type="button"
                           className="btn btn-xs btn-primary"
-                          disabled={!hasLocal || progress.running}
+                          disabled={!hasLocal || xemOrProfileBusy}
                           title={!hasLocal ? 'Shop chưa có trên acc này' : 'Đồng bộ SP chỉ-đọc'}
                           onClick={() =>
                             hasLocal &&
@@ -1433,7 +1435,7 @@ export function SyncDeleteSubTab({
                         <button
                           type="button"
                           className="btn btn-xs btn-success"
-                          disabled={!hasLocal || progress.running}
+                          disabled={!hasLocal || xemOrProfileBusy}
                           title="Hiển thị bản nháp"
                           onClick={() =>
                             hasLocal &&
@@ -1445,7 +1447,7 @@ export function SyncDeleteSubTab({
                         <button
                           type="button"
                           className="btn btn-xs btn-danger"
-                          disabled={!hasLocal || progress.running}
+                          disabled={!hasLocal || xemOrProfileBusy}
                           title="Xoá bản nháp"
                           onClick={() =>
                             hasLocal &&
@@ -1487,7 +1489,7 @@ export function SyncDeleteSubTab({
                 type="button"
                 className="btn btn-xs"
                 onClick={handleOpenSellerCentreShop}
-                disabled={progress.running}
+                disabled={xemOrProfileBusy}
               >
                 Mở trên Seller Centre
               </button>
@@ -1799,7 +1801,7 @@ export function SyncDeleteSubTab({
                   <button
                     type="button"
                     className="btn btn-xs btn-danger"
-                    disabled={deleteActionBusy || progress.running || Boolean(deleteRequestBlockedReason)}
+                    disabled={deleteActionBusy || xemOrProfileBusy || Boolean(deleteRequestBlockedReason)}
                     title={deleteRequestBlockedReason ?? 'Tạo yêu cầu xoá SP đang bán trên Hub'}
                     onClick={() => {
                       setTypedDeleteCount('');
@@ -1952,7 +1954,7 @@ export function SyncDeleteSubTab({
                           <button
                             type="button"
                             className="btn btn-xs btn-danger"
-                            disabled={deleteActionBusy || progress.running || !activeRowKey}
+                            disabled={deleteActionBusy || xemOrProfileBusy || !activeRowKey}
                             title={
                               !activeRowKey
                                 ? 'Shop chưa có trong acc này — hãy đọc DS shop trước.'
@@ -1976,7 +1978,7 @@ export function SyncDeleteSubTab({
                           <button
                             type="button"
                             className="btn btn-xs"
-                            disabled={deleteActionBusy || progress.running}
+                            disabled={deleteActionBusy || xemOrProfileBusy}
                             onClick={() => void handleCancelDeleteRequest()}
                           >
                             Huỷ yêu cầu
@@ -1987,7 +1989,7 @@ export function SyncDeleteSubTab({
                         <button
                           type="button"
                           className="btn btn-xs btn-primary"
-                          disabled={deleteActionBusy || progress.running || !activeRowKey}
+                          disabled={deleteActionBusy || xemOrProfileBusy || !activeRowKey}
                           title={
                             !activeRowKey
                               ? 'Shop chưa có trong acc này — hãy đọc DS shop trước.'

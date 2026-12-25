@@ -1,4 +1,5 @@
 export type ProfileLane = 'xem' | 'orders' | 'marketing' | 'harvest';
+export type FlowSlot = ProfileLane | 'xem_upload' | 'xem_video';
 export type LoginType = 'subaccount' | 'direct';
 export type TabAttention = 'verify' | 'login' | null;
 export type TabRole = 'general' | 'picker' | 'shop';
@@ -203,6 +204,8 @@ export interface FlowProgressState {
   currentIndex?: number;
   total?: number;
   needsHuman?: boolean;
+  activeSlots?: FlowSlot[];
+  busyProfileIds?: number[];
 }
 
 export interface ViewportBounds {
@@ -2476,7 +2479,7 @@ export interface ShopeeShellApi {
       rowKeys: string[],
       options?: { pushToHub?: boolean; includeExtraLists?: boolean; delayMs?: number }
     ) => Promise<FlowActionResult>;
-    stopActiveFlow: () => Promise<void>;
+    stopActiveFlow: (slot?: FlowSlot | 'all') => Promise<void>;
     getProgress: () => Promise<FlowProgressState>;
   };
   orders: {

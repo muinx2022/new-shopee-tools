@@ -208,6 +208,12 @@ export function App(): React.ReactElement {
     () => profiles.find((p) => p.id === selectedProfileId) ?? null,
     [profiles, selectedProfileId]
   );
+  const busyProfileIdSet = useMemo(
+    () => new Set(progress.busyProfileIds ?? []),
+    [progress.busyProfileIds]
+  );
+  const selectedProfileBusy = Boolean(selectedProfile && busyProfileIdSet.has(selectedProfile.id));
+  const xemUiBusy = progress.running || selectedProfileBusy;
 
   const filteredShops = useMemo(() => {
     const q = shopSearch.trim().toLowerCase();
@@ -839,7 +845,7 @@ export function App(): React.ReactElement {
                     type="button"
                     className="btn btn-shopee"
                     title="Mở Subaccount, vào thẳng danh sách shop (/portal/shop) và tự động đọc danh sách shop"
-                    disabled={!selectedProfile || progress.running}
+                    disabled={!selectedProfile || xemUiBusy}
                     onClick={() =>
                       selectedProfile &&
                       void runUiAction('Mở Subaccount', () => api.browser.openSubaccount(selectedProfile.id))
@@ -851,7 +857,7 @@ export function App(): React.ReactElement {
                     type="button"
                     className="btn"
                     title="Mở thẳng danh sách shop (/portal/shop)"
-                    disabled={!selectedProfile || progress.running}
+                    disabled={!selectedProfile || xemUiBusy}
                     onClick={() =>
                       selectedProfile &&
                       void runUiAction('Mở Kênh Bán Hàng', () => api.browser.openPortalShop(selectedProfile.id))
@@ -869,7 +875,7 @@ export function App(): React.ReactElement {
                   <button
                     type="button"
                     className="btn btn-xs btn-primary"
-                    disabled={!selectedProfile || progress.running}
+                    disabled={!selectedProfile || xemUiBusy}
                     onClick={() =>
                       selectedProfile &&
                       void runUiAction('Đọc DS Shop', () => api.flows.readShopList(selectedProfile.id))
@@ -880,7 +886,7 @@ export function App(): React.ReactElement {
                   <button
                     type="button"
                     className="btn btn-xs btn-shopee"
-                    disabled={!selectedProfile || progress.running || selectedRowKeys.size === 0}
+                    disabled={!selectedProfile || xemUiBusy || selectedRowKeys.size === 0}
                     onClick={() =>
                       selectedProfile &&
                       void runUiAction('Đồng bộ SP chọn', () =>
@@ -897,7 +903,7 @@ export function App(): React.ReactElement {
                     type="button"
                     className="btn btn-xs btn-ghost"
                     title="Chạy lại bước SSO từ Subaccount sang Kênh Bán Hàng nếu cần"
-                    disabled={!selectedProfile || progress.running}
+                    disabled={!selectedProfile || xemUiBusy}
                     onClick={() =>
                       selectedProfile &&
                       void runUiAction('SSO thủ công', () => api.flows.gotoSellerCentre(selectedProfile.id))
@@ -1013,7 +1019,7 @@ export function App(): React.ReactElement {
                                 type="button"
                                 className="btn btn-xs"
                                 title="Mở shop"
-                                disabled={!selectedProfile || progress.running}
+                                disabled={!selectedProfile || xemUiBusy}
                                 onClick={() =>
                                   selectedProfile &&
                                   void runUiAction('Mở shop', () => api.flows.openShop(selectedProfile.id, shop.rowKey))
@@ -1025,7 +1031,7 @@ export function App(): React.ReactElement {
                                 type="button"
                                 className="btn btn-xs btn-primary"
                                 title="Đồng bộ SP chỉ-đọc"
-                                disabled={!selectedProfile || progress.running}
+                                disabled={!selectedProfile || xemUiBusy}
                                 onClick={() =>
                                   selectedProfile &&
                                   void runUiAction('Đồng bộ SP', () =>
@@ -1137,6 +1143,7 @@ export function App(): React.ReactElement {
                 profiles={profiles}
                 selectedProfile={selectedProfile}
                 flowRunning={progress.running}
+                busyProfileIds={progress.busyProfileIds ?? []}
                 sidecarConnected={sidecarStatus.connected}
                 onError={setUiError}
               />
@@ -1411,7 +1418,7 @@ export function App(): React.ReactElement {
                     type="button"
                     className="btn btn-shopee"
                     title="Mở Subaccount, vào thẳng danh sách shop (/portal/shop) và tự động đọc danh sách shop"
-                    disabled={progress.running}
+                    disabled={xemUiBusy}
                     onClick={() =>
                       void runUiAction('Mở Subaccount', () => api.browser.openSubaccount(selectedProfile.id))
                     }
@@ -1422,7 +1429,7 @@ export function App(): React.ReactElement {
                     type="button"
                     className="btn"
                     title="Mở thẳng danh sách shop (/portal/shop)"
-                    disabled={progress.running}
+                    disabled={xemUiBusy}
                     onClick={() =>
                       void runUiAction('Mở Kênh Bán Hàng', () => api.browser.openPortalShop(selectedProfile.id))
                     }

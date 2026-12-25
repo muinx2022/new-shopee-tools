@@ -133,7 +133,21 @@ export class TabManager {
       width: Math.max(0, Math.round(bounds.width)),
       height: Math.max(0, Math.round(bounds.height))
     };
+    if (this.viewportBounds.width > 0 && this.viewportBounds.height > 0) {
+      for (const t of this.tabs.values()) {
+        if (!t.view.webContents.isDestroyed()) {
+          t.view.setBounds(this.viewportBounds);
+        }
+      }
+    }
     this.syncActiveViewAttachment();
+  }
+
+  private hasActiveHumanAttentionTab(): boolean {
+    return (
+      this.activeTabId !== null &&
+      Boolean(this.tabs.get(this.activeTabId)?.state.attentionRequired)
+    );
   }
 
   setOverlayVisible(visible: boolean): void {
@@ -195,9 +209,13 @@ export class TabManager {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
-        spellcheck: false
+        spellcheck: false,
+        backgroundThrottling: false
       }
     });
+    if (this.viewportBounds.width > 0 && this.viewportBounds.height > 0) {
+      view.setBounds(this.viewportBounds);
+    }
 
     const cleanUa = this.sessionManager.getCleanUserAgent();
     if (cleanUa) {
@@ -230,7 +248,10 @@ export class TabManager {
     this.wireWebContents(managed, ses);
 
     const shouldActivate = opts.activate !== false;
-    if (shouldActivate || !this.activeTabId) {
+    if (
+      !this.activeTabId ||
+      (shouldActivate && (!this.hasActiveHumanAttentionTab() || state.attentionRequired !== null))
+    ) {
       this.activeTabId = tabId;
     }
     this.syncActiveViewAttachment();
@@ -288,8 +309,13 @@ export class TabManager {
     };
 
     this.tabs.set(tabId, managed);
+    if (this.viewportBounds.width > 0 && this.viewportBounds.height > 0) {
+      view.setBounds(this.viewportBounds);
+    }
     this.wireWebContents(managed, ses);
-    this.activeTabId = tabId;
+    if (!this.activeTabId || !this.hasActiveHumanAttentionTab() || state.attentionRequired !== null) {
+      this.activeTabId = tabId;
+    }
     this.syncActiveViewAttachment();
     this.emitTabsChanged();
     this.callbacks.onLog('info', 'popup', `[${profile.name}] Nhận nuôi popup gốc vào tab nội bộ: ${resolvedUrl}`);
@@ -324,7 +350,7 @@ export class TabManager {
             ? `[${managed.profile.name}] Phát hiện trang xác minh (/verify) — chuyển tab để người dùng xử lý trực tiếp.`
             : `[${managed.profile.name}] Phát hiện trang đăng nhập — chuyển tab để người dùng đăng nhập.`
         );
-        this.activateTab(managed.state.id);
+        this.activateTab(managed.state.id, { force: true });
         this.callbacks.onAttention({ ...managed.state }, attention);
       }
 
@@ -436,7 +462,8 @@ export class TabManager {
             contextIsolation: true,
             nodeIntegration: false,
             sandbox: true,
-            spellcheck: false
+            spellcheck: false,
+            backgroundThrottling: false
           }
         },
         createWindow: (options) => {
@@ -457,14 +484,22 @@ export class TabManager {
     });
   }
 
-  activateTab(tabId: string): void {
-    if (!this.tabs.has(tabId)) return;
+  activateTab(tabId: string, opts?: { force?: boolean }): void {
+    const target = this.tabs.get(tabId);
+    if (!target) return;
+    if (
+      !opts?.force &&
+      this.activeTabId !== tabId &&
+      this.hasActiveHumanAttentionTab() &&
+      target.state.attentionRequired === null
+    ) {
+      return;
+    }
     this.activeTabId = tabId;
     this.syncActiveViewAttachment();
     this.emitTabsChanged();
-    const tab = this.tabs.get(tabId);
-    if (tab && !tab.view.webContents.isDestroyed() && !tab.view.webContents.isLoading()) {
-      this.termsModalWatcher.watchTab(tabId, tab.view.webContents, tab.profile.name, 'activate');
+    if (!target.view.webContents.isDestroyed() && !target.view.webContents.isLoading()) {
+      this.termsModalWatcher.watchTab(tabId, target.view.webContents, target.profile.name, 'activate');
     }
   }
 
@@ -472,7 +507,7 @@ export class TabManager {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     tab.state.attentionRequired = attention;
-    if (attention) {
+    if (attention !== null) {
       this.activeTabId = tabId;
       this.syncActiveViewAttachment();
     }
