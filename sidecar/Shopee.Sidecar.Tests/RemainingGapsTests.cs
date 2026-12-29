@@ -579,7 +579,7 @@ public sealed class RemainingGapsTests : IDisposable
         using (var hbDoc = JsonDocument.Parse(hbJson!))
         {
             Assert.Equal("NODE-9:orders", hbDoc.RootElement.GetProperty("machineId").GetString());
-            Assert.Equal("1.1.0", hbDoc.RootElement.GetProperty("appVersion").GetString());
+            Assert.Equal(SidecarDispatcher.SidecarVersion, hbDoc.RootElement.GetProperty("appVersion").GetString());
             Assert.Equal("Shopee", hbDoc.RootElement.GetProperty("mode").GetString());
             Assert.Equal("orders", hbDoc.RootElement.GetProperty("kind").GetString());
             Assert.Equal("NODE-9", hbDoc.RootElement.GetProperty("hostId").GetString());

@@ -495,6 +495,8 @@ export function HarvestPanel({
     [api]
   );
 
+  const isSlotBusy = runStatus.running || checkStatus.running;
+
   return (
     <>
       <nav className="pm-subtabs" aria-label="Chức năng Scrape Data & Harvest">
@@ -536,6 +538,7 @@ export function HarvestPanel({
             stats={stats}
             loadingStats={loadingStats}
             runStatus={runStatus}
+            isSlotBusy={isSlotBusy}
             logs={logs}
             onPickWorkbook={handlePickWorkbook}
             onScanWorkbook={(override) => scanWorkbook(override)}
@@ -582,6 +585,7 @@ export function HarvestPanel({
             checkSettings={checkSettings}
             checkOkRows={checkOkRows}
             checkStatus={checkStatus}
+            isSlotBusy={isSlotBusy}
             checkLogs={checkLogs}
             onSaveCheckSettings={handleSaveCheckSettings}
             onReloadCheckOk={reloadCheckOk}

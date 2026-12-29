@@ -100,9 +100,19 @@ export function MarketingAccountsSubTab({
   const [restMaxDraft, setRestMaxDraft] = useState(String(globalSettings.restMaxSeconds));
   const [autoSchedDraft, setAutoSchedDraft] = useState(globalSettings.autoScheduleEnabled);
   const [settingsErr, setSettingsErr] = useState<string | null>(null);
-  const [busyAction, setBusyAction] = useState<
-    'sync' | 'settings' | 'run' | 'stop' | 'flashMode' | null
-  >(null);
+  const [starting, setStarting] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [syncingHub, setSyncingHub] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [changingFlashMode, setChangingFlashMode] = useState(false);
+
+  useEffect(() => {
+    if (runStatus.running) {
+      setStarting(false);
+    } else {
+      setStopping(false);
+    }
+  }, [runStatus.running]);
 
   const [selectedPrograms, setSelectedPrograms] = useState<Set<MktProgramKind>>(
     () => new Set<MktProgramKind>(MKT_PRIORITY_ORDER)
@@ -171,7 +181,7 @@ export function MarketingAccountsSubTab({
       return;
     }
     setSettingsErr(null);
-    setBusyAction('settings');
+    setSavingSettings(true);
     try {
       await onSaveSettings({
         parallelCount: parallel,
@@ -180,49 +190,49 @@ export function MarketingAccountsSubTab({
         autoScheduleEnabled: autoSchedDraft
       });
     } finally {
-      setBusyAction(null);
+      setSavingSettings(false);
     }
   };
 
   const handleSync = async () => {
-    setBusyAction('sync');
+    setSyncingHub(true);
     try {
       await onSyncHub();
     } finally {
-      setBusyAction(null);
+      setSyncingHub(false);
     }
   };
 
   const handleStartRun = async () => {
     if (checkedIdsList.length === 0 || orderedSelectedPrograms.length === 0) return;
-    setBusyAction('run');
+    setStarting(true);
     try {
       await onStartRun(checkedIdsList, orderedSelectedPrograms);
     } finally {
-      setBusyAction(null);
+      setStarting(false);
     }
   };
 
   const handleStopRun = async () => {
-    setBusyAction('stop');
+    setStopping(true);
     try {
       await onStopRun();
     } finally {
-      setBusyAction(null);
+      setStopping(false);
     }
   };
 
   const handleChangeFlashMode = async (mode: 0 | 1) => {
     if (!activeProfile || activeProfile.config.flashCheDo === mode) return;
-    setBusyAction('flashMode');
+    setChangingFlashMode(true);
     try {
       await onChangeFlashCheDo(activeProfile.profileId, mode);
     } finally {
-      setBusyAction(null);
+      setChangingFlashMode(false);
     }
   };
 
-  const flashModeDisabled = !sidecarConnected || !activeProfile || busyAction !== null;
+  const flashModeDisabled = !sidecarConnected || !activeProfile || changingFlashMode;
   const flashModeName = `mkt-main-flashCheDo-${activeProfile?.profileId ?? 'none'}`;
 
   const showProgressBanner =
@@ -240,10 +250,10 @@ export function MarketingAccountsSubTab({
             <button
               type="button"
               className="btn btn-xs"
-              disabled={!sidecarConnected || busyAction !== null}
+              disabled={!sidecarConnected || syncingHub}
               onClick={() => void handleSync()}
             >
-              {busyAction === 'sync' ? 'Đang đồng bộ...' : 'Đồng bộ Hub'}
+              {syncingHub ? 'Đang đồng bộ...' : 'Đồng bộ Hub'}
             </button>
             <button
               type="button"
@@ -306,9 +316,9 @@ export function MarketingAccountsSubTab({
           <button
             type="submit"
             className="btn btn-xs"
-            disabled={!sidecarConnected || busyAction !== null}
+            disabled={!sidecarConnected || savingSettings}
           >
-            {busyAction === 'settings' ? 'Đang lưu...' : 'Lưu cài đặt chung'}
+            {savingSettings ? 'Đang lưu...' : 'Lưu cài đặt chung'}
           </button>
         </form>
         {settingsErr && <div className="mkt-inline-error">{settingsErr}</div>}
@@ -394,7 +404,7 @@ export function MarketingAccountsSubTab({
               disabled={
                 !sidecarConnected ||
                 runStatus.running ||
-                busyAction !== null ||
+                starting ||
                 checkedIdsList.length === 0 ||
                 orderedSelectedPrograms.length === 0
               }
@@ -405,7 +415,7 @@ export function MarketingAccountsSubTab({
             <button
               type="button"
               className="btn btn-xs btn-stop-now"
-              disabled={!runStatus.running || busyAction === 'stop'}
+              disabled={!runStatus.running || stopping}
               onClick={() => void handleStopRun()}
             >
               Dừng

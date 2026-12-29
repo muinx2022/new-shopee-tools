@@ -391,9 +391,103 @@ public sealed partial class SidecarDb
             throw new SidecarValidationException("profileId must be greater than 0.");
         }
 
-        using var conn = OpenConnection();
-        EnsureProfileExists(conn, cf.ProfileId);
-        UpsertMarketingConfigCore(conn, null, cf);
+        RunWriteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            EnsureProfileExists(conn, cf.ProfileId, tx);
+            UpsertMarketingConfigCore(conn, tx, cf);
+            tx.Commit();
+            return 0;
+        });
+    }
+
+    /// <summary>
+    /// Updates only form and schedule columns for a profile, leaving milestones
+    /// (<c>lan_chay_cuoi</c>, <c>lan_thu_tu_dong</c>, <c>combo_lan_*</c>, <c>flash_lan_*</c>)
+    /// and daily auto-attempt counters (<c>auto_attempt_day</c>, <c>auto_attempts_*</c>) untouched.
+    /// </summary>
+    public void SaveMarketingFormConfig(KmConfig cf)
+    {
+        ArgumentNullException.ThrowIfNull(cf);
+        if (cf.ProfileId <= 0)
+        {
+            throw new SidecarValidationException("profileId must be greater than 0.");
+        }
+
+        RunWriteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            EnsureProfileExists(conn, cf.ProfileId, tx);
+
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO marketing_configs (
+                    profile_id, tu_dong, so_ngay, phan_tram, gio_bat_dau, gio_ket_thuc,
+                    cfg_updated_at,
+                    combo_bat, combo_gio_bat_dau, combo_gio_ket_thuc, combo_loai,
+                    combo_mua_sl, combo_giam, combo_gioi_han,
+                    flash_bat, flash_phan_tram_giam, flash_so_luong_tham_gia, flash_che_do,
+                    chon_km, chon_combo, chon_flash
+                )
+                VALUES (
+                    @id, @td, @sn, @pt, @gb, @gk,
+                    @cua,
+                    @cbat, @cgb, @cgk, @cloai,
+                    @cmua, @cgiam, @cgh,
+                    @fbat, @fptg, @fsltg, @fcd,
+                    @ckm, @ccombo, @cflash
+                )
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    tu_dong = excluded.tu_dong,
+                    so_ngay = excluded.so_ngay,
+                    phan_tram = excluded.phan_tram,
+                    gio_bat_dau = excluded.gio_bat_dau,
+                    gio_ket_thuc = excluded.gio_ket_thuc,
+                    cfg_updated_at = excluded.cfg_updated_at,
+                    combo_bat = excluded.combo_bat,
+                    combo_gio_bat_dau = excluded.combo_gio_bat_dau,
+                    combo_gio_ket_thuc = excluded.combo_gio_ket_thuc,
+                    combo_loai = excluded.combo_loai,
+                    combo_mua_sl = excluded.combo_mua_sl,
+                    combo_giam = excluded.combo_giam,
+                    combo_gioi_han = excluded.combo_gioi_han,
+                    flash_bat = excluded.flash_bat,
+                    flash_phan_tram_giam = excluded.flash_phan_tram_giam,
+                    flash_so_luong_tham_gia = excluded.flash_so_luong_tham_gia,
+                    flash_che_do = excluded.flash_che_do,
+                    chon_km = excluded.chon_km,
+                    chon_combo = excluded.chon_combo,
+                    chon_flash = excluded.chon_flash;
+                """;
+            cmd.Parameters.AddWithValue("@id", cf.ProfileId);
+            cmd.Parameters.AddWithValue("@td", cf.TuDong ? 1 : 0);
+            cmd.Parameters.AddWithValue("@sn", KmConfig.NormalizeSoNgay(cf.SoNgay));
+            cmd.Parameters.AddWithValue("@pt", cf.PhanTram);
+            cmd.Parameters.AddWithValue("@gb", cf.GioBatDau ?? KmConfig.MacDinhGioBatDau);
+            cmd.Parameters.AddWithValue("@gk", cf.GioKetThuc ?? KmConfig.MacDinhGioKetThuc);
+            cmd.Parameters.AddWithValue("@cua", DbValue(FormatMoc(cf.CfgUpdatedAt)));
+            cmd.Parameters.AddWithValue("@cbat", cf.ComboBat ? 1 : 0);
+            cmd.Parameters.AddWithValue("@cgb", cf.ComboGioBatDau ?? KmConfig.MacDinhComboGioBatDau);
+            cmd.Parameters.AddWithValue("@cgk", cf.ComboGioKetThuc ?? KmConfig.MacDinhComboGioKetThuc);
+            cmd.Parameters.AddWithValue("@cloai", cf.ComboLoai);
+            cmd.Parameters.AddWithValue("@cmua", cf.ComboMuaSl);
+            cmd.Parameters.AddWithValue("@cgiam", cf.ComboGiam);
+            cmd.Parameters.AddWithValue("@cgh", cf.ComboGioiHan);
+            cmd.Parameters.AddWithValue("@fbat", cf.FlashBat ? 1 : 0);
+            cmd.Parameters.AddWithValue("@fptg", cf.FlashPhanTramGiam);
+            cmd.Parameters.AddWithValue("@fsltg", cf.FlashSoLuongThamGia);
+            cmd.Parameters.AddWithValue("@fcd", KmConfig.NormalizeFlashCheDo(cf.FlashCheDo));
+            cmd.Parameters.AddWithValue("@ckm", cf.ChonKm ? 1 : 0);
+            cmd.Parameters.AddWithValue("@ccombo", cf.ChonCombo ? 1 : 0);
+            cmd.Parameters.AddWithValue("@cflash", cf.ChonFlash ? 1 : 0);
+            cmd.ExecuteNonQuery();
+
+            tx.Commit();
+            return 0;
+        });
     }
 
     private static void UpsertMarketingConfigCore(SqliteConnection conn, SqliteTransaction? tx, KmConfig cf)

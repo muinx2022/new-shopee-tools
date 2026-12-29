@@ -2,6 +2,9 @@ import type { WebContents } from 'electron';
 
 const attachedIds = new Set<number>();
 const hookedIds = new Set<number>();
+const leaseCounts = new Map<number, number>();
+const pendingDetach = new Set<number>();
+const inputQueues = new Map<number, Promise<void>>();
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -14,11 +17,36 @@ function ensureCleanupHook(wc: WebContents): void {
 
   wc.debugger.on('detach', () => {
     attachedIds.delete(id);
+    pendingDetach.delete(id);
+    leaseCounts.delete(id);
   });
   wc.once('destroyed', () => {
     attachedIds.delete(id);
     hookedIds.delete(id);
+    pendingDetach.delete(id);
+    leaseCounts.delete(id);
+    inputQueues.delete(id);
   });
+}
+
+function forceDetachInternal(wc: WebContents): void {
+  const id = wc.id;
+  if (wc.isDestroyed()) {
+    attachedIds.delete(id);
+    pendingDetach.delete(id);
+    leaseCounts.delete(id);
+    return;
+  }
+  try {
+    if (wc.debugger.isAttached()) {
+      wc.debugger.detach();
+    }
+  } catch {
+    // ignore detach errors
+  } finally {
+    attachedIds.delete(id);
+    pendingDetach.delete(id);
+  }
 }
 
 export async function ensureTrustedDebugger(wc: WebContents): Promise<void> {
@@ -34,16 +62,77 @@ export async function ensureTrustedDebugger(wc: WebContents): Promise<void> {
   attachedIds.add(wc.id);
 }
 
-export function detachTrustedDebugger(wc: WebContents): void {
-  if (wc.isDestroyed()) return;
-  try {
-    if (wc.debugger.isAttached()) {
-      wc.debugger.detach();
+/**
+ * Acquires a reference-counted lease on `wc.debugger`.
+ * Non-force calls to `detachTrustedDebugger(wc)` are deferred until the last lease releases.
+ */
+export async function acquireTrustedDebuggerLease(wc: WebContents): Promise<() => void> {
+  await ensureTrustedDebugger(wc);
+  const id = wc.id;
+  leaseCounts.set(id, (leaseCounts.get(id) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = Math.max(0, (leaseCounts.get(id) ?? 1) - 1);
+    if (next === 0) {
+      leaseCounts.delete(id);
+      if (pendingDetach.has(id)) {
+        pendingDetach.delete(id);
+        forceDetachInternal(wc);
+      }
+    } else {
+      leaseCounts.set(id, next);
     }
-  } catch {
-    // ignore detach errors
+  };
+}
+
+export function detachTrustedDebugger(wc: WebContents, opts?: { force?: boolean }): void {
+  const id = wc.id;
+  if (opts?.force) {
+    leaseCounts.delete(id);
+    pendingDetach.delete(id);
+    forceDetachInternal(wc);
+    return;
+  }
+  if ((leaseCounts.get(id) ?? 0) > 0) {
+    pendingDetach.add(id);
+    return;
+  }
+  forceDetachInternal(wc);
+}
+
+/**
+ * Serializes trusted mouse/keyboard CDP commands per WebContents so background watchers
+ * and active flows never interleave events on the same tab.
+ */
+export async function withTrustedInputLock<T>(
+  wc: WebContents,
+  fn: () => Promise<T>
+): Promise<T> {
+  if (wc.isDestroyed()) {
+    throw new Error('Tab đã đóng');
+  }
+  const id = wc.id;
+  ensureCleanupHook(wc);
+  const prev = inputQueues.get(id) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(
+    () => gate,
+    () => gate
+  );
+  inputQueues.set(id, tail);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
   } finally {
-    attachedIds.delete(wc.id);
+    release();
+    if (inputQueues.get(id) === tail) {
+      inputQueues.delete(id);
+    }
   }
 }
 
@@ -62,34 +151,36 @@ export async function trustedClick(
   y: number,
   opts: TrustedClickOptions = {}
 ): Promise<void> {
-  const { moveDelayMs = 70, pressDelayMs = 50 } = opts;
-  await ensureTrustedDebugger(wc);
+  return withTrustedInputLock(wc, async () => {
+    const { moveDelayMs = 70, pressDelayMs = 50 } = opts;
+    await ensureTrustedDebugger(wc);
 
-  const rx = Math.round(x);
-  const ry = Math.round(y);
-  await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
-    type: 'mouseMoved',
-    x: rx,
-    y: ry,
-    buttons: 0
-  });
-  await sleep(moveDelayMs);
-  await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
-    type: 'mousePressed',
-    x: rx,
-    y: ry,
-    button: 'left',
-    buttons: 1,
-    clickCount: 1
-  });
-  await sleep(pressDelayMs);
-  await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
-    type: 'mouseReleased',
-    x: rx,
-    y: ry,
-    button: 'left',
-    buttons: 0,
-    clickCount: 1
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: rx,
+      y: ry,
+      buttons: 0
+    });
+    await sleep(moveDelayMs);
+    await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: rx,
+      y: ry,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1
+    });
+    await sleep(pressDelayMs);
+    await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: rx,
+      y: ry,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1
+    });
   });
 }
 
@@ -122,10 +213,7 @@ const KEY_SPECS: Record<
   Tab: { key: 'Tab', code: 'Tab', vk: 9 }
 };
 
-export async function trustedPressKey(
-  wc: WebContents,
-  key: TrustedKeyName
-): Promise<void> {
+async function pressKeyUnlocked(wc: WebContents, key: TrustedKeyName): Promise<void> {
   await ensureTrustedDebugger(wc);
   const spec = KEY_SPECS[key];
   await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
@@ -146,29 +234,38 @@ export async function trustedPressKey(
   });
 }
 
+export async function trustedPressKey(
+  wc: WebContents,
+  key: TrustedKeyName
+): Promise<void> {
+  return withTrustedInputLock(wc, () => pressKeyUnlocked(wc, key));
+}
+
 export async function trustedClearFocusedInput(wc: WebContents): Promise<void> {
-  await ensureTrustedDebugger(wc);
-  const modifier = process.platform === 'darwin' ? 4 : 2;
-  await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
-    type: 'keyDown',
-    modifiers: modifier,
-    key: 'a',
-    code: 'KeyA',
-    windowsVirtualKeyCode: 65,
-    nativeVirtualKeyCode: 65,
-    commands: ['selectAll']
+  return withTrustedInputLock(wc, async () => {
+    await ensureTrustedDebugger(wc);
+    const modifier = process.platform === 'darwin' ? 4 : 2;
+    await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      modifiers: modifier,
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      nativeVirtualKeyCode: 65,
+      commands: ['selectAll']
+    });
+    await sleep(20);
+    await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      modifiers: modifier,
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      nativeVirtualKeyCode: 65
+    });
+    await sleep(25);
+    await pressKeyUnlocked(wc, 'Backspace');
   });
-  await sleep(20);
-  await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
-    type: 'keyUp',
-    modifiers: modifier,
-    key: 'a',
-    code: 'KeyA',
-    windowsVirtualKeyCode: 65,
-    nativeVirtualKeyCode: 65
-  });
-  await sleep(25);
-  await trustedPressKey(wc, 'Backspace');
 }
 
 export interface TrustedTypeTextOptions {
@@ -186,26 +283,28 @@ export async function trustedTypeText(
   text: string,
   opts: TrustedTypeTextOptions = {}
 ): Promise<void> {
-  const minDelayMs = Math.max(0, opts.minDelayMs ?? 35);
-  const maxDelayMs = Math.max(minDelayMs, opts.maxDelayMs ?? 95);
-  await ensureTrustedDebugger(wc);
+  return withTrustedInputLock(wc, async () => {
+    const minDelayMs = Math.max(0, opts.minDelayMs ?? 35);
+    const maxDelayMs = Math.max(minDelayMs, opts.maxDelayMs ?? 95);
+    await ensureTrustedDebugger(wc);
 
-  const chars = Array.from(text);
-  for (let i = 0; i < chars.length; i++) {
-    if (opts.signal?.aborted) {
-      throw new Error('Đã dừng bởi người dùng');
+    const chars = Array.from(text);
+    for (let i = 0; i < chars.length; i++) {
+      if (opts.signal?.aborted) {
+        throw new Error('Đã dừng bởi người dùng');
+      }
+      const ch = chars[i];
+      if (ch === '\n' || ch === '\r') {
+        await pressKeyUnlocked(wc, 'Enter');
+      } else if (ch === '\t') {
+        await pressKeyUnlocked(wc, 'Tab');
+      } else {
+        await wc.debugger.sendCommand('Input.insertText', { text: ch });
+      }
+      if (i < chars.length - 1 && maxDelayMs > 0) {
+        const delay = minDelayMs + Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1));
+        await sleepAbortableLocal(delay, opts.signal);
+      }
     }
-    const ch = chars[i];
-    if (ch === '\n' || ch === '\r') {
-      await trustedPressKey(wc, 'Enter');
-    } else if (ch === '\t') {
-      await trustedPressKey(wc, 'Tab');
-    } else {
-      await wc.debugger.sendCommand('Input.insertText', { text: ch });
-    }
-    if (i < chars.length - 1 && maxDelayMs > 0) {
-      const delay = minDelayMs + Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1));
-      await sleepAbortableLocal(delay, opts.signal);
-    }
-  }
+  });
 }

@@ -43,8 +43,10 @@ import { dbgSend, ensureDbg, trustedClick } from "./shared/dbg-input.js";
 // cố ý chưa dời). Thân các hàm đó KHÔNG được sửa: luồng KM đang chạy thật trên shop người dùng, và bản ở
 // `flow-chung.js` nay là bản DUY NHẤT cho cả ba luồng — sửa một chữ là sửa cho cả ba.
 import { buoc, pageClickTheoSelector, pageDemPhanTuHien } from "./flow-chung.js";
-// pageGoPhanTram + pageAnhBangSanPham (31/08/2026): form TẠO FLASH mới của Shopee dùng đúng khối bulk
-// `.detail-batch` + ô %GIẢM từng dòng như form KM — tái dùng đồ nghề đã chạy thật hằng đêm của km.
+// pageGoPhanTram + pageAnhBangSanPham (31/08/2026): tái dùng từ luồng KM.
+// ⚠ Lưu ý: khối bulk của Flash Sale là `.batch-setting-panel` (khác `.detail-batch` của KM), nên
+// `pageAnhBangSanPham()` CHỈ loại trừ `.detail-batch` — KHÔNG dùng để xác minh kết quả áp bulk Flash Sale;
+// bước điền bulk dùng `pageAnhBangSanPhamFlash()` để loại cả `.detail-batch`, `.batch-setting-panel`, `.batch-setting-wrapper`.
 import { pageCaiLuatONgayEds, pageCaiLuatMuiTenThang, pageGoPhanTram, pageAnhBangSanPham } from "./flow-km.js";
 
 // ⚠ HAI HẰNG `PHAN_TRAM_GIAM_FLASH = 5` / `SO_LUONG_KM_FLASH = 10` ĐÃ XOÁ (03/09/2026). Người dùng chốt: "số 5%
@@ -2448,24 +2450,20 @@ const SO_SP_MOI_TRANG = 10;
 const CHO_DONG_MODAL_NHIP = 40;
 const CHO_ROI_FORM_NHIP = 120;
 
-/// Số nhịp (×500ms ⇒ **2 phút**) chờ dialog "Tạo thành công" nở ở bước K*.7.
+/// Số nhịp (×500ms ⇒ **2s**) chờ dialog "Tạo thành công" nở ở bước K*.7.
 ///
-/// ⚠ CON SỐ NÀY LÀ MỘT HỒI QUY ĐÃ ĐO, ĐỪNG HẠ LẠI. Commit **f9e118d** (31/08/2026 19:35) hạ 240 → 20 nhịp; từ
-/// đó **9/9 lượt shop** (01/09 15:19–15:33, 02/09 01:2x, 03/09 01:07–01:21) chết ở `K2.2` với câu
-/// *"không thấy ô ngày 'N' đang ĐỎ (tổng 35 ô, 0 ô đỏ)"* — mỗi shop chỉ tạo được ĐÚNG 1 khung/ngày. Lượt
-/// 31/08 19:10–19:25 với 240 nhịp tạo được liền 4 khung (`K2.6 Trang 2`, `K3.6 Trang 3`, `K4.6 Trang 4`).
-/// Giữa hai mốc extension không đổi gì khác.
-///
-/// Cơ chế (giả thuyết, khớp mọi số đo): khoảng bị cắt ngắn là **K*.3 (xác nhận khung — Shopee bắt đầu dựng
-/// chương trình nháp NGẦM phía server) → K*.7 (Kích hoạt hàng loạt)**: 2'15" xuống còn 30s. Kích hoạt lên một
-/// bản nháp chưa dựng xong ⇒ lịch của shop mất sạch `div.timeslots` ở khung kế ⇒ không còn ô ngày đỏ nào.
-/// Khoảng "kích hoạt → mở lịch khung kế" đo được ~60s ở CẢ HAI bên, nên đây không phải "Shopee cần nghỉ".
-///
-/// Lý do f9e118d cắt (8 khung × 3,5' vượt trần chờ C# 900s) nay không còn: `ChoChang.FlashChay` = 2700s, đủ
-/// cho ~10–12 khung ở 3,5–4,5'/khung.
-const CHO_DIALOG_TAO_NHIP = 240;
+/// Lịch sử hồi quy **f9e118d** (08/2026): từng hạ `240 → 20` nhịp và khi đó gây lỗi `K2.2` `0 ô đỏ` trên
+/// 9/9 lượt shop (chỉ tạo được 1 khung/ngày). Tuy nhiên đo log thực tế 26/12/2026 xác nhận **18/18 khung liên
+/// tiếp trên 3 shop** (Jax 8/8, Veigar 8/8, Alice 2/2) không còn nở dialog này sau khi chọn khung giờ; giữ
+/// 240 nhịp (120s) chỉ làm mỗi khung đứng đơ 2 phút trên màn hình danh sách SP. Hạ về **4 nhịp (2s)** để nếu
+/// dialog nở sẵn thì vẫn bắt được "Xem chi tiết", đồng thời tăng `CHO_O_NGAY_DO_NHIP` lên **40 (20s)** cho
+/// `K*.2` khung kế. Nếu tái diễn lỗi `K2.2` `0 ô đỏ`, kiểm lại giả thuyết này ngay.
+const CHO_DIALOG_TAO_NHIP = 4;
 
-/// Số nhịp (×500ms ⇒ **10s**) chờ ô NGÀY ĐÍCH chuyển ĐỎ ở bước K*.2 trước khi kết luận "Shopee chưa mở ngày".
+/// Số nhịp (×500ms ⇒ **20s**) chờ ô NGÀY ĐÍCH chuyển ĐỎ ở bước K*.2 trước khi kết luận "Shopee chưa mở ngày".
+///
+/// Tăng từ 20 nhịp (10s) lên 40 nhịp (20s) để khi tạo khung nhanh hơn (không còn chờ 2 phút ở K*.7),
+/// bước K*.2 của khung kế tiếp có thêm dư địa chờ Shopee trả `div.timeslots` (ô ngày đỏ) về lịch.
 ///
 /// Lưới ô ngày render TRƯỚC khi dữ liệu khung của tháng về, nên ngay sau khi modal mở có một khoảnh khắc
 /// "35 ô, 0 ô đỏ" hoàn toàn bình thường. Khung ≥2 của cùng một shop KHÔNG đọc lại lịch (`phaiDocLich = false`,
@@ -2474,7 +2472,7 @@ const CHO_DIALOG_TAO_NHIP = 240;
 /// ⚠ Đây KHÔNG phải lượt đọc lại lịch: chỉ hỏi đúng một câu "ô ngày đích đã đỏ chưa" qua
 /// {@link pageClickNgayFlash} (hàm chỉ `click()` khi tìm thấy ô đỏ, nên gọi lặp không bấm thừa). Tuyệt đối
 /// không thêm `choLichLang` ở đây.
-const CHO_O_NGAY_DO_NHIP = 20;
+const CHO_O_NGAY_DO_NHIP = 40;
 
 /**
  * PURE — **CỬA KIỂM CỦA LUỒNG THẬT: dãy Doanh số đọc được có KHÔNG TĂNG DẦN không.**
@@ -3885,6 +3883,59 @@ function pageGoSoLuongKmBulkFlash(giaTri) {
 }
 
 /**
+ * Ảnh chụp các ô `%GIẢM` của **dòng sản phẩm** trên form Flash Sale (CHỈ ĐỌC).
+ *
+ * Khác `pageAnhBangSanPham()` của `flow-km.js` (chỉ loại `.detail-batch`): khối bulk Flash Sale nằm trong
+ * `.batch-setting-panel` / `.batch-setting-wrapper` và có hậu tố `%GIẢM` — nếu không loại trừ, vừa gõ ô
+ * bulk xong là `soODaCoSo >= 1` ngay dù 0 dòng SP nhận số. Trả thêm `soDungGiaTri` để phân biệt áp mới
+ * thành công với số cũ trên trang edit.
+ */
+function pageAnhBangSanPhamFlash(giaTriMucTieu) {
+  const ngoaiBulk = (el) => !el.closest(".detail-batch, .batch-setting-panel, .batch-setting-wrapper");
+  const giaTri = Array.from(document.querySelectorAll(".eds-input__suffix"))
+    .filter((s) => (s.textContent || "").indexOf("%GIẢM") >= 0)
+    .filter(ngoaiBulk)
+    .map((s) => {
+      const inp = s.parentElement ? s.parentElement.querySelector("input") : null;
+      return inp ? String(inp.value === undefined ? "" : inp.value) : "?";
+    });
+  const coMucTieu = giaTriMucTieu !== null && giaTriMucTieu !== undefined && String(giaTriMucTieu).trim() !== "";
+  const chuMucTieu = coMucTieu ? String(giaTriMucTieu).trim() : "";
+  const soMucTieu = coMucTieu ? Number(chuMucTieu) : NaN;
+  const khopMucTieu = (v) => {
+    if (!coMucTieu || v === "" || v === "?") { return false; }
+    const s = String(v).trim();
+    if (s === "") { return false; }
+    if (s === chuMucTieu) { return true; }
+    if (Number.isFinite(soMucTieu)) {
+      const n = Number(s);
+      return Number.isFinite(n) && n === soMucTieu;
+    }
+    return false;
+  };
+  return {
+    soO: giaTri.length,
+    soODaCoSo: giaTri.filter((v) => String(v).trim() !== "" && v !== "?").length,
+    soDungGiaTri: giaTri.filter(khopMucTieu).length,
+    mauDau: giaTri.slice(0, 10),
+  };
+}
+
+/**
+ * Đọc trạng thái hiện/khoá của nút "Cập nhật hàng loạt" trên form Flash Sale (CHỈ ĐỌC, không bấm).
+ */
+function pageTrangThaiNutCapNhatFlash() {
+  const na = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const hien = (e) => { if (!e) { return false; } const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const nut = Array.from(document.querySelectorAll("button"))
+    .find((b) => hien(b) && na(b.textContent).indexOf("cập nhật hàng loạt") >= 0) || null;
+  if (!nut) { return { co: false, disabled: true }; }
+  const cls = String(nut.className && nut.className.baseVal !== undefined ? nut.className.baseVal : (nut.className || ""));
+  const disabled = !!(nut.disabled || /\bdisabled\b/.test(cls) || nut.getAttribute("aria-disabled") === "true");
+  return { co: true, disabled };
+}
+
+/**
  * Toạ độ nút "Kích hoạt hàng loạt" trong modal "Chú ý" — MẢNH GHÉP CUỐI người dùng cung cấp 17:4x 31/08:
  * bấm Xác nhận thanh đáy xong, Shopee hỏi <i>"Không sản phẩm nào được kích hoạt. Bạn có muốn kích hoạt
  * toàn bộ sản phẩm?"</i> với hai nút "Lưu và Thoát" / "Kích hoạt hàng loạt" (primary). KHÔNG bấm nút này
@@ -4157,9 +4208,10 @@ export async function chayFlashSaleChoTabDangMo(ts, token) {
                  + SEL_THANH_DAY + ")", chiTiet: { soNhipCuon, nutTheoChu } };
     }
 
-    // BASELINE thông báo TRƯỚC cú bấm (phản biện 30/08): toast của bước F vài giây trước có thể còn sống,
-    // và phần tử tĩnh khớp [class*='success'] tồn tại sẵn — chỉ chuỗi MỚI xuất hiện sau cú bấm mới được tính.
+    // BASELINE thông báo & dialog "Tạo thành công" TRƯỚC cú bấm (phản biện 30/08 & 29/12): toast cũ hoặc
+    // dialog đã nở sẵn trước khi bấm không được tính là tín hiệu của cú lưu này.
     const baoTruocBam = (await chay(pageQuetBaoFlash, [])) || [];
+    const dlgTaoTruocBam = await chay(pageDocDialogTaoThanhCong, []);
 
     // Cú LƯU cuối bằng CHUỘT THẬT qua debugger — click DOM thường vào DIV thanh đáy câm suốt 29–30/08.
     await ensureDbg(tabId);
@@ -4243,10 +4295,11 @@ export async function chayFlashSaleChoTabDangMo(ts, token) {
           toastThanhCong = true; break;
         }
       }
-      // Dialog "Tạo thành công" nở thay cho toast/rời-trang (đã thấy 14:00/14:37) — tín hiệu XONG; bấm
-      // "Quay lại trang Danh sách" để vòng khung kế không bị modal che.
+      // Dialog "Tạo thành công" nở thay cho toast/rời-trang (đã thấy 14:00/14:37) — tín hiệu XONG; chỉ tính
+      // khi chưa nở sẵn trước cú bấm (`dlgTaoTruocBam`). Bấm "Quay lại trang Danh sách" để vòng khung kế
+      // không bị modal che.
       const dlgXong = await chay(pageDocDialogTaoThanhCong, []);
-      if (dlgXong && dlgXong.thay) {
+      if (dlgXong && dlgXong.thay && !(dlgTaoTruocBam && dlgTaoTruocBam.thay)) {
         toastThanhCong = true;
         await chay(pageBamQuayLaiDanhSach, []);
         await sleep(1000);
@@ -4266,21 +4319,124 @@ export async function chayFlashSaleChoTabDangMo(ts, token) {
     return { thanhCong, truoc, sau, bam, kichHoat, kichHoatXong, baoThay, toastThanhCong, loi: null };
   }
 
+  async function dienBulkHangLoat() {
+    const bangTruoc = await chay(pageAnhBangSanPhamFlash, [tp.phanTramGiam]);
+    const go = await chay(pageGoPhanTramBulkFlash, [tp.phanTramGiam]);
+    if (!go || !go.ok) {
+      return {
+        ok: false, bangTruoc, go, goSl: null, nutCapNhat: null, capNhat: null,
+        daThuLaiBulk: false, retryGo: null, retryGoSl: null, retryNut: null, capNhatLan2: null,
+        bangSau: null, soNhipChoApSo: 0,
+        loi: (go && go.loi) || "không gõ được ô %GIẢM hàng loạt",
+      };
+    }
+    const goSl = await chay(pageGoSoLuongKmBulkFlash, [tp.soLuongThamGia]);
+    if (!goSl || !goSl.ok) {
+      return {
+        ok: false, bangTruoc, go, goSl, nutCapNhat: null, capNhat: null,
+        daThuLaiBulk: false, retryGo: null, retryGoSl: null, retryNut: null, capNhatLan2: null,
+        bangSau: null, soNhipChoApSo: 0,
+        loi: (goSl && goSl.loi) || "không gõ được ô SL sản phẩm khuyến mãi hàng loạt",
+      };
+    }
+    let nutCapNhat = null;
+    for (let i = 0; i < 10; i++) {
+      await sleep(300);
+      nutCapNhat = await chay(pageTrangThaiNutCapNhatFlash, []);
+      if (nutCapNhat && nutCapNhat.co && !nutCapNhat.disabled) { break; }
+    }
+    if (!nutCapNhat || !nutCapNhat.co || nutCapNhat.disabled) {
+      return {
+        ok: false, bangTruoc, go, goSl, nutCapNhat, capNhat: null,
+        daThuLaiBulk: false, retryGo: null, retryGoSl: null, retryNut: null, capNhatLan2: null,
+        bangSau: null, soNhipChoApSo: 0,
+        loi: (!nutCapNhat || !nutCapNhat.co)
+          ? "không thấy nút 'Cập nhật hàng loạt' đang hiện"
+          : "nút 'Cập nhật hàng loạt' vẫn đang disabled sau 3s",
+      };
+    }
+    const capNhat = await chay(pageClickTheoSelector, [["button"], "cập nhật hàng loạt"]);
+    if (!capNhat) {
+      return {
+        ok: false, bangTruoc, go, goSl, nutCapNhat, capNhat: null,
+        daThuLaiBulk: false, retryGo: null, retryGoSl: null, retryNut: null, capNhatLan2: null,
+        bangSau: null, soNhipChoApSo: 0,
+        loi: "không thấy nút 'Cập nhật hàng loạt'",
+      };
+    }
+    const chuaCoDong = !bangTruoc || !(bangTruoc.soO > 0);
+    const coSoCu = !!(bangTruoc && bangTruoc.soODaCoSo > 0);
+    const daApTrongNhip = (sau, nhipIdx) => {
+      if (!sau || !(sau.soO > 0) || !(sau.soODaCoSo > 0)) { return false; }
+      if (chuaCoDong) { return sau.soDungGiaTri > 0; }
+      if (!coSoCu) { return true; }
+      if (sau.soDungGiaTri > (bangTruoc.soDungGiaTri || 0) || sau.soODaCoSo > bangTruoc.soODaCoSo) { return true; }
+      return sau.soDungGiaTri > 0 && nhipIdx >= 4;
+    };
+    let bangSau = null;
+    let soNhipChoApSo = 0;
+    let daThuLaiBulk = false;
+    let retryGo = null;
+    let retryGoSl = null;
+    let retryNut = null;
+    let capNhatLan2 = null;
+    for (let i = 0; i < 12; i++) {
+      await sleep(400);
+      soNhipChoApSo = i + 1;
+      bangSau = await chay(pageAnhBangSanPhamFlash, [tp.phanTramGiam]);
+      if (daApTrongNhip(bangSau, i)) { break; }
+      // Nếu sau ~1.6s bảng vẫn chưa nhận số (do biến thể vừa render xong lúc bấm lần 1), gõ lại + bấm lại 1 lần
+      if (i === 3) {
+        daThuLaiBulk = true;
+        retryGo = await chay(pageGoPhanTramBulkFlash, [tp.phanTramGiam]);
+        retryGoSl = await chay(pageGoSoLuongKmBulkFlash, [tp.soLuongThamGia]);
+        retryNut = await chay(pageTrangThaiNutCapNhatFlash, []);
+        if (retryGo && retryGo.ok && retryGoSl && retryGoSl.ok && retryNut && retryNut.co && !retryNut.disabled) {
+          await sleep(200);
+          capNhatLan2 = await chay(pageClickTheoSelector, [["button"], "cập nhật hàng loạt"]);
+        }
+      }
+    }
+    const daAp = daApTrongNhip(bangSau, soNhipChoApSo - 1);
+    let lyDoRetry = "";
+    if (!daAp && daThuLaiBulk) {
+      const loiRetry = [];
+      if (!retryGo || !retryGo.ok) { loiRetry.push("gõ % lần 2 lỗi: " + ((retryGo && retryGo.loi) || "không rõ")); }
+      if (!retryGoSl || !retryGoSl.ok) { loiRetry.push("gõ SL lần 2 lỗi: " + ((retryGoSl && retryGoSl.loi) || "không rõ")); }
+      if (!retryNut || !retryNut.co) { loiRetry.push("nút Cập nhật lần 2 thiếu"); }
+      else if (retryNut.disabled) { loiRetry.push("nút Cập nhật lần 2 bị disabled"); }
+      else if (!capNhatLan2) { loiRetry.push("bấm nút Cập nhật lần 2 thất bại"); }
+      if (loiRetry.length > 0) { lyDoRetry = " (thử lại: " + loiRetry.join("; ") + ")"; }
+    }
+    const loi = daAp ? null : ((coSoCu || chuaCoDong)
+      ? "đã bấm 'Cập nhật hàng loạt' nhưng sau " + soNhipChoApSo + " nhịp vẫn chưa thấy ô %GIẢM khớp mục tiêu "
+        + tp.phanTramGiam + "% (trước: " + (bangTruoc ? ((bangTruoc.soDungGiaTri || 0) + "/" + bangTruoc.soODaCoSo + "/" + bangTruoc.soO) : "?")
+        + "; sau: " + (bangSau ? ((bangSau.soDungGiaTri || 0) + "/" + bangSau.soODaCoSo + "/" + bangSau.soO) : "?") + ")"
+      : "đã bấm 'Cập nhật hàng loạt' nhưng sau " + soNhipChoApSo + " nhịp vẫn có 0/"
+        + (bangSau ? bangSau.soO : "?") + " ô %GIẢM dòng SP nhận số") + lyDoRetry;
+    return {
+      ok: daAp, bangTruoc, go, goSl, nutCapNhat, capNhat,
+      daThuLaiBulk, retryGo, retryGoSl, retryNut, capNhatLan2,
+      bangSau, soNhipChoApSo, loi,
+    };
+  }
+
   // ══ ĐIỀN BULK + LƯU + KÍCH HOẠT trên trang ĐANG MỞ (edit/create có state chuẩn) — quy trình tay người
   // dùng 17:4x 31/08: gõ 5% + SL 10 → Cập nhật hàng loạt → Xác nhận thanh đáy → modal Kích hoạt. ══════════
   // ⚠ ĐỌC `tp` QUA CLOSURE, không đọc hằng: `tp` là gói tham số của CHÍNH lượt này (khai ở bước giả "0. Tham
   // số" phía trên), nên hai con số dưới đây luôn là hai con số người dùng vừa đặt trên form.
   async function dienVaLuuKichHoat() {
-    const go = await chay(pageGoPhanTramBulkFlash, [tp.phanTramGiam]);
-    const goSl = await chay(pageGoSoLuongKmBulkFlash, [tp.soLuongThamGia]);
-    let capNhat = null;
-    if (go && go.ok) {
-      await sleep(400);
-      capNhat = await chay(pageClickTheoSelector, [["button"], "cập nhật hàng loạt"]);
-      await sleep(2000);
+    const bulk = await dienBulkHangLoat();
+    if (!bulk.ok) {
+      let moc = null;
+      try { moc = await chay(pageDocMocTrangTaoFlash, []); } catch (_) { moc = null; }
+      return {
+        go: bulk.go, goSl: bulk.goSl, capNhat: bulk.capNhat, bulk,
+        luu: { thanhCong: false, truoc: moc, sau: moc, bam: null, kichHoat: null, kichHoatXong: false, baoThay: [], toastThanhCong: false, loi: bulk.loi },
+      };
     }
     const luu = await luuVaKichHoat();
-    return { go, goSl, capNhat, luu };
+    return { go: bulk.go, goSl: bulk.goSl, capNhat: bulk.capNhat, bulk, luu };
   }
 
   // ══ THÂN TÁI CHẾ MỘT CHƯƠNG TRÌNH 0-SP-BẬT ĐÃ NỞ — dùng chung cho K0.n (đầu lượt) và K*.7 ══════════
@@ -4346,7 +4502,7 @@ export async function chayFlashSaleChoTabDangMo(ts, token) {
     // Xác nhận thanh đáy → modal "Kích hoạt hàng loạt". KHÔNG đụng tick phân loại / nút Bật — nút Bật
     // disabled cả với người thật khi 0 phân loại chọn, và việc kích hoạt do modal cuối lo.
     const dien = await dienVaLuuKichHoat();
-    const buocEdit = { nutSua, bangEdit, goEdit: dien.go, goSlEdit: dien.goSl, capNhatEdit: dien.capNhat };
+    const buocEdit = { nutSua, bangEdit, bulk: dien.bulk, goEdit: dien.go, goSlEdit: dien.goSl, capNhatEdit: dien.capNhat };
     const luu = dien.luu;
     if (!luu.thanhCong && luu.loi) {
       return { truoc: luu.truoc, sau: { buocEdit, luu }, loi: luu.loi, kyVong: "DA_ROI", docLai: "CON_O_FORM" };
@@ -5271,42 +5427,24 @@ export async function chayFlashSaleChoTabDangMo(ts, token) {
     // hoạt do modal "Kích hoạt hàng loạt" ở bước K*.7 lo. Cả buổi 31/08 đánh vật với toggle/Bật là đi
     // nhầm cửa). Ô bulk neo theo DOM thật `.batch-setting-panel` người dùng cung cấp.
     const bF2 = await buoc(ds, `${K}.6b Áp ${tp.phanTramGiam}%GIẢM + SL ${tp.soLuongThamGia} hàng loạt`, async () => {
-      const bangTruoc = await chay(pageAnhBangSanPham, []);
-      const go = await chay(pageGoPhanTramBulkFlash, [tp.phanTramGiam]);
-      if (!go || !go.ok) {
-        return { sau: { bangTruoc, go }, loi: (go && go.loi) || "không gõ được ô %GIẢM hàng loạt",
-                 kyVong: "co", docLai: "khong" };
+      const bulk = await dienBulkHangLoat();
+      if (!bulk.ok) {
+        return { sau: bulk, loi: bulk.loi, kyVong: "co", docLai: "khong" };
       }
-      const goSl = await chay(pageGoSoLuongKmBulkFlash, [tp.soLuongThamGia]);
-      await sleep(600);
-      const capNhat = await chay(pageClickTheoSelector, [["button"], "cập nhật hàng loạt"]);
-      if (!capNhat) {
-        return { sau: { bangTruoc, go, goSl }, loi: "không thấy nút 'Cập nhật hàng loạt'",
-                 kyVong: "co", docLai: "khong" };
-      }
-      await sleep(2500);
-      const bangSau = await chay(pageAnhBangSanPham, []);
       return {
-        sau: { bangTruoc, go, goSl, capNhat, bangSau },
-        kyVong: "co", docLai: (bangSau && bangSau.soO > 0) ? "co" : "khong",
-        ghiChu: "Đã áp " + tp.phanTramGiam + "%GIẢM + SL " + tp.soLuongThamGia + " hàng loạt (gõ %: "
-          + JSON.stringify(go) + "; gõ SL: " + JSON.stringify(goSl) + "); ô %GIẢM có số: "
-          + (bangSau ? bangSau.soODaCoSo + "/" + bangSau.soO : "?") + ".",
+        sau: bulk, kyVong: "co", docLai: "co",
+        ghiChu: "Đã áp " + tp.phanTramGiam + "%GIẢM + SL " + tp.soLuongThamGia + " hàng loạt sau "
+          + bulk.soNhipChoApSo + " nhịp; ô %GIẢM dòng SP có số: " + bulk.bangSau.soODaCoSo + "/" + bulk.bangSau.soO
+          + " (khớp mục tiêu: " + bulk.bangSau.soDungGiaTri + ").",
       };
     }, tabId, NHAN);
     if (!bF2.ok) { return ketThuc({ soSanPham: soSpDaNap, daTao: soKhungDaTao > 0 || soTaiChe > 0, soKhungDaTao, soTaiChe }); }
 
-    // ── G) CHỜ dialog "Tạo thành công" nở → "Xem chi tiết" → trang EDIT (state chuẩn) → điền + Xác nhận
-    // + "Kích hoạt hàng loạt" (v28 18:25: cú Xác nhận trên form create XÁC SỐNG câm hoàn toàn — không cả
-    // modal Chú ý; modal đó chỉ hiện trên form có state khung chuẩn = trang chỉnh sửa. Dialog Tạo-thành-công
-    // nở muộn 1–2 phút sau xác nhận khung — đo 14:00/14:37 — đúng tầm bước này chạy). ────────────────────
+    // ── G) KIỂM NGẮN dialog "Tạo thành công" (4 nhịp = 2s — xem {@link CHO_DIALOG_TAO_NHIP}): nếu nở thì
+    // bấm "Xem chi tiết" sang trang edit rồi điền lại + Xác nhận + Kích hoạt hàng loạt; không nở (đường
+    // chuẩn hiện tại) thì không điền lại vì K*.6b vừa áp và xác nhận xong trên form này — gọi thẳng
+    // luuVaKichHoat(). ────────────────────────────────────────────────────────────────────────────────────
     const bG = await buoc(ds, `${K}.7 Xem chi tiết → Xác nhận + Kích hoạt hàng loạt (TẠO THẬT)`, async () => {
-      // ⚠ VÒNG CHỜ NÀY LÀ THỨ ĐÃ GÂY HỒI QUY f9e118d — xem {@link CHO_DIALOG_TAO_NHIP} trước khi hạ số.
-      // LỊCH SỬ: 31/08 19:35 hạ 240 → 20 nhịp với lý do "dialog chưa bao giờ nở ở đây, 2 phút chờ làm mỗi
-      // khung tốn 3,5' và lượt 8 khung vượt trần chờ C# 900s". Lý do đó nay hết hiệu lực (FlashChay = 2700s),
-      // còn cái giá thì đo được: 9/9 lượt shop 01–03/09 chỉ tạo được 1 khung/ngày. Trả lại 240 nhịp 03/09.
-      // Đường chính vẫn là điền + Xác nhận + Kích hoạt ngay trên form hiện tại — dialog nở thì đi qua trang
-      // chi tiết, không nở thì cảnh báo rồi làm thẳng.
       let dlgTao = null;
       for (let i = 0; i < CHO_DIALOG_TAO_NHIP; i++) {
         await sleep(500);
@@ -5343,23 +5481,26 @@ export async function chayFlashSaleChoTabDangMo(ts, token) {
                    loi: "đã sang trang chi tiết (" + urlEdit + ") mà không mọc ô %GIẢM nào sau 15s",
                    kyVong: "DA_ROI", docLai: "EDIT_KHONG_LOAD" };
         }
-      } else {
-        canhBao.push(`${K}.7: dialog 'Tạo thành công' KHÔNG nở sau ${CHO_DIALOG_TAO_NHIP / 2}s`
-          + " — thử Xác nhận thẳng trên form hiện tại");
       }
-      const dien = await dienVaLuuKichHoat();
-      const luu = dien.luu;
+      let dien = null;
+      let luu = null;
+      if (vaoChiTiet) {
+        dien = await dienVaLuuKichHoat();
+        luu = dien.luu;
+      } else {
+        luu = await luuVaKichHoat();
+      }
       if (!luu.thanhCong) {
         return { truoc: luu.truoc, sau: { dlgTao, vaoChiTiet, dien },
-                 loi: luu.loi || ("đã " + (vaoChiTiet ? "sang trang chi tiết + " : "") + "điền + Xác nhận mà 60s"
+                 loi: luu.loi || ("đã " + (vaoChiTiet ? "sang trang chi tiết + điền + " : "") + "Xác nhận mà 60s"
                    + " không tín hiệu — modal Kích hoạt: " + (luu.kichHoat ? "ĐÃ bấm" : "KHÔNG thấy")
                    + "; Shopee nói: " + (luu.baoThay && luu.baoThay.length ? luu.baoThay.join(" | ") : "(im lặng)")
                    + "; nút thanh đáy: " + JSON.stringify(luu.bam)
-                   + "; gõ bulk: " + JSON.stringify(dien.go) + "/" + JSON.stringify(dien.goSl)),
+                   + (dien ? "; gõ bulk: " + JSON.stringify(dien.go) + "/" + JSON.stringify(dien.goSl) : "")),
                  kyVong: "DA_ROI", docLai: "CON_O_FORM" };
       }
       return { truoc: luu.truoc, sau: { dlgTao, vaoChiTiet, dien }, kyVong: "DA_ROI", docLai: "DA_ROI",
-               ghiChu: (vaoChiTiet ? "Xem chi tiết → " : "") + "điền bulk + Xác nhận"
+               ghiChu: (vaoChiTiet ? "Xem chi tiết → điền bulk + " : "") + "Xác nhận"
                  + (luu.kichHoat ? " + Kích hoạt hàng loạt" : " (Shopee không hỏi kích hoạt)")
                  + " — " + (luu.toastThanhCong ? "tín hiệu thành công" : "đã rời trang") + "." };
     }, tabId, NHAN);

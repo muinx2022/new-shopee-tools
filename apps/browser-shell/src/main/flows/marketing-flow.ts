@@ -19,6 +19,8 @@ import type {
   MktUpdateFlashSkuProgressInput
 } from '@new-shopee-tools/shared-contracts';
 
+import { sleepOrReject } from './flow-common';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
@@ -252,6 +254,8 @@ export interface MarketingFlowDeps {
   onStatusChange?: (status: MktRunStatusDto) => void;
   onLog?: (level: LogLevel, source: string, message: string) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  getProfileSignal?: (profileId: number) => AbortSignal;
+  getProfileAbortReason?: (profileId: number) => 'verify' | 'login' | null;
   now?: () => number;
   random?: () => number;
   vendorModules?: MarketingVendorModules;
@@ -408,7 +412,7 @@ export async function runMarketingFlow(
   let totalCreated = 0;
   let totalSkipped = 0;
   let totalFailed = 0;
-  let globalCaptcha = false;
+  let anyProfileCaptcha = false;
   let globalAborted = false;
   let conflictSkippedProfiles = 0;
   let cutoffHit = false;
@@ -416,6 +420,11 @@ export async function runMarketingFlow(
   let nextTargetIndex = 0;
 
   const executeProfile = async (profile: MktProfileSummaryDto): Promise<void> => {
+    const profileSignal = deps.getProfileSignal?.(profile.profileId) ?? signal;
+    const isProfileOrRunAborted = () => profileSignal.aborted || signal.aborted;
+    let profileCaptcha = false;
+    let profileAborted = false;
+
     const workerCtx = supportsAls
       ? vendor.core.createDefaultMarketingCtx!()
       : vendor.core.ctx;
@@ -443,7 +452,8 @@ export async function runMarketingFlow(
         if (!obj || typeof obj !== 'object') return;
         if (obj.action === 'captcha') {
           activeCaptcha = true;
-          globalCaptcha = true;
+          profileCaptcha = true;
+          anyProfileCaptcha = true;
           status = { ...status, captcha: true };
           log('error', `[${profile.name}] Phát hiện xác minh/captcha (/verify): ${obj.message ?? ''}`);
           if (activeRealTabId) {
@@ -453,8 +463,12 @@ export async function runMarketingFlow(
         }
         if (obj.action === 'progress') {
           if (obj.message) {
-            log('info', obj.message);
-            emitStatus({ phaseText: obj.message });
+            const prefix = `[${profile.name}]`;
+            const prefixedMsg = obj.message.startsWith(prefix)
+              ? obj.message
+              : `${prefix} ${obj.message}`;
+            log('info', prefixedMsg);
+            emitStatus({ phaseText: prefixedMsg });
           }
           return;
         }
@@ -477,7 +491,7 @@ export async function runMarketingFlow(
                 .catch((err) => {
                   log(
                     'warn',
-                    `Không lưu được tiến độ SKU Flash (${activeShopKey}): ${err instanceof Error ? err.message : String(err)}`
+                    `[${profile.name}] Không lưu được tiến độ SKU Flash (${activeShopKey}): ${err instanceof Error ? err.message : String(err)}`
                   );
                 });
               pendingSkuCommits.push(p);
@@ -497,7 +511,7 @@ export async function runMarketingFlow(
               obj.token !== null &&
               String(obj.token) !== activeToken
             ) {
-              log('warn', `Bỏ qua gói ${obj.kind} sai token (${String(obj.token)} != ${activeToken})`);
+              log('warn', `[${profile.name}] Bỏ qua gói ${obj.kind} sai token (${String(obj.token)} != ${activeToken})`);
               return;
             }
             const parsed = safeJsonParse<ParsedVendorResult>(obj.data);
@@ -505,7 +519,8 @@ export async function runMarketingFlow(
               activeVendorResult = parsed;
               if (parsed.captcha || parsed.ketQua?.captcha) {
                 activeCaptcha = true;
-                globalCaptcha = true;
+                profileCaptcha = true;
+                anyProfileCaptcha = true;
                 status = { ...status, captcha: true };
               }
             }
@@ -523,6 +538,7 @@ export async function runMarketingFlow(
         };
       },
       execInWebContents: async (vid, func, args) => {
+        if (isProfileOrRunAborted()) throw new Error('Đã dừng bởi người dùng');
         const realId = resolveRealTab(vid);
         if (!realId) {
           throw new Error(`Không tìm thấy tab shop ảo #${vid}`);
@@ -530,16 +546,19 @@ export async function runMarketingFlow(
         return deps.execInWebContents(realId, func, args);
       },
       ensureDbg: async (vid) => {
+        if (isProfileOrRunAborted()) throw new Error('Đã dừng bởi người dùng');
         const realId = resolveRealTab(vid);
         if (!realId) throw new Error(`Không tìm thấy tab shop ảo #${vid} để gắn debugger`);
         await deps.ensureDbg(realId);
       },
       trustedClick: async (vid, x, y) => {
+        if (isProfileOrRunAborted()) throw new Error('Đã dừng bởi người dùng');
         const realId = resolveRealTab(vid);
         if (!realId) throw new Error(`Không tìm thấy tab shop ảo #${vid} để trustedClick`);
         await deps.trustedClick(realId, x, y);
       },
       dbgSend: async (target, method, params) => {
+        if (isProfileOrRunAborted()) throw new Error('Đã dừng bởi người dùng');
         const realId = resolveRealTab(target?.tabId ?? workerCtx.shopTabId ?? undefined);
         if (!realId) throw new Error('Không tìm thấy tab shop để dbgSend');
         return deps.dbgSend(realId, method, params);
@@ -549,7 +568,8 @@ export async function runMarketingFlow(
         if (!realId || !deps.dbgDetach) return;
         await deps.dbgDetach(realId);
       },
-      sleepOverride: deps.sleep ? (ms) => deps.sleep!(ms, signal) : undefined,
+      sleepOverride: (ms) =>
+        deps.sleep ? deps.sleep(ms, profileSignal) : sleepOrReject(ms, profileSignal),
       getCookie: async (_vid, name) => {
         if (!deps.getCookie || activeProfileId <= 0) return null;
         return deps.getCookie(activeProfileId, name);
@@ -578,14 +598,21 @@ export async function runMarketingFlow(
       }
 
       log('info', `[${profile.name}] Mở danh sách shop (/portal/shop)...`);
-      const picker = await deps.ensurePickerAndReadShops(profile, signal);
-      if (signal.aborted) {
-        globalAborted = true;
+      const picker = await deps.ensurePickerAndReadShops(profile, profileSignal);
+      if (isProfileOrRunAborted()) {
+        profileAborted = true;
+        if (signal.aborted) globalAborted = true;
+        if (deps.getProfileAbortReason?.(profile.profileId) === 'verify') {
+          profileCaptcha = true;
+          anyProfileCaptcha = true;
+          emitStatus({ captcha: true });
+        }
         return;
       }
       if (!picker.ok) {
         if (picker.needsHuman) {
-          globalCaptcha = true;
+          profileCaptcha = true;
+          anyProfileCaptcha = true;
           emitStatus({ captcha: true });
         }
         log('error', `[${profile.name}] Không mở/đọc được danh sách shop: ${picker.message}`);
@@ -593,11 +620,12 @@ export async function runMarketingFlow(
       }
 
       for (const program of orderedPrograms) {
-        if (signal.aborted) {
-          globalAborted = true;
+        if (isProfileOrRunAborted()) {
+          profileAborted = true;
+          if (signal.aborted) globalAborted = true;
           return;
         }
-        if (globalCaptcha) return;
+        if (profileCaptcha) return;
 
         lastActiveProgram = program;
         const loai = programKindToLoai(program);
@@ -635,7 +663,8 @@ export async function runMarketingFlow(
               hetKhung: false,
               soShopChuaChay: plan.shops.length,
               ngayDich: plan.ngayDichFlash,
-              soShopTungThay: program === 'flash' ? plan.flashSoShopTungThay : null
+              soShopTungThay: program === 'flash' ? plan.flashSoShopTungThay : null,
+              isAutoRun: !input.manual
             });
           }
           continue;
@@ -660,7 +689,8 @@ export async function runMarketingFlow(
               hetKhung: false,
               soShopChuaChay: 0,
               ngayDich: plan.ngayDichFlash,
-              soShopTungThay: program === 'flash' ? plan.flashSoShopTungThay : null
+              soShopTungThay: program === 'flash' ? plan.flashSoShopTungThay : null,
+              isAutoRun: !input.manual
             });
           }
           continue;
@@ -675,11 +705,12 @@ export async function runMarketingFlow(
         let hanChotDaCham: string | null = null;
 
         for (let i = 0; i < pendingShops.length; i++) {
-          if (signal.aborted) {
-            globalAborted = true;
+          if (isProfileOrRunAborted()) {
+            profileAborted = true;
+            if (signal.aborted) globalAborted = true;
             break;
           }
-          if (globalCaptcha) break;
+          if (profileCaptcha) break;
 
           // Flash Sale auto cutoff (22:15)
           if (!input.manual && program === 'flash' && plan.hanChotIso) {
@@ -695,6 +726,7 @@ export async function runMarketingFlow(
 
           const shop = pendingShops[i];
           const shopDisplay = shop.shopName || shop.shopLogin || shop.shopKey;
+          let shopError: string | null = null;
           activeShopKey = shop.shopKey;
           activeToken = `${profile.profileId}-${shop.shopKey}-${program}-${nowFn()}`;
           activeCaptcha = false;
@@ -711,9 +743,10 @@ export async function runMarketingFlow(
             phaseText: `[${profile.name}][${label}] (${i + 1}/${pendingShops.length}) Đang mở shop ${shopDisplay}...`
           });
 
-          const openRes = await deps.openShopTab(profile.profileId, shop.rowKey, signal);
-          if (signal.aborted) {
-            globalAborted = true;
+          const openRes = await deps.openShopTab(profile.profileId, shop.rowKey, profileSignal);
+          if (isProfileOrRunAborted()) {
+            profileAborted = true;
+            if (signal.aborted) globalAborted = true;
             break;
           }
           if (!openRes.ok || !openRes.tabId) {
@@ -722,7 +755,8 @@ export async function runMarketingFlow(
             const msg = openRes.message || 'Không mở được tab shop';
             if (openRes.needsHuman) {
               programCaptcha = true;
-              globalCaptcha = true;
+              profileCaptcha = true;
+              anyProfileCaptcha = true;
               emitStatus({ captcha: true });
             }
             log('error', `[${profile.name}][${label}] ${shopDisplay}: ${msg}`);
@@ -787,13 +821,15 @@ export async function runMarketingFlow(
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            programError = msg;
-            activeVendorResult = activeVendorResult ?? {
-              daTao: false,
-              soSanPham: 0,
-              buocHong: [{ ten: label, loi: msg }]
-            };
-            log('error', `[${profile.name}][${label}] ${shopDisplay} ngoại lệ: ${msg}`);
+            shopError = msg;
+            if (!isProfileOrRunAborted()) {
+              activeVendorResult = activeVendorResult ?? {
+                daTao: false,
+                soSanPham: 0,
+                buocHong: [{ ten: label, loi: msg }]
+              };
+              log('error', `[${profile.name}][${label}] ${shopDisplay} ngoại lệ: ${msg}`);
+            }
           } finally {
             if (pendingSkuCommits.length > 0) {
               await Promise.allSettled(pendingSkuCommits);
@@ -808,16 +844,29 @@ export async function runMarketingFlow(
             }
           }
 
-          processedCount++;
           const parsed = activeVendorResult as ParsedVendorResult | null;
           const shopCaptcha = Boolean(activeCaptcha || parsed?.captcha || parsed?.ketQua?.captcha);
           const daTao = Boolean(parsed?.daTao ?? parsed?.ketQua?.daTao);
+
+          if (isProfileOrRunAborted() && !daTao && !shopCaptcha) {
+            profileAborted = true;
+            if (signal.aborted) globalAborted = true;
+            if (deps.getProfileAbortReason?.(profile.profileId) === 'verify') {
+              programCaptcha = true;
+              profileCaptcha = true;
+              anyProfileCaptcha = true;
+              emitStatus({ captcha: true });
+            }
+            break;
+          }
+
+          processedCount++;
           const boQua = parsed?.boQua ?? parsed?.ketQua?.boQua ?? null;
           const soSanPham = Number(parsed?.soSanPham ?? parsed?.ketQua?.soSanPham ?? 0);
           const soKhungDaTao = Number(parsed?.soKhungDaTao ?? 0);
           const soTaiChe = Number(parsed?.soTaiChe ?? 0);
           const canhBao = parsed?.canhBao ?? parsed?.ketQua?.canhBao ?? [];
-          const errText = daTao || boQua ? null : summarizeError(parsed, programError);
+          const errText = daTao || boQua ? null : summarizeError(parsed, shopError);
 
           const ngayMaiKhongDo = Boolean(parsed?.ngayMaiKhongDo);
           if (ngayMaiKhongDo) {
@@ -826,7 +875,8 @@ export async function runMarketingFlow(
 
           if (shopCaptcha) {
             programCaptcha = true;
-            globalCaptcha = true;
+            profileCaptcha = true;
+            anyProfileCaptcha = true;
             emitStatus({ captcha: true });
           }
 
@@ -869,9 +919,9 @@ export async function runMarketingFlow(
           }
 
           if (isDiagnostic) {
-            if (programError) {
+            if (shopError) {
               totalFailed++;
-              log('error', `[${profile.name}][Dò ${label}] ${shopDisplay}: Hỏng — ${errText || programError}`);
+              log('error', `[${profile.name}][Dò ${label}] ${shopDisplay}: Hỏng — ${errText || shopError}`);
             } else {
               totalCreated++;
               log('success', `[${profile.name}][Dò ${label}] ${shopDisplay}: Đã dò DOM xong.`);
@@ -898,7 +948,7 @@ export async function runMarketingFlow(
             break;
           }
 
-          if (i < pendingShops.length - 1 && !signal.aborted && !globalCaptcha) {
+          if (i < pendingShops.length - 1 && !isProfileOrRunAborted() && !profileCaptcha) {
             const restMs = pickRestMs(settings, randomFn);
             if (restMs > 0) {
               const sec = Math.round(restMs / 1000);
@@ -906,7 +956,7 @@ export async function runMarketingFlow(
                 phaseText: `[${profile.name}][${label}] Nghỉ ${sec}s trước khi sang shop kế...`
               });
               log('info', `[${profile.name}][${label}] Nghỉ ${sec}s trước khi sang shop tiếp theo.`);
-              await sleepFn(restMs, signal);
+              await sleepFn(restMs, profileSignal).catch(() => undefined);
             }
           }
         }
@@ -924,11 +974,12 @@ export async function runMarketingFlow(
             ngayMaiKhongDo: sawNgayMaiKhongDo,
             hanChotDaCham,
             ngayDich: plan.ngayDichFlash,
-            soShopTungThay: program === 'flash' ? plan.flashSoShopTungThay : null
+            soShopTungThay: program === 'flash' ? plan.flashSoShopTungThay : null,
+            isAutoRun: !input.manual
           });
         }
 
-        if (globalCaptcha || signal.aborted) {
+        if (profileCaptcha || profileAborted || isProfileOrRunAborted()) {
           if (signal.aborted) globalAborted = true;
           return;
         }
@@ -956,7 +1007,6 @@ export async function runMarketingFlow(
           globalAborted = true;
           break;
         }
-        if (globalCaptcha) break;
         const idx = nextTargetIndex++;
         if (idx >= targets.length) break;
         await executeProfile(targets[idx]);
@@ -974,16 +1024,16 @@ export async function runMarketingFlow(
   ];
   if (conflictSkippedProfiles > 0) parts.push(`Xung đột PM: ${conflictSkippedProfiles} hồ sơ`);
   if (cutoffHit) parts.push('Chạm giờ chốt Flash 22:15');
-  if (globalCaptcha) parts.push('Dừng do /verify');
+  if (anyProfileCaptcha) parts.push('Dừng do /verify');
   if (globalAborted) parts.push('Đã dừng theo yêu cầu');
 
   const summary = parts.join(' · ');
-  const ok = !globalCaptcha && !globalAborted && totalFailed === 0;
+  const ok = !anyProfileCaptcha && !globalAborted && totalFailed === 0;
   emitStatus({
     running: false,
     currentShop: null,
     currentProgram: lastActiveProgram,
-    captcha: globalCaptcha,
+    captcha: anyProfileCaptcha,
     phaseText: summary,
     summaryText: summary,
     ok,

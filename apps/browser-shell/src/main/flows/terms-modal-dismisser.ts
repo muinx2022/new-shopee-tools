@@ -1,6 +1,6 @@
 import type { WebContents } from 'electron';
 import { classifyShopeeTabAlert, isBanhangUrl, isShopPickerUrl } from '../shopee-url-classifier';
-import { detachTrustedDebugger, trustedClick } from '../trusted-input';
+import { acquireTrustedDebuggerLease, detachTrustedDebugger, trustedClick } from '../trusted-input';
 import { execPageFn, type Point } from './page-scripts';
 
 export type { Point };
@@ -34,6 +34,7 @@ export interface TermsModalIo {
   getUrl: () => string;
   inspect: () => Promise<TermsModalInspection>;
   isDebuggerAttached: () => boolean;
+  acquireDebuggerLease?: () => Promise<() => void>;
   click: (x: number, y: number) => Promise<void>;
   detachDebugger: () => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -488,6 +489,7 @@ function createWebContentsIo(wc: WebContents): TermsModalIo {
     getUrl: () => (wc.isDestroyed() ? '' : wc.getURL()),
     inspect: () => execPageFn(wc, pageInspectTermsModal),
     isDebuggerAttached: () => !wc.isDestroyed() && wc.debugger.isAttached(),
+    acquireDebuggerLease: () => acquireTrustedDebuggerLease(wc),
     click: (x: number, y: number) => trustedClick(wc, x, y),
     detachDebugger: () => detachTrustedDebugger(wc),
     sleep: defaultSleep
@@ -554,8 +556,15 @@ export async function dismissTermsModalOnWebContents(
     }
 
     const alreadyAttached = io.isDebuggerAttached();
+    let releaseLease: (() => void) | null = null;
     let didClick = false;
     let cur = state;
+
+    const ensureLeaseBeforeClick = async () => {
+      if (!releaseLease && io.acquireDebuggerLease) {
+        releaseLease = await io.acquireDebuggerLease();
+      }
+    };
 
     try {
       for (let i = 0; i < maxAttempts; i++) {
@@ -582,6 +591,7 @@ export async function dismissTermsModalOnWebContents(
               continue;
             }
           } else {
+            await ensureLeaseBeforeClick();
             didClick = true;
             await io.click(cur.checkboxPoint.x, cur.checkboxPoint.y);
 
@@ -611,6 +621,7 @@ export async function dismissTermsModalOnWebContents(
         if (guardBeforeConfirm) return { dismissed: false, reason: guardBeforeConfirm, attempts };
 
         if (cur.confirmPoint && !cur.confirmDisabled) {
+          await ensureLeaseBeforeClick();
           didClick = true;
           await io.click(cur.confirmPoint.x, cur.confirmPoint.y);
 
@@ -653,6 +664,9 @@ export async function dismissTermsModalOnWebContents(
     } finally {
       if (didClick && !alreadyAttached) {
         io.detachDebugger();
+      }
+      if (releaseLease) {
+        releaseLease();
       }
     }
 

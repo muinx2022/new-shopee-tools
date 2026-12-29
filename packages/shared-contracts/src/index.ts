@@ -1548,40 +1548,75 @@ export function isAllowedPickupProvince(value: string | null | undefined): value
 export function validateOrdersWebhookUrl(url: string | null | undefined): string | null {
   if (!url || !url.trim()) return null;
   const u = url.trim();
-  const lower = u.toLowerCase();
 
-  if (lower.includes('api.telegram.org')) {
-    if (!(lower.includes('api.telegram.org/bot') && lower.includes('/sendmessage'))) {
+  let parsed: URL;
+  try {
+    parsed = new URL(u);
+  } catch {
+    return 'URL phải là webhook Slack / Discord / Telegram hợp lệ.';
+  }
+
+  if (parsed.protocol !== 'https:') {
+    return 'URL webhook phải dùng giao thức https://.';
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'api.telegram.org') {
+    if (!/^\/bot[^/]+\/sendmessage$/i.test(parsed.pathname)) {
       return 'URL Telegram phải đúng dạng https://api.telegram.org/bot<token>/sendMessage?chat_id=<id> (đừng dán URL getUpdates).';
     }
-    const q = u.indexOf('?');
-    let chatId = '';
-    if (q >= 0) {
-      const query = u.slice(q + 1);
-      for (const pair of query.split('&')) {
-        const eq = pair.indexOf('=');
-        const key = eq < 0 ? pair : pair.slice(0, eq);
-        if (key.toLowerCase() === 'chat_id') {
-          chatId = eq < 0 ? '' : decodeURIComponent(pair.slice(eq + 1));
-          break;
-        }
-      }
-    }
-    if (!chatId.trim()) {
+    const chatId = (parsed.searchParams.get('chat_id') ?? '').trim();
+    if (!chatId) {
       return 'URL Telegram thiếu ?chat_id=...';
     }
     return null;
   }
 
-  if (
-    lower.includes('hooks.slack.com') ||
-    lower.includes('discord.com/api/webhooks') ||
-    lower.includes('discordapp.com/api/webhooks')
-  ) {
+  if (host === 'hooks.slack.com') {
+    if (!/^\/services\/[^/]+\/[^/]+\/[^/]+/i.test(parsed.pathname)) {
+      return 'URL Slack webhook phải đúng dạng https://hooks.slack.com/services/...';
+    }
+    return null;
+  }
+
+  if (host === 'discord.com' || host === 'discordapp.com') {
+    if (!/^\/api\/webhooks\/\d+\/[^/]+/i.test(parsed.pathname)) {
+      return 'URL Discord webhook phải đúng dạng https://discord.com/api/webhooks/<id>/<token>.';
+    }
     return null;
   }
 
   return 'URL phải là webhook Slack / Discord / Telegram.';
+}
+
+export function validateOrdersGsheetWebAppUrl(rawUrl: string | null | undefined): string | null {
+  const u = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!u) {
+    return 'Chưa cấu hình URL Web App Apps Script.';
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(u);
+  } catch {
+    return 'URL Web App Apps Script không hợp lệ.';
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const pathLower = parsed.pathname.toLowerCase();
+  if (host === 'docs.google.com' && pathLower.includes('/spreadsheets/')) {
+    return 'Đây là link bảng tính Google Sheets, không phải URL Web App Apps Script. Hãy triển khai Web App và dán URL https://script.google.com/macros/s/.../exec.';
+  }
+
+  if (parsed.protocol !== 'https:') {
+    return 'URL Web App Apps Script phải dùng giao thức https://.';
+  }
+
+  if (host !== 'script.google.com' || !pathLower.includes('/macros/')) {
+    return 'URL Web App Apps Script phải có dạng https://script.google.com/macros/s/.../exec.';
+  }
+
+  return null;
 }
 
 export interface OrdersNotifyConfigDto {
@@ -2118,6 +2153,7 @@ export interface MktFinalizeProgramRunInput {
   ngayDich?: string | null;
   soShopTungThay?: number | null;
   nowLocal?: string | null;
+  isAutoRun?: boolean;
 }
 
 export interface MktFinalizeProgramRunResponseDto {
@@ -2148,6 +2184,20 @@ export interface MktCheckDueSchedulesInput {
   claimAttempt?: boolean | null;
   includePlan?: boolean | null;
   maxItems?: number | null;
+  onePerProfile?: boolean;
+  excludeProfileIds?: number[];
+}
+
+export interface MktClaimAutoAttemptInput {
+  profileId: number;
+  loai: MktLoaiNumber;
+  touchCooldownOnly?: boolean;
+}
+
+export interface MktClaimAutoAttemptResponseDto {
+  claimed: boolean;
+  attemptsToday: number;
+  cooldownUpdated: boolean;
 }
 
 export interface MktListShopResultsByDayInput {

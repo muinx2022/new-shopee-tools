@@ -14,6 +14,7 @@ import type { SessionManager } from '../session-manager';
 import type { SidecarClient } from '../sidecar-client';
 import type { TabManager } from '../tab-manager';
 import { classifyShopeeTabAlert, isBanhangUrl } from '../shopee-url-classifier';
+import { loadUrlSafe, raceWithAbort } from './flow-common';
 import {
   ensureSyncCoreInjected,
   parseExpectedShopId,
@@ -1049,7 +1050,7 @@ export async function runDraftUiWithReloadLoop(
       if (shouldReloadVerify) {
         emptyVerifyPasses++;
         onProgress?.('Đang tải lại trang Bản nháp để kiểm tra còn sót SP nháp không...');
-        const check = await io.reloadAndCheckRemainingDrafts!(signal);
+        const check = await raceWithAbort(io.reloadAndCheckRemainingDrafts!(signal), signal);
         const afterCheckGuard = checkStopOrAlert();
         if (afterCheckGuard) return afterCheckGuard;
         if (check.rows > 0 || (typeof check.total === 'number' && check.total > 0)) {
@@ -1430,7 +1431,7 @@ export function createWebContentsDraftIo(
       if (wc.isDestroyed() || signal?.aborted) {
         return { rows: 0, total: 0 };
       }
-      await wc.loadURL(DRAFT_LIST_URL).catch(() => undefined);
+      await loadUrlSafe(wc, DRAFT_LIST_URL, { timeoutMs: 25_000, signal }).catch(() => undefined);
       await waitForWcFinishLoad(wc, 25_000, signal);
       if (wc.isDestroyed() || signal?.aborted || !isDraftListUrl(wc.getURL())) {
         return { rows: 0, total: null };

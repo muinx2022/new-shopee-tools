@@ -62,7 +62,9 @@ public sealed class SidecarDispatcherTests : IDisposable
         // 1. system.ping
         var ping = await CallAsync(dispatcher, 1, "system.ping");
         Assert.True(ping.GetProperty("ok").GetBoolean());
-        Assert.Equal("1.1.0", ping.GetProperty("version").GetString());
+        var pingVersion = ping.GetProperty("version").GetString();
+        Assert.Equal(SidecarDispatcher.SidecarVersion, pingVersion);
+        Assert.Matches(@"^\d+\.\d+\.\d+$", pingVersion!);
         Assert.Equal(_db.DataDir, ping.GetProperty("dataDir").GetString());
         Assert.Equal(_db.DbPath, ping.GetProperty("dbPath").GetString());
 
@@ -442,6 +444,14 @@ public sealed class SidecarDispatcherTests : IDisposable
                 process.Kill(entireProcessTree: true);
             }
         }
+    }
+
+    [Fact]
+    public void SidecarVersion_MatchesAssemblyVersion_AndIsSemVer()
+    {
+        var expected = typeof(SidecarDispatcher).Assembly.GetName().Version!.ToString(3);
+        Assert.Equal(expected, SidecarDispatcher.SidecarVersion);
+        Assert.Matches(@"^\d+\.\d+\.\d+$", SidecarDispatcher.SidecarVersion);
     }
 
     private static string ResolveDotnetExecutable()

@@ -552,9 +552,9 @@ public sealed class HarvestTests : IDisposable
         await using var manager = new HarvestSidecarManager(_db, hubClient, startWorker: false);
         var dispatcher = new SidecarDispatcher(_db, hubClient, harvestManager: manager);
 
-        // 0. Ping version 1.1.0
+        // 0. Ping version matches SidecarDispatcher.SidecarVersion
         var ping = await CallRpcAsync(dispatcher, "system.ping");
-        Assert.Equal("1.1.0", ping.GetProperty("version").GetString());
+        Assert.Equal(SidecarDispatcher.SidecarVersion, ping.GetProperty("version").GetString());
 
         // 1. harvest.getSettings (defaults)
         var defaults = await CallRpcAsync(dispatcher, "harvest.getSettings");

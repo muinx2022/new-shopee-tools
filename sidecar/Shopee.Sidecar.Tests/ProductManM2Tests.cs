@@ -536,6 +536,33 @@ public sealed class ProductManM2Tests : IDisposable
         Assert.Equal(1, delAllRes.GetProperty("markedBatches").GetInt32());
     }
 
+    [Fact]
+    public async Task EnsureInterruptedMarkedAsync_ConcurrentCalls_And_ProtectsLiveBatch()
+    {
+        using var hubClient = new HubSyncClient();
+        await using var mgr = new ProductManExportManager(_db, hubClient);
+
+        // Pre-existing running batch left over from an earlier crashed process.
+        await mgr.Store.CreateBatchAsync("stale-batch-1", "shop-a", "Shop A", _tempDir);
+
+        // Concurrent startup calls must mark stale batch failed cleanly without racing.
+        await Task.WhenAll(
+            mgr.EnsureInterruptedMarkedAsync(CancellationToken.None),
+            mgr.EnsureInterruptedMarkedAsync(CancellationToken.None),
+            mgr.EnsureInterruptedMarkedAsync(CancellationToken.None));
+
+        var afterStartup = await mgr.ListBatchesAsync();
+        var stale = Assert.Single(afterStartup, b => b.BatchId == "stale-batch-1");
+        Assert.Equal("failed", stale.State);
+
+        // Live batch created after startup gate ran must remain running on subsequent ListBatchesAsync calls.
+        await mgr.Store.CreateBatchAsync("live-batch-2", "shop-a", "Shop A", _tempDir);
+        await mgr.EnsureInterruptedMarkedAsync(CancellationToken.None);
+        var afterLive = await mgr.ListBatchesAsync();
+        var live = Assert.Single(afterLive, b => b.BatchId == "live-batch-2");
+        Assert.Equal("running", live.State);
+    }
+
     private static void CreateSourceWorkbook(string path, string sheetName, IReadOnlyList<(string Link, string Sku)> rows)
     {
         using var wb = new XLWorkbook();

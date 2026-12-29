@@ -682,6 +682,40 @@ public sealed class OrdersO1Tests : IDisposable
         Assert.Equal(["RC_P1_DS_ID", "RC_P1_DS_LOGIN", "RC_P1_DS_ROWKEY", "RC_P1_STATE"], rpcCodes);
     }
 
+    [Fact]
+    public void UpsertOrders_PreservesStatusCancelReasonAndDescription_WhenPartialRowPassesNull()
+    {
+        var ctx = new OrderSyncContext(ProfileId: null, ShopId: "901", ShopRowKey: "rk-901", ShopName: "Shop 901", ShopLogin: "shop901", Source: "list");
+        var now = new DateTimeOffset(2026, 12, 25, 8, 0, 0, TimeSpan.Zero);
+
+        var initial = MakeRow("261225PARTIAL1", "111", "Đã hủy") with
+        {
+            StatusDescription = "Người mua yêu cầu hủy",
+            CancelReason = "Đổi ý",
+            PreparedAt = "2026-12-25T14:30:00+07:00",
+        };
+        _db.UpsertOrders([initial], ctx, now);
+        _db.MarkOrdersHubSynced(["261225PARTIAL1"], now);
+
+        var partial = MakeRow("261225PARTIAL1", "111", status: null!) with
+        {
+            Status = null,
+            StatusDescription = null,
+            CancelReason = null,
+            BuyerName = "buyer_updated",
+        };
+        _db.UpsertOrders([partial], ctx, now.AddMinutes(5));
+
+        var res = _db.QueryOrders(new OrdersQueryRequest(Search: "261225PARTIAL1"));
+        var row = Assert.Single(res.Orders);
+        Assert.Equal("Đã hủy", row.Status);
+        Assert.Equal("Người mua yêu cầu hủy", row.StatusDescription);
+        Assert.Equal("Đổi ý", row.CancelReason);
+        Assert.Equal("buyer_updated", row.BuyerName);
+        Assert.Equal("2026-12-25T07:30:00.0000000+00:00", row.PreparedAt);
+        Assert.NotNull(row.HubSyncedAt);
+    }
+
     private static NormalizedOrderRow MakeRow(string sn, string shopeeOrderId, string status, long? finalAmount = null) =>
         new(
             OrderSn: sn,

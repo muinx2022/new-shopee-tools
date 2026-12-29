@@ -486,8 +486,10 @@ describe('prepareOneOrder', () => {
     const clock = makeClock();
     let anyModalChecks = 0;
     let shipModalOpen = false;
+    let printClicked = false;
     const trustedClick = vi.fn(async (x, y) => {
       if (x === 200 && y === 300) shipModalOpen = true;
+      if (x === 350 && y === 450) printClicked = true;
     });
     const ops = createMockPrepareTabOps({
       modalHasTitle: vi.fn(async (re) => {
@@ -499,7 +501,7 @@ describe('prepareOneOrder', () => {
         // First call reports modal mounting, second call clear
         return anyModalChecks === 1;
       }),
-      listTabIds: vi.fn(() => (shipModalOpen ? ['shop-tab-1', 'slip-tab-1'] : ['shop-tab-1'])),
+      listTabIds: vi.fn(() => (printClicked ? ['shop-tab-1', 'slip-tab-1'] : ['shop-tab-1'])),
       trustedClick
     });
 

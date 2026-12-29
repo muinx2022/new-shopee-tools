@@ -51,6 +51,7 @@ import type { SidecarClient } from '../sidecar-client';
 import { classifyShopeeTabAlert, isBanhangUrl } from '../shopee-url-classifier';
 import type { TabManager } from '../tab-manager';
 import { trustedClick } from '../trusted-input';
+import { closeOrReturnShopTab, loadUrlSafe } from './flow-common';
 import { execPageFn, pageLocateByText, type Point } from './page-scripts';
 import {
   MAX_ORDER_FINALS,
@@ -204,6 +205,7 @@ export interface OrdersDetailTabOps {
   readFinalAmount: () => Promise<string>;
   diagnoseFinalAmount: () => Promise<FinalAmountDiag>;
   readOrderProducts: (maxItems: number) => Promise<RawScrapedProduct[]>;
+  activate?: () => void;
   close: () => Promise<void>;
 }
 
@@ -388,8 +390,7 @@ export function resolveTargetShopRowKeysForProfile(
     return [];
   }
   const allowed = new Set(custom);
-  const filtered = allRowKeys.filter((rk) => allowed.has(rk));
-  return filtered.length > 0 ? filtered : [...allRowKeys];
+  return allRowKeys.filter((rk) => allowed.has(rk));
 }
 
 export function createIdleOrdersCheckStatus(): OrdersCheckRunStatusDto {
@@ -928,6 +929,7 @@ export async function runCheckOrdersForShop(
 
       if (validTargets.length > 0) {
         let detailHandle: { tabId: string; ops: OrdersDetailTabOps } | null = null;
+        let keepDetailForHuman = false;
         try {
           detailHandle = await deps.openBackgroundDetailTab(
             ORDER_DETAIL_PREFIX + (firstId || validTargets[0].shopeeOrderId)
@@ -945,6 +947,12 @@ export async function runCheckOrdersForShop(
 
               const detailAlert = classifyShopeeTabAlert(detailHandle.ops.getUrl());
               if (detailAlert) {
+                keepDetailForHuman = true;
+                if (detailHandle.ops.activate) {
+                  detailHandle.ops.activate();
+                } else {
+                  deps.activateTab?.(detailHandle.tabId);
+                }
                 result.needsHuman = true;
                 result.error = alertMessage(detailAlert);
                 deps.onLog?.('warn', 'orders', `${logPrefix}Tab chi tiết đơn gặp ${detailAlert}: ${detailHandle.ops.getUrl()}`);
@@ -995,7 +1003,7 @@ export async function runCheckOrdersForShop(
             }
           }
         } finally {
-          if (detailHandle) {
+          if (detailHandle && !keepDetailForHuman) {
             await detailHandle.ops.close().catch(() => undefined);
           }
         }
@@ -1193,7 +1201,7 @@ export async function runCheckOrdersForShop(
               result.ok = false;
               result.pickupAddressStatus = 'captcha';
               result.needsHuman = true;
-              result.error = 'Phát hiện trang xác minh (/verify) khi đặt địa chỉ lấy hàng.';
+              result.error = alertMessage(addrRes.authAlert ?? 'verify');
               result.warnings.push(result.error);
               deps.activateTab?.(tabId);
               return result;
@@ -1243,7 +1251,7 @@ export async function runCheckOrdersForShop(
               if (prepRes.status === 'captcha') {
                 pickupCaptcha = true;
                 result.needsHuman = true;
-                result.error = 'Phát hiện trang xác minh (/verify) khi chuẩn bị hàng.';
+                result.error = alertMessage(prepRes.authAlert ?? 'verify');
                 result.warnings.push(result.error);
                 deps.activateTab?.(tabId);
                 break;
@@ -1326,7 +1334,7 @@ export async function runCheckOrdersForShop(
                 if (rev.captcha) {
                   pickupCaptcha = true;
                   result.needsHuman = true;
-                  result.error = 'Phát hiện trang xác minh (/verify) khi trả địa chỉ lấy hàng.';
+                  result.error = alertMessage(rev.authAlert ?? 'verify');
                   deps.activateTab?.(tabId);
                 }
               } catch (revErr) {
@@ -1360,7 +1368,7 @@ export async function runCheckOrdersForShop(
               result.ok = false;
               result.pickupAddressStatus = 'captcha';
               result.needsHuman = true;
-              result.error = 'Phát hiện trang xác minh (/verify) khi thử lại địa chỉ lấy hàng.';
+              result.error = alertMessage(addrRes.authAlert ?? 'verify');
               result.warnings.push(result.error);
               deps.activateTab?.(tabId);
               return result;
@@ -1398,7 +1406,7 @@ export async function runCheckOrdersForShop(
                 if (rev.captcha) {
                   pickupCaptcha = true;
                   result.needsHuman = true;
-                  result.error = 'Phát hiện trang xác minh (/verify) khi trả địa chỉ lấy hàng.';
+                  result.error = alertMessage(rev.authAlert ?? 'verify');
                   deps.activateTab?.(tabId);
                 }
               } catch (revErr) {
@@ -1466,7 +1474,7 @@ export async function runCheckOrdersForShop(
             if (dl.captcha) {
               pickupCaptcha = true;
               result.needsHuman = true;
-              result.error = 'Phát hiện trang xác minh (/verify) khi tải lại phiếu thiếu.';
+              result.error = alertMessage(dl.authAlert ?? 'verify');
               result.warnings.push(result.error);
               deps.activateTab?.(tabId);
               break;
@@ -1668,7 +1676,9 @@ async function runReturnCheckIsolated(ctx: {
     if (alert) {
       result.returnStatus = alert === 'verify' ? 'captcha' : 'login';
       result.needsHuman = true;
-      result.warnings.push(`Trang trả hàng gặp ${alert} — bỏ lượt check trả hàng (đơn hàng vẫn OK).`);
+      result.error = result.error || alertMessage(alert);
+      result.warnings.push(`Trang trả hàng gặp ${alert} — dừng để người dùng xử lý (${result.error}).`);
+      deps.activateTab?.(params.tabId);
       return;
     }
     try {
@@ -2257,7 +2267,8 @@ export async function runCheckOrdersMultiShop(
       status.results.push(shopResult);
       if (needsHuman) {
         keepForHuman = true;
-        return finish(shopResult.error || 'Cần xử lý thủ công (/verify hoặc đăng nhập).', shopResult.error);
+        const humanErr = shopResult.error || 'Tạm dừng: cần xác minh (/verify) hoặc đăng nhập lại.';
+        return finish(humanErr, humanErr);
       }
       if (aborted || signal?.aborted) {
         const okCount = status.results.filter((r) => r.ok).length;
@@ -2643,7 +2654,7 @@ export function createWebContentsOrderTabOps(
     getUrl: () => (wc.isDestroyed() ? '' : wc.getURL()),
     loadUrl: async (url, timeoutMs, signal) => {
       if (wc.isDestroyed()) throw new Error('Tab đã đóng');
-      await wc.loadURL(url);
+      await loadUrlSafe(wc, url, { timeoutMs, signal });
       await tabManager.waitForTabFinishLoad(tabId, timeoutMs, signal).catch(() => undefined);
     },
     trustedClick: (x, y) => trustedClick(wc, x, y),
@@ -2685,13 +2696,14 @@ export function createWebContentsOrderDetailTabOps(
       tabManager.waitForTabFinishLoad(tabId, timeoutMs, signal).catch(() => undefined),
     loadUrl: async (url, timeoutMs, signal) => {
       if (wc.isDestroyed()) throw new Error('Tab chi tiết đã đóng');
-      await wc.loadURL(url);
+      await loadUrlSafe(wc, url, { timeoutMs, signal });
       await tabManager.waitForTabFinishLoad(tabId, timeoutMs, signal).catch(() => undefined);
     },
     readFinalAmount: () => execPageFn(wc, pageReadFinalAmount),
     diagnoseFinalAmount: () => execPageFn(wc, pageChanDoanUocTinh),
     readOrderProducts: async (maxItems) =>
       safeParseJsonArray<RawScrapedProduct>(await execPageFn(wc, pageReadOrderProducts, [maxItems])),
+    activate: () => tabManager.activateTab(tabId),
     close: async () => {
       tabManager.closeTab(tabId);
     }
@@ -2785,17 +2797,15 @@ export async function runOrdersCheckElectron(
       },
       activateTab: (tabId) => tabManager.activateTab(tabId),
       closeOrReturnShop: async ({ tabId, sameTab, keepForHuman, signal: s }) => {
-        const tab = tabManager.getTab(tabId);
-        if (!tab || keepForHuman || tab.state.attentionRequired) return;
-        if (sameTab) {
-          const wc = tabManager.getWebContents(tabId);
-          if (wc && !wc.isDestroyed() && !s?.aborted) {
-            await wc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
-            await tabManager.waitForTabFinishLoad(tabId, 20_000, s).catch(() => undefined);
-          }
-        } else if (tab.state.role !== 'picker') {
-          tabManager.closeTab(tabId);
-        }
+        await closeOrReturnShopTab({
+          tabManager,
+          profile,
+          tabId,
+          sameTab,
+          keepForHuman,
+          signal: s,
+          returnUrl: getSellerReturnUrl(profile.loginType)
+        });
       },
       sidecar: {
         prepareFinals: (p) => sidecar.ordersPrepareFinals(p),

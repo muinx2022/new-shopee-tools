@@ -130,6 +130,8 @@ import type {
   MktBuildProgramPlanInput,
   MktCheckDueSchedulesInput,
   MktCheckDueSchedulesResponseDto,
+  MktClaimAutoAttemptInput,
+  MktClaimAutoAttemptResponseDto,
   MktConfigDto,
   MktDueScheduleItemDto,
   MktFinalizeProgramRunInput,
@@ -447,7 +449,7 @@ export class SidecarClient {
           // ignore
         }
         killGraceTimer = setTimeout(done, 500);
-      }, 2000);
+      }, 10_000);
 
       child.once('exit', done);
 
@@ -1256,6 +1258,12 @@ export class SidecarClient {
       15_000
     );
     return res.items ?? [];
+  }
+
+  mktClaimAutoAttempt(
+    input: MktClaimAutoAttemptInput
+  ): Promise<MktClaimAutoAttemptResponseDto> {
+    return this.call<MktClaimAutoAttemptResponseDto>('mkt.claimAutoAttempt', input, 15_000);
   }
 
   mktSyncHubProfiles(): Promise<MktSyncHubResultDto> {

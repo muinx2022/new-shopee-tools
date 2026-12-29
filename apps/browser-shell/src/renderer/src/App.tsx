@@ -237,9 +237,11 @@ export function App(): React.ReactElement {
   const xemBusyIds = progress.busyModuleProfiles?.xem ?? progress.busyProfileIds ?? [];
   const ordersBusyIds = progress.busyModuleProfiles?.orders ?? [];
   const marketingBusyIds = progress.busyModuleProfiles?.marketing ?? [];
+  const harvestBusyIds = progress.busyModuleProfiles?.harvest ?? [];
   const xemBusyProfileIdSet = useMemo(() => new Set(xemBusyIds), [xemBusyIds]);
   const ordersBusyProfileIdSet = useMemo(() => new Set(ordersBusyIds), [ordersBusyIds]);
   const marketingBusyProfileIdSet = useMemo(() => new Set(marketingBusyIds), [marketingBusyIds]);
+  const harvestBusyProfileIdSet = useMemo(() => new Set(harvestBusyIds), [harvestBusyIds]);
 
   const attentionByProfile = useMemo(() => {
     const map = new Map<number, 'verify' | 'login'>();
@@ -264,10 +266,16 @@ export function App(): React.ReactElement {
 
   const tabsCookieRefreshSignature = useMemo(
     () =>
-      tabs
-        .map((t) => `${t.id}|${t.url}|${t.isLoading ? 1 : 0}|${t.title}|${t.attentionRequired ?? ''}`)
-        .join('\n'),
-    [tabs]
+      selectedProfileId === null
+        ? ''
+        : tabs
+            .filter((t) => t.profileId === selectedProfileId)
+            .map(
+              (t) =>
+                `${t.id}|${t.url}|${t.isLoading ? 1 : 0}|${t.title}|${t.attentionRequired ?? ''}`
+            )
+            .join('\n'),
+    [tabs, selectedProfileId]
   );
   const lastTabsSigRef = useRef<string>('');
   useEffect(() => {
@@ -304,25 +312,61 @@ export function App(): React.ReactElement {
     return 'xem';
   }, [activeControlTab, settingsViewState.section, settingsViewState.returnTab]);
 
-  const isLaneBusyForConfig = useMemo(() => {
-    if (!selectedProfile) return false;
-    switch (effectiveSettingsLane) {
-      case 'orders':
-        return ordersBusyProfileIdSet.has(selectedProfile.id);
-      case 'marketing':
-        return marketingBusyProfileIdSet.has(selectedProfile.id);
-      case 'harvest':
-        return busyProfileIdSet.has(selectedProfile.id);
-      case 'xem':
-      default:
-        return progress.running || xemBusyProfileIdSet.has(selectedProfile.id);
+  const laneBusyMap = useMemo<Record<ProfileLane, boolean>>(() => {
+    if (!selectedProfile) {
+      return { xem: false, orders: false, marketing: false, harvest: false };
     }
+    return {
+      xem: progress.running || xemBusyProfileIdSet.has(selectedProfile.id),
+      orders: ordersBusyProfileIdSet.has(selectedProfile.id),
+      marketing: marketingBusyProfileIdSet.has(selectedProfile.id),
+      harvest: harvestBusyProfileIdSet.has(selectedProfile.id)
+    };
   }, [
     selectedProfile,
+    progress.running,
+    xemBusyProfileIdSet,
+    ordersBusyProfileIdSet,
+    marketingBusyProfileIdSet,
+    harvestBusyProfileIdSet
+  ]);
+
+  const activeConfigProfileBusyAnyModule = Boolean(
+    activeConfigProfile && busyProfileIdSet.has(activeConfigProfile.id)
+  );
+  const activeConfigSub = activeConfigProfile?.subaccountUser?.trim().toLowerCase() || null;
+  const isMarketingRunBlockedForConfig =
+    Boolean(progress.activeSlots?.includes('marketing')) ||
+    marketingBusyProfileIdSet.size > 0 ||
+    Boolean(activeConfigProfile && xemBusyProfileIdSet.has(activeConfigProfile.id)) ||
+    Boolean(
+      activeConfigSub &&
+        profiles.some(
+          (p) =>
+            xemBusyProfileIdSet.has(p.id) &&
+            (p.subaccountUser ?? '').trim().toLowerCase() === activeConfigSub
+        )
+    );
+
+  const isLaneBusyForConfig = useMemo(() => {
+    if (!activeConfigProfile) return false;
+    switch (effectiveSettingsLane) {
+      case 'orders':
+        return ordersBusyProfileIdSet.has(activeConfigProfile.id);
+      case 'marketing':
+        return marketingBusyProfileIdSet.has(activeConfigProfile.id);
+      case 'harvest':
+        return harvestBusyProfileIdSet.has(activeConfigProfile.id);
+      case 'xem':
+      default:
+        return progress.running || xemBusyProfileIdSet.has(activeConfigProfile.id);
+    }
+  }, [
+    activeConfigProfile,
     effectiveSettingsLane,
     ordersBusyProfileIdSet,
     marketingBusyProfileIdSet,
-    busyProfileIdSet,
+    harvestBusyProfileIdSet,
     progress.running,
     xemBusyProfileIdSet
   ]);
@@ -406,7 +450,7 @@ export function App(): React.ReactElement {
       const reqId = ++loadShopsReqRef.current;
       try {
         const list = await api.shops.list(profileId);
-        if (loadShopsReqRef.current !== reqId) return;
+        if (loadShopsReqRef.current !== reqId || selectedProfileIdRef.current !== profileId) return;
         setShops(list);
         setSelectedRowKeys((prev) => {
           const validKeys = new Set(list.map((s) => s.rowKey));
@@ -419,7 +463,7 @@ export function App(): React.ReactElement {
           return changed ? next : prev;
         });
       } catch (err) {
-        if (loadShopsReqRef.current !== reqId) return;
+        if (loadShopsReqRef.current !== reqId || selectedProfileIdRef.current !== profileId) return;
         setShops([]);
         setSelectedRowKeys(new Set());
         setUiError(`Không tải được danh sách shop: ${err instanceof Error ? err.message : String(err)}`);
@@ -439,18 +483,24 @@ export function App(): React.ReactElement {
 
   // Initial load & subscriptions
   useEffect(() => {
-    void api.sidecar.getStatus().then((st) => {
-      setSidecarStatus(st);
-      if (st.connected) {
-        void loadProfiles();
-        void loadHubConfig();
-      }
-    });
-    void api.browser.listTabs().then((res) => {
-      setTabs(res.tabs);
-    });
-    void api.browser.getWindowState().then(setBrowserWindowState);
-    void api.flows.getProgress().then(setProgress);
+    void api.sidecar
+      .getStatus()
+      .then((st) => {
+        setSidecarStatus(st);
+        if (st.connected) {
+          void loadProfiles();
+          void loadHubConfig();
+        }
+      })
+      .catch(() => undefined);
+    void api.browser
+      .listTabs()
+      .then((res) => {
+        setTabs(res.tabs);
+      })
+      .catch(() => undefined);
+    void api.browser.getWindowState().then(setBrowserWindowState).catch(() => undefined);
+    void api.flows.getProgress().then(setProgress).catch(() => undefined);
     void api.updater.getStatus().then(setUpdaterStatus).catch(() => undefined);
     void api.updater.getConfig().then(setUpdaterConfig).catch(() => undefined);
 
@@ -584,7 +634,7 @@ export function App(): React.ReactElement {
 
   const openAccountConfig = useCallback(
     (section: AccountConfigSection = 'all') => {
-      if (section !== 'hub' && !selectedProfileId) return;
+      if (section !== 'hub' && section !== 'orders' && !selectedProfileId) return;
       userNavEpochRef.current += 1;
       setUiError(null);
       setSettingsVisited(true);
@@ -1028,7 +1078,9 @@ export function App(): React.ReactElement {
                     ? `Có ${attentionTabCount} tab cần xác minh/đăng nhập — bấm để mở cửa sổ trình duyệt`
                     : 'Mở hoặc đưa cửa sổ Trình duyệt đa hồ sơ lên trước'
                 }
-                onClick={() => void api.browser.showWindow()}
+                onClick={() =>
+                  void runUiAction('Mở cửa sổ trình duyệt', () => api.browser.showWindow())
+                }
               >
                 {attentionTabCount > 0 ? '⚠️' : '🌐'} Trình duyệt ({tabs.length})
               </button>
@@ -1037,7 +1089,9 @@ export function App(): React.ReactElement {
                   type="button"
                   className="split-btn"
                   title="Chỉ ẩn cửa sổ trình duyệt (các tab và tác vụ vẫn tiếp tục chạy ngầm)"
-                  onClick={() => void api.browser.hideWindow()}
+                  onClick={() =>
+                    void runUiAction('Ẩn cửa sổ trình duyệt', () => api.browser.hideWindow())
+                  }
                 >
                   Ẩn
                 </button>
@@ -1315,9 +1369,11 @@ export function App(): React.ReactElement {
                   isCreating={accountTabCreating}
                   focusNonce={accountTabFocusNonce}
                   sessionRefreshNonce={sessionRefreshNonce}
+                  ordersConfigVersion={ordersConfigVersion}
                   sidecarConnected={sidecarStatus.connected}
                   isProfileBusy={selectedProfileBusyAnyModule}
                   isLaneBusy={isLaneBusyForConfig}
+                  laneBusyMap={laneBusyMap}
                   isMarketingRunBlocked={isMarketingRunBlocked}
                   tabs={tabs}
                   logs={logs}
@@ -1399,6 +1455,7 @@ export function App(): React.ReactElement {
                       ordersSelection={ordersSelection}
                       onOrdersSelectionChange={setOrdersSelection}
                       accountConfigVersion={ordersConfigVersion}
+                      onOrdersSettingsChanged={() => handleAccountSettingsChanged('orders')}
                       onOpenAccountConfig={openAccountConfig}
                       flowRunning={progress.running}
                       busyProfileIds={ordersBusyIds}
@@ -1486,12 +1543,13 @@ export function App(): React.ReactElement {
                       }
                       activeLane={effectiveSettingsLane}
                       sidecarConnected={sidecarStatus.connected}
-                      isProfileBusyAnyModule={selectedProfileBusyAnyModule}
-                      isMarketingRunBlocked={isMarketingRunBlocked}
+                      isProfileBusyAnyModule={activeConfigProfileBusyAnyModule}
+                      isMarketingRunBlocked={isMarketingRunBlockedForConfig}
                       isLaneBusy={isLaneBusyForConfig}
                       onClose={handleCloseAccountConfig}
                       onProfileSaved={handleProfileSaved}
                       onProfileDeleted={handleProfileDeleted}
+                      ordersConfigVersion={ordersConfigVersion}
                       onAccountSettingsChanged={handleAccountSettingsChanged}
                       onStartMarketingSingleRun={handleStartMarketingSingleRun}
                       onError={setUiError}

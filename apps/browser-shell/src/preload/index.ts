@@ -63,11 +63,36 @@ import type {
   ViewportBounds
 } from '@new-shopee-tools/shared-contracts';
 
+type ChannelListenerEntry = {
+  listener: (event: Electron.IpcRendererEvent, payload: unknown) => void;
+  handlers: Set<(payload: unknown) => void>;
+};
+
+const channelListeners = new Map<string, ChannelListenerEntry>();
+
 function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
-  const handler = (_event: Electron.IpcRendererEvent, payload: T) => cb(payload);
-  ipcRenderer.on(channel, handler);
+  const wrapped = (payload: unknown) => cb(payload as T);
+  let entry = channelListeners.get(channel);
+  if (!entry) {
+    const handlers = new Set<(payload: unknown) => void>();
+    const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+      for (const handler of [...handlers]) {
+        handler(payload);
+      }
+    };
+    entry = { listener, handlers };
+    channelListeners.set(channel, entry);
+    ipcRenderer.on(channel, listener);
+  }
+  entry.handlers.add(wrapped);
   return () => {
-    ipcRenderer.removeListener(channel, handler);
+    const current = channelListeners.get(channel);
+    if (!current) return;
+    current.handlers.delete(wrapped);
+    if (current.handlers.size === 0) {
+      ipcRenderer.removeListener(channel, current.listener);
+      channelListeners.delete(channel);
+    }
   };
 }
 

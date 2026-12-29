@@ -1,5 +1,6 @@
 import type { WebContents } from 'electron';
 import type { LogLevel } from '@new-shopee-tools/shared-contracts';
+import { classifyShopeeTabAlert } from '../shopee-url-classifier';
 import type { TabManager } from '../tab-manager';
 import { trustedClick } from '../trusted-input';
 import { execPageFn, pageLocateByText, type Point } from './page-scripts';
@@ -195,6 +196,7 @@ export interface SetPickupAddressResult {
   ok: boolean;
   reason: string;
   captcha?: boolean;
+  authAlert?: 'verify' | 'login';
   daBamLuu?: boolean;
 }
 
@@ -202,6 +204,7 @@ export interface SetPickupAddressOtherResult {
   ok: boolean;
   reason: string;
   captcha?: boolean;
+  authAlert?: 'verify' | 'login';
 }
 
 export type PrepareOneOrderStatus =
@@ -217,6 +220,7 @@ export interface PrepareOneOrderResult {
   tracking?: string;
   slipTabUrl?: string;
   slipBase64?: string;
+  authAlert?: 'verify' | 'login';
   error?: string;
 }
 
@@ -226,6 +230,7 @@ export interface RedownloadSlipResult {
   slipBase64: string;
   slipTabUrl?: string;
   captcha?: boolean;
+  authAlert?: 'verify' | 'login';
   error?: string;
 }
 
@@ -249,10 +254,6 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 function resolveTimings(overrides?: Partial<OrdersPrepareTimings>): OrdersPrepareTimings {
   return { ...DEFAULT_ORDERS_PREPARE_TIMINGS, ...(overrides ?? {}) };
-}
-
-function isVerifyUrl(url: string | null | undefined): boolean {
-  return /\/verify/i.test(url || '');
 }
 
 async function waitOverlayClear(
@@ -475,8 +476,14 @@ async function thuDatDiaChi(
 ): Promise<SetPickupAddressResult> {
   await ops.loadUrl(SHIPPING_SETTINGS_URL, timings.pageLoadTimeoutMs, signal).catch(() => undefined);
   const url = ops.getUrl() || '';
-  if (isVerifyUrl(url)) {
-    return { ok: false, reason: 'captcha', captcha: true };
+  const authAlert = classifyShopeeTabAlert(url);
+  if (authAlert) {
+    return {
+      ok: false,
+      reason: authAlert === 'verify' ? 'captcha' : 'login',
+      captcha: true,
+      authAlert
+    };
   }
 
   await sleepFn(timings.afterShippingLoadMs, signal);
@@ -696,8 +703,14 @@ export async function setPickupAddressToOther(
 
   await ops.loadUrl(SHIPPING_SETTINGS_URL, timings.pageLoadTimeoutMs, opts.signal).catch(() => undefined);
   const url = ops.getUrl() || '';
-  if (isVerifyUrl(url)) {
-    return { ok: false, reason: 'captcha', captcha: true };
+  const authAlert = classifyShopeeTabAlert(url);
+  if (authAlert) {
+    return {
+      ok: false,
+      reason: authAlert === 'verify' ? 'captcha' : 'login',
+      captcha: true,
+      authAlert
+    };
   }
 
   await sleepFn(timings.afterShippingLoadMs, opts.signal);
@@ -810,8 +823,9 @@ export async function prepareOneOrder(
 
   await ops.loadUrl(ORDERS_URL, timings.pageLoadTimeoutMs, signal).catch(() => undefined);
   const url = ops.getUrl() || '';
-  if (isVerifyUrl(url)) {
-    return { status: 'captcha', error: url };
+  const authAlert = classifyShopeeTabAlert(url);
+  if (authAlert) {
+    return { status: 'captcha', authAlert, error: url };
   }
 
   await waitOrdersStable(ops, timings, now, sleepFn, timings.ordersStableTimeoutMs, signal);
@@ -844,7 +858,6 @@ export async function prepareOneOrder(
     return { status: 'prepare_blocked', error };
   }
   const orderCode = prep.orderCode;
-  const beforeTabIds = new Set(ops.listTabIds());
 
   // Modal "Giao Đơn Hàng" — kiểm tra anyModalVisible TRƯỚC mỗi cú click để không click trúng mask
   let hasShip = false;
@@ -943,6 +956,7 @@ export async function prepareOneOrder(
 
   // Bấm "In phiếu giao" lặp tới khi tab popup mới (awbprint) xuất hiện (tối đa 120s)
   opts.onLog?.('info', 'orders', `${logPrefix}Modal Chi Tiết mở — tìm + bấm 'In phiếu giao'...`);
+  const beforeTabIds = new Set(ops.listTabIds());
   let slipTabId: string | null = null;
   let printTries = 0;
   const printDeadline = now() + timings.printLoopTimeoutMs;
@@ -1024,8 +1038,9 @@ export async function redownloadSlipForOrder(
 
   await ops.loadUrl(ORDERS_URL, timings.pageLoadTimeoutMs, signal).catch(() => undefined);
   const url = ops.getUrl() || '';
-  if (isVerifyUrl(url)) {
-    return { found: false, hasPrint: false, slipBase64: '', captcha: true, error: url };
+  const authAlert = classifyShopeeTabAlert(url);
+  if (authAlert) {
+    return { found: false, hasPrint: false, slipBase64: '', captcha: true, authAlert, error: url };
   }
 
   await waitOrdersStable(ops, timings, now, sleepFn, timings.ordersStableTimeoutMs, signal);

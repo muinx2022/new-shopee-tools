@@ -151,6 +151,29 @@ export async function runHarvestCheckAccountFlow(
   });
 
   const removedIndices = new Set<number>();
+  const okPartitions = new Set<string>();
+  const partitionLocks = new Map<string, Promise<void>>();
+  const withPartitionLock = async <T>(partitionKey: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = partitionLocks.get(partitionKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(
+      () => gate,
+      () => gate
+    );
+    partitionLocks.set(partitionKey, tail);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (partitionLocks.get(partitionKey) === tail) {
+        partitionLocks.delete(partitionKey);
+      }
+    }
+  };
   let nextIdx = 0;
   let fatalStopReason: string | null = null;
   let persistChain: Promise<void> = Promise.resolve();
@@ -254,95 +277,107 @@ export async function runHarvestCheckAccountFlow(
       }
 
       const partitionKey = sanitizeCheckPartitionKey(parsed.username);
-      await Promise.resolve(deps.clearPartitionCookies(partitionKey)).catch(() => undefined);
+      await withPartitionLock(partitionKey, async () => {
+        if (deps.signal?.aborted || fatalStopReason) return;
+        if (!okPartitions.has(partitionKey)) {
+          await Promise.resolve(deps.clearPartitionCookies(partitionKey)).catch(() => undefined);
+        }
 
-      const profile = buildCheckRuntimeProfile(
-        laneId,
-        `Check:${parsed.username}`,
-        partitionKey,
-        proxyRes.proxyUrl
-      );
-      let tabId: string | null = null;
-      let outcome: EnsureBuyerLoggedInResult = { outcome: 'network_error', reason: 'Chưa chạy' };
-
-      try {
-        await deps.applyProxyForProfile?.(profile);
-        const opened = await deps.openTabForProfile(profile, 'about:blank');
-        tabId = opened.tabId;
-
-        emitStatus({
-          phaseText: `[Luồng ${laneId}] Đang check ${parsed.username} (${proxyRes.maskedProxy})...`
-        });
-
-        outcome = await deps.ensureBuyerLoggedIn({
+        const profile = buildCheckRuntimeProfile(
+          laneId,
+          `Check:${parsed.username}`,
           partitionKey,
-          displayName: `Check:${parsed.username}`,
-          loginLine: line,
-          profile,
-          tabId,
-          signal: deps.signal
-        });
+          proxyRes.proxyUrl
+        );
+        let tabId: string | null = null;
+        let outcome: EnsureBuyerLoggedInResult = { outcome: 'network_error', reason: 'Chưa chạy' };
 
-        if (holdSeconds > 0 && outcome.outcome !== 'aborted' && !deps.signal?.aborted) {
-          await sleepFn(holdSeconds * 1000, deps.signal);
-        }
-      } catch (err) {
-        if (deps.signal?.aborted) {
-          outcome = { outcome: 'aborted' };
-        } else {
-          outcome = {
-            outcome: 'network_error',
-            reason: err instanceof Error ? err.message : String(err)
-          };
-        }
-      } finally {
-        if (tabId) {
-          try {
-            deps.closeTab(tabId);
-          } catch {
-            // ignore
+        try {
+          await deps.applyProxyForProfile?.(profile);
+          const opened = await deps.openTabForProfile(profile, 'about:blank');
+          tabId = opened.tabId;
+
+          emitStatus({
+            phaseText: `[Luồng ${laneId}] Đang check ${parsed.username} (${proxyRes.maskedProxy})...`
+          });
+
+          outcome = await deps.ensureBuyerLoggedIn({
+            partitionKey,
+            displayName: `Check:${parsed.username}`,
+            loginLine: line,
+            profile,
+            tabId,
+            signal: deps.signal
+          });
+
+          if (holdSeconds > 0 && outcome.outcome !== 'aborted' && !deps.signal?.aborted) {
+            await sleepFn(holdSeconds * 1000, deps.signal);
+          }
+        } catch (err) {
+          if (deps.signal?.aborted) {
+            outcome = { outcome: 'aborted' };
+          } else {
+            outcome = {
+              outcome: 'network_error',
+              reason: err instanceof Error ? err.message : String(err)
+            };
+          }
+        } finally {
+          if (tabId) {
+            try {
+              deps.closeTab(tabId);
+            } catch {
+              // ignore
+            }
           }
         }
-      }
 
-      if (outcome.outcome === 'aborted' || deps.signal?.aborted) {
-        break;
-      }
+        if (outcome.outcome === 'aborted' || deps.signal?.aborted) {
+          return;
+        }
 
-      status.processed++;
-      if (outcome.outcome === 'logged_in') {
-        await deps.sidecar.harvestRecordCheckOk({
-          loginLine: line,
-          username: parsed.username,
-          partitionKey,
-          statusText: 'OK'
-        });
-        removedIndices.add(idx);
-        status.okCount++;
-        log('success', `[Luồng ${laneId}] OK: ${parsed.username} (giữ cookie trong phiên check).`);
-      } else if (
-        outcome.outcome === 'wrong_credentials' ||
-        outcome.outcome === 'account_locked'
-      ) {
-        removedIndices.add(idx);
-        await Promise.resolve(deps.clearPartitionCookies(partitionKey)).catch(() => undefined);
-        status.wrongPasswordCount++;
-        log('warn', `[Luồng ${laneId}] Sai MK / khóa: ${parsed.username} — ${outcome.reason ?? outcome.outcome}`);
-      } else if (
-        outcome.outcome === 'needs_manual' ||
-        outcome.outcome === 'traffic_blocked'
-      ) {
-        await Promise.resolve(deps.clearPartitionCookies(partitionKey)).catch(() => undefined);
-        status.needsManualCount++;
-        log('warn', `[Luồng ${laneId}] Cần xử lý tay: ${parsed.username} — ${outcome.reason ?? outcome.outcome}`);
-      } else {
-        await Promise.resolve(deps.clearPartitionCookies(partitionKey)).catch(() => undefined);
-        status.errorCount++;
-        log('error', `[Luồng ${laneId}] Lỗi: ${parsed.username} — ${outcome.reason ?? outcome.outcome}`);
-      }
+        status.processed++;
+        if (outcome.outcome === 'logged_in') {
+          okPartitions.add(partitionKey);
+          await deps.sidecar.harvestRecordCheckOk({
+            loginLine: line,
+            username: parsed.username,
+            partitionKey,
+            statusText: 'OK'
+          });
+          removedIndices.add(idx);
+          status.okCount++;
+          log('success', `[Luồng ${laneId}] OK: ${parsed.username} (giữ cookie trong phiên check).`);
+        } else if (
+          outcome.outcome === 'wrong_credentials' ||
+          outcome.outcome === 'account_locked'
+        ) {
+          removedIndices.add(idx);
+          if (!okPartitions.has(partitionKey)) {
+            await Promise.resolve(deps.clearPartitionCookies(partitionKey)).catch(() => undefined);
+          }
+          status.wrongPasswordCount++;
+          log('warn', `[Luồng ${laneId}] Sai MK / khóa: ${parsed.username} — ${outcome.reason ?? outcome.outcome}`);
+        } else if (
+          outcome.outcome === 'needs_manual' ||
+          outcome.outcome === 'traffic_blocked'
+        ) {
+          if (!okPartitions.has(partitionKey)) {
+            await Promise.resolve(deps.clearPartitionCookies(partitionKey)).catch(() => undefined);
+          }
+          status.needsManualCount++;
+          log('warn', `[Luồng ${laneId}] Cần xử lý tay: ${parsed.username} — ${outcome.reason ?? outcome.outcome}`);
+        } else {
+          if (!okPartitions.has(partitionKey)) {
+            await Promise.resolve(deps.clearPartitionCookies(partitionKey)).catch(() => undefined);
+          }
+          status.errorCount++;
+          log('error', `[Luồng ${laneId}] Lỗi: ${parsed.username} — ${outcome.reason ?? outcome.outcome}`);
+        }
 
-      await queuePersistRemaining();
-      emitStatus();
+        await queuePersistRemaining();
+        emitStatus();
+      });
     }
   };
 

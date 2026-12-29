@@ -20,6 +20,7 @@ interface HarvestCheckAccountSubTabProps {
   checkSettings: HarvestCheckSettingsDto;
   checkOkRows: HarvestCheckOkRowDto[];
   checkStatus: HarvestCheckRunStatusDto;
+  isSlotBusy?: boolean;
   checkLogs: FlowLogEntry[];
   onSaveCheckSettings: (next: HarvestCheckSettingsDto) => Promise<void>;
   onReloadCheckOk: () => Promise<void>;
@@ -40,6 +41,7 @@ export function HarvestCheckAccountSubTab({
   checkSettings,
   checkOkRows,
   checkStatus,
+  isSlotBusy = false,
   checkLogs,
   onSaveCheckSettings,
   onReloadCheckOk,
@@ -58,9 +60,16 @@ export function HarvestCheckAccountSubTab({
   const [region, setRegion] = useState<HarvestProxyRegion>(poolRegion);
   const [proxyType, setProxyType] = useState<HarvestProxyType>(poolProxyType);
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
+  const [starting, setStarting] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [selectedOkIds, setSelectedOkIds] = useState<Set<number>>(() => new Set());
   const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (checkStatus.running) {
+      setStarting(false);
+    }
+  }, [checkStatus.running]);
 
   useEffect(() => {
     if (!checkStatus.running) {
@@ -78,10 +87,10 @@ export function HarvestCheckAccountSubTab({
   ]);
 
   useEffect(() => {
-    if (checkStatus.running) {
+    if (checkStatus.running && checkStatus.runId && !checkStatus.runId.startsWith('boot-')) {
       setAccountsText(checkStatus.remainingAccountsText);
     }
-  }, [checkStatus.running, checkStatus.remainingAccountsText]);
+  }, [checkStatus.running, checkStatus.runId, checkStatus.remainingAccountsText]);
 
   useEffect(() => {
     const valid = new Set(checkOkRows.map((r) => r.id));
@@ -148,7 +157,7 @@ export function HarvestCheckAccountSubTab({
       onError('Vui lòng nhập danh sách tài khoản Shopee cần kiểm tra.');
       return;
     }
-    setBusy('start');
+    setStarting(true);
     onError(null);
     try {
       const res = await api.harvest.startCheckAccounts({
@@ -159,13 +168,15 @@ export function HarvestCheckAccountSubTab({
         region,
         proxyType
       });
-      setAccountsText(res.remainingAccountsText);
+      if (res.runId && !res.runId.startsWith('boot-')) {
+        setAccountsText(res.remainingAccountsText);
+      }
       onNotice(res.ok ? 'ok' : 'warn', res.message);
       await onReloadCheckOk();
     } catch (err) {
       onError(`Chạy Check Acc thất bại: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setBusy(null);
+      setStarting(false);
     }
   };
 
@@ -359,10 +370,10 @@ export function HarvestCheckAccountSubTab({
               <button
                 type="button"
                 className="btn btn-xs btn-shopee"
-                disabled={!sidecarConnected || checkStatus.running || busy !== null}
+                disabled={!sidecarConnected || isSlotBusy || checkStatus.running || starting || busy !== null}
                 onClick={() => void handleStartCheck()}
               >
-                {busy === 'start' ? 'Đang chạy...' : 'Chạy Check'}
+                {starting ? 'Đang chạy...' : 'Chạy Check'}
               </button>
               <button
                 type="button"
@@ -375,7 +386,7 @@ export function HarvestCheckAccountSubTab({
               <button
                 type="button"
                 className="btn btn-xs"
-                disabled={!sidecarConnected || checkStatus.running || busy !== null}
+                disabled={!sidecarConnected || checkStatus.running || starting || busy !== null}
                 onClick={() => void handleSaveDraft()}
               >
                 Lưu nháp

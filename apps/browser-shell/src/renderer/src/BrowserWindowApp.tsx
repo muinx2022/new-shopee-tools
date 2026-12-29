@@ -43,13 +43,24 @@ export function BrowserWindowApp(): React.ReactElement {
   const [uiError, setUiError] = useState<string | null>(null);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const prevActiveTabIdRef = useRef<string | null>(null);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? null,
     [tabs, activeTabId]
   );
+  const activeTabSyncId = activeTab?.id ?? null;
+  const activeTabSyncUrl = activeTab?.url ?? '';
+  const activeTabProfileName = activeTab?.profileName ?? null;
+  const activeTabLane = activeTab?.lane ?? null;
+  const activeTabTitle = activeTab?.title ?? '';
   const anyFlowRunning = useMemo(() => hasActiveFlows(progress), [progress]);
   const activeFlowSummary = useMemo(() => formatActiveFlowSummary(progress), [progress]);
+
+  const reportError = (label: string, err: unknown) => {
+    setUiError(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+  };
 
   useEffect(() => {
     applyUiThemeToDocument(uiTheme, document);
@@ -66,31 +77,63 @@ export function BrowserWindowApp(): React.ReactElement {
   }, []);
 
   useEffect(() => {
-    void api.browser.listTabs().then((res) => {
-      setTabs(res.tabs);
-      setActiveTabId(res.activeTabId);
-    });
-    void api.flows.getProgress().then(setProgress);
+    let active = true;
+    void api.browser
+      .listTabs()
+      .then((res) => {
+        if (!active) return;
+        setTabs(res.tabs);
+        setActiveTabId(res.activeTabId);
+      })
+      .catch((err) => {
+        if (active) reportError('Không tải được danh sách tab', err);
+      });
+    void api.flows
+      .getProgress()
+      .then((next) => {
+        if (active) setProgress(next);
+      })
+      .catch((err) => {
+        if (active) reportError('Không đọc được tiến độ luồng', err);
+      });
     const offTabs = api.events.onTabsChanged((payload) => {
       setTabs(payload.tabs);
       setActiveTabId(payload.activeTabId);
     });
     const offProgress = api.events.onProgress(setProgress);
     return () => {
+      active = false;
       offTabs();
       offProgress();
     };
   }, [api]);
 
   useEffect(() => {
-    if (activeTab) {
-      setUrlInput(activeTab.url);
-      document.title = `${activeTab.profileName} [${TAB_LANE_BADGE[activeTab.lane]}] — ${activeTab.title || activeTab.url} — New Shopee Tools`;
-    } else {
+    const tabChanged = prevActiveTabIdRef.current !== activeTabSyncId;
+    prevActiveTabIdRef.current = activeTabSyncId;
+    if (!activeTabSyncId) {
       setUrlInput('');
+      return;
+    }
+    if (!tabChanged && urlInputRef.current === document.activeElement) {
+      return;
+    }
+    setUrlInput(activeTabSyncUrl);
+  }, [activeTabSyncId, activeTabSyncUrl]);
+
+  useEffect(() => {
+    if (activeTabSyncId && activeTabProfileName && activeTabLane) {
+      document.title = `${activeTabProfileName} [${TAB_LANE_BADGE[activeTabLane]}] — ${activeTabTitle || activeTabSyncUrl} — New Shopee Tools`;
+    } else {
       document.title = 'New Shopee Tools — Trình duyệt Đa Hồ Sơ';
     }
-  }, [activeTab]);
+  }, [
+    activeTabSyncId,
+    activeTabProfileName,
+    activeTabLane,
+    activeTabTitle,
+    activeTabSyncUrl
+  ]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -99,12 +142,14 @@ export function BrowserWindowApp(): React.ReactElement {
     const sendBounds = () => {
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
-        void api.browser.setViewportBounds({
-          x: Math.round(r.left),
-          y: Math.round(r.top),
-          width: Math.round(r.width),
-          height: Math.round(r.height)
-        });
+        void api.browser
+          .setViewportBounds({
+            x: Math.round(r.left),
+            y: Math.round(r.top),
+            width: Math.round(r.width),
+            height: Math.round(r.height)
+          })
+          .catch(() => undefined);
       }
     };
 
@@ -124,7 +169,9 @@ export function BrowserWindowApp(): React.ReactElement {
   const handleNavigateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeTabId || !urlInput.trim()) return;
-    void api.browser.navigate(activeTabId, urlInput.trim());
+    void api.browser
+      .navigate(activeTabId, urlInput.trim())
+      .catch((err) => reportError('Không điều hướng được URL', err));
   };
 
   return (
@@ -135,7 +182,11 @@ export function BrowserWindowApp(): React.ReactElement {
           <div
             key={tab.id}
             className={`browser-tab ${tab.id === activeTabId ? 'active' : ''} ${tab.attentionRequired ? 'attention' : ''}`}
-            onClick={() => void api.browser.activateTab(tab.id)}
+            onClick={() =>
+              void api.browser
+                .activateTab(tab.id)
+                .catch((err) => reportError('Không chuyển được tab', err))
+            }
             title={`${tab.profileName} [${TAB_LANE_BADGE[tab.lane]}] — ${tab.url}`}
           >
             <span className="badge badge-lane">{tab.profileName.slice(0, 8)}</span>
@@ -155,7 +206,9 @@ export function BrowserWindowApp(): React.ReactElement {
               title="Đóng tab"
               onClick={(e) => {
                 e.stopPropagation();
-                void api.browser.closeTab(tab.id);
+                void api.browser
+                  .closeTab(tab.id)
+                  .catch((err) => reportError('Không đóng được tab', err));
               }}
             >
               ×
@@ -168,7 +221,11 @@ export function BrowserWindowApp(): React.ReactElement {
             className="btn btn-xs btn-ghost"
             style={{ marginLeft: 'auto' }}
             title="Đóng toàn bộ tab đang mở"
-            onClick={() => void api.browser.closeAllTabs()}
+            onClick={() =>
+              void api.browser
+                .closeAllTabs()
+                .catch((err) => reportError('Không đóng hết được tab', err))
+            }
           >
             Đóng hết ({tabs.length})
           </button>
@@ -180,7 +237,12 @@ export function BrowserWindowApp(): React.ReactElement {
           type="button"
           className="btn btn-xs"
           disabled={!activeTab?.canGoBack}
-          onClick={() => activeTabId && void api.browser.goBack(activeTabId)}
+          onClick={() =>
+            activeTabId &&
+            void api.browser
+              .goBack(activeTabId)
+              .catch((err) => reportError('Không quay lại được', err))
+          }
           title="Quay lại"
         >
           ←
@@ -189,7 +251,12 @@ export function BrowserWindowApp(): React.ReactElement {
           type="button"
           className="btn btn-xs"
           disabled={!activeTab?.canGoForward}
-          onClick={() => activeTabId && void api.browser.goForward(activeTabId)}
+          onClick={() =>
+            activeTabId &&
+            void api.browser
+              .goForward(activeTabId)
+              .catch((err) => reportError('Không tiến tới được', err))
+          }
           title="Tiến tới"
         >
           →
@@ -198,12 +265,18 @@ export function BrowserWindowApp(): React.ReactElement {
           type="button"
           className="btn btn-xs"
           disabled={!activeTab}
-          onClick={() => activeTabId && void api.browser.reload(activeTabId)}
+          onClick={() =>
+            activeTabId &&
+            void api.browser
+              .reload(activeTabId)
+              .catch((err) => reportError('Không tải lại được tab', err))
+          }
           title="Tải lại"
         >
           ↻
         </button>
         <input
+          ref={urlInputRef}
           className="url-input"
           value={urlInput}
           onChange={(e) => setUrlInput(e.target.value)}
@@ -243,7 +316,12 @@ export function BrowserWindowApp(): React.ReactElement {
           type="button"
           className="btn btn-xs"
           disabled={!activeTabId}
-          onClick={() => activeTabId && void api.browser.toggleDevTools(activeTabId)}
+          onClick={() =>
+            activeTabId &&
+            void api.browser
+              .toggleDevTools(activeTabId)
+              .catch((err) => reportError('Không mở/đóng được DevTools', err))
+          }
         >
           DevTools
         </button>
@@ -251,7 +329,11 @@ export function BrowserWindowApp(): React.ReactElement {
           type="button"
           className="btn btn-xs"
           title="Chỉ ẩn cửa sổ trình duyệt — các tab và tác vụ vẫn tiếp tục chạy ngầm"
-          onClick={() => void api.browser.hideWindow()}
+          onClick={() =>
+            void api.browser
+              .hideWindow()
+              .catch((err) => reportError('Không ẩn được cửa sổ trình duyệt', err))
+          }
         >
           Ẩn chạy ngầm
         </button>
@@ -259,7 +341,11 @@ export function BrowserWindowApp(): React.ReactElement {
           type="button"
           className="btn btn-xs btn-danger"
           title="Dừng toàn bộ việc đang chạy, đóng hết tab và đóng cửa sổ trình duyệt"
-          onClick={() => void api.browser.stopAndClose()}
+          onClick={() =>
+            void api.browser
+              .stopAndClose()
+              .catch((err) => reportError('Đóng tiến trình thất bại', err))
+          }
         >
           ✕ Đóng tiến trình
         </button>
@@ -275,7 +361,11 @@ export function BrowserWindowApp(): React.ReactElement {
               type="button"
               className="btn btn-xs btn-stop-now"
               title="Dừng toàn bộ tác vụ tự động đang chạy (giữ nguyên các tab đang mở)"
-              onClick={() => void api.flows.stopActiveFlow('all')}
+              onClick={() =>
+                void api.flows
+                  .stopActiveFlow('all')
+                  .catch((err) => reportError('Dừng tác vụ thất bại', err))
+              }
             >
               ⏹ Dừng việc đang làm
             </button>
@@ -283,7 +373,11 @@ export function BrowserWindowApp(): React.ReactElement {
               type="button"
               className="btn btn-xs btn-danger"
               title="Dừng toàn bộ việc đang chạy, đóng hết tab và đóng cửa sổ trình duyệt"
-              onClick={() => void api.browser.stopAndClose()}
+              onClick={() =>
+                void api.browser
+                  .stopAndClose()
+                  .catch((err) => reportError('Đóng tiến trình thất bại', err))
+              }
             >
               ✕ Đóng tiến trình
             </button>

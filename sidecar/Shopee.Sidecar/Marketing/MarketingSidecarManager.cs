@@ -10,7 +10,7 @@ namespace Shopee.Sidecar.Marketing;
 /// config persistence, plan building, per-shop result/progress recording, finalization milestones,
 /// due-schedule inspection/claiming, and two-way Hub sync via <c>/orders/km</c>.
 /// </summary>
-public sealed class MarketingSidecarManager
+public sealed class MarketingSidecarManager : IDisposable
 {
     private static readonly LoaiChuongTrinh[] SchedulePriorityOrder =
     [
@@ -23,6 +23,8 @@ public sealed class MarketingSidecarManager
     private readonly HubSyncClient _hubClient;
     private readonly Func<DateTime> _nowLocal;
     private readonly Func<DateTimeOffset> _nowUtc;
+    private readonly SemaphoreSlim _hubSyncGate = new(1, 1);
+    private int _disposed;
 
     public MarketingSidecarManager(
         SidecarDb db,
@@ -107,8 +109,9 @@ public sealed class MarketingSidecarManager
             bumpUpdatedAt = true;
         }
 
-        _db.SaveMarketingConfig(toSave);
-        return new MktSaveConfigResponseDto(toSave, configChanged, bumpUpdatedAt);
+        _db.SaveMarketingFormConfig(toSave);
+        var fresh = _db.GetMarketingConfig(req.ProfileId);
+        return new MktSaveConfigResponseDto(fresh, configChanged, bumpUpdatedAt);
     }
 
     public MktProgramPlanDto BuildProgramPlan(MktBuildProgramPlanRequest req)
@@ -236,6 +239,11 @@ public sealed class MarketingSidecarManager
 
         // Combo Khuyến Mãi
         {
+            if (cfg.SoNgay < 1)
+            {
+                return FailedPlan(req.ProfileId, loai, loaiName, dayKey, "Số ngày chạy phải >= 1.", uniqueShops.Count);
+            }
+
             var ngayBd = req.CustomNgayBatDau?.Date ?? KmLichTuDong.NgayBatDau(nowLocal);
             var ngayKt = KmLichTuDong.NgayKetThucTuNgayBatDau(ngayBd);
             var ten = !string.IsNullOrWhiteSpace(req.CustomTenCombo)
@@ -455,6 +463,11 @@ public sealed class MarketingSidecarManager
                 milestone = _db.AdvanceMarketingMilestone(req.ProfileId, loai, nowLocal);
             }
 
+            if (req.IsAutoRun)
+            {
+                _db.CapNhatMocThuTuDong(req.ProfileId, loai, nowLocal);
+            }
+
             return new MktFinalizeProgramRunResponseDto(
                 Ok: true,
                 MilestoneRecorded: allDone,
@@ -477,6 +490,11 @@ public sealed class MarketingSidecarManager
         {
             recordedMilestone = _db.AdvanceMarketingMilestone(req.ProfileId, loai, nowLocal);
             _db.ClearProgressKmCombo(req.ProfileId, loai);
+        }
+
+        if (req.IsAutoRun)
+        {
+            _db.CapNhatMocThuTuDong(req.ProfileId, loai, nowLocal);
         }
 
         var remainingDone = _db.GetDoneShopsKmCombo(req.ProfileId, loai);
@@ -580,6 +598,9 @@ public sealed class MarketingSidecarManager
         var includePlan = req.IncludePlan ?? true;
         var claimAttempt = req.ClaimAttempt == true;
         var maxItems = req.MaxItems is > 0 ? req.MaxItems.Value : int.MaxValue;
+        HashSet<long>? excludeSet = req.ExcludeProfileIds is { Count: > 0 }
+            ? new HashSet<long>(req.ExcludeProfileIds)
+            : null;
 
         var candidates = new List<(MktProfileSummaryDto Profile, LoaiChuongTrinh Loai, int Priority, int AttemptsToday, int DailyCap, DateTime MocThu)>();
 
@@ -590,6 +611,11 @@ public sealed class MarketingSidecarManager
 
             foreach (var profile in profiles)
             {
+                if (excludeSet is not null && excludeSet.Contains(profile.ProfileId))
+                {
+                    continue;
+                }
+
                 var cfg = profile.Config;
                 if (!KmLichTuDong.DenGioChay(cfg, nowLocal, loai))
                 {
@@ -614,6 +640,7 @@ public sealed class MarketingSidecarManager
             .ThenBy(c => c.Profile.ProfileId)
             .ToList();
 
+        var selectedProfiles = new HashSet<long>();
         var items = new List<MktDueScheduleItemDto>();
         foreach (var c in ordered)
         {
@@ -622,10 +649,21 @@ public sealed class MarketingSidecarManager
                 break;
             }
 
+            if (req.OnePerProfile && selectedProfiles.Contains(c.Profile.ProfileId))
+            {
+                continue;
+            }
+
             MktProgramPlanDto? plan = null;
-            if (includePlan || claimAttempt)
+            if (includePlan || claimAttempt || req.OnePerProfile)
             {
                 plan = BuildProgramPlan(new MktBuildProgramPlanRequest(c.Profile.ProfileId, (int)c.Loai, NowLocal: nowLocal));
+            }
+
+            if (plan is { Ok: false } && (claimAttempt || req.OnePerProfile))
+            {
+                _db.CapNhatMocThuTuDong(c.Profile.ProfileId, c.Loai, nowLocal);
+                continue;
             }
 
             var claimed = false;
@@ -639,6 +677,11 @@ public sealed class MarketingSidecarManager
                 {
                     continue;
                 }
+            }
+
+            if (req.OnePerProfile)
+            {
+                selectedProfiles.Add(c.Profile.ProfileId);
             }
 
             var hanChot = KmLichTuDong.HanChotLuotTuDong(nowLocal, c.Loai)?.ToString("o", CultureInfo.InvariantCulture);
@@ -661,7 +704,44 @@ public sealed class MarketingSidecarManager
         return new MktCheckDueSchedulesResponseDto(true, machineCode, nowLocal.ToString("o", CultureInfo.InvariantCulture), items);
     }
 
+    public MktClaimAutoAttemptResponseDto ClaimAutoAttempt(MktClaimAutoAttemptRequest req)
+    {
+        ArgumentNullException.ThrowIfNull(req);
+        if (req.ProfileId <= 0)
+        {
+            throw new SidecarValidationException("profileId must be greater than 0.");
+        }
+
+        var loai = ParseLoai(req.Loai);
+        var nowLocal = req.NowLocal ?? _nowLocal();
+        if (req.TouchCooldownOnly)
+        {
+            var updated = _db.CapNhatMocThuTuDong(req.ProfileId, loai, nowLocal);
+            var todayKey = nowLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var cfg = _db.GetMarketingConfig(req.ProfileId);
+            var attempts = GetAttemptsToday(cfg, loai, todayKey);
+            return new MktClaimAutoAttemptResponseDto(Claimed: false, AttemptsToday: attempts, CooldownUpdated: updated);
+        }
+
+        var dailyCap = KmLichTuDong.TranLuotThuMoiNgay(loai);
+        var (claimed, attemptsToday) = _db.TryClaimAutoAttempt(req.ProfileId, loai, nowLocal, dailyCap);
+        return new MktClaimAutoAttemptResponseDto(Claimed: claimed, AttemptsToday: attemptsToday, CooldownUpdated: claimed);
+    }
+
     public async Task<MktSyncHubProfilesResponseDto> SyncHubProfilesAsync(CancellationToken ct = default)
+    {
+        await _hubSyncGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await SyncHubProfilesCoreAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _hubSyncGate.Release();
+        }
+    }
+
+    private async Task<MktSyncHubProfilesResponseDto> SyncHubProfilesCoreAsync(CancellationToken ct)
     {
         var warnings = new List<string>();
         var hubCfg = _db.GetHubConfigRecord();
@@ -746,7 +826,7 @@ public sealed class MarketingSidecarManager
                     {
                         var inferredLoginType = HubAccountIdentity.InferLoginTypeFromHub(login);
                         var subUser = HubAccountIdentity.ResolveSubaccountUserForNewHubProfile(inferredLoginType, login);
-                        var createdDto = _db.SaveProfile(new ProfileSaveInput(
+                        var (createdDto, wasCreated) = _db.GetOrCreateSubaccountProfile(new ProfileSaveInput(
                             Id: null,
                             Name: login,
                             Lane: "xem",
@@ -754,15 +834,30 @@ public sealed class MarketingSidecarManager
                             SubaccountUser: subUser,
                             ProxyUrl: null,
                             Notes: "Đồng bộ từ Hub"));
-                        var copiedShops = subUser is not null
+                        var copiedShops = wasCreated && subUser is not null
                             ? _db.CopyShopsFromMatchingSubaccount(createdDto.Id, login)
-                            : 0;
-                        var defaultCfg = KmConfig.MacDinh(createdDto.Id);
-                        var mergedNew = KmHoSoGop.Merge(defaultCfg, remote, nowUtc);
-                        _db.SaveMarketingConfig(mergedNew);
-                        created++;
-                        merged++;
-                        createdProfileIds.Add(createdDto.Id);
+                            : createdDto.ShopCount;
+                        KmConfig mergedNew;
+                        bool didMerge;
+                        lock (_db.WriteLock)
+                        {
+                            var freshLocal = _db.GetMarketingConfig(createdDto.Id);
+                            mergedNew = KmHoSoGop.Merge(freshLocal, remote, nowUtc);
+                            didMerge = wasCreated || !ConfigOrMilestonesEqual(freshLocal, mergedNew);
+                            if (didMerge)
+                            {
+                                _db.SaveMarketingConfig(mergedNew);
+                            }
+                        }
+                        if (wasCreated)
+                        {
+                            created++;
+                            createdProfileIds.Add(createdDto.Id);
+                        }
+                        if (didMerge)
+                        {
+                            merged++;
+                        }
                         profilesByLogin[login] = new MktProfileSummaryDto(
                             ProfileId: createdDto.Id,
                             Name: createdDto.Name,
@@ -780,12 +875,15 @@ public sealed class MarketingSidecarManager
                     }
                 }
 
-                var local = _db.GetMarketingConfig(profile.ProfileId);
-                var afterMerge = KmHoSoGop.Merge(local, remote, nowUtc);
-                if (!ConfigOrMilestonesEqual(local, afterMerge))
+                lock (_db.WriteLock)
                 {
-                    _db.SaveMarketingConfig(afterMerge);
-                    merged++;
+                    var local = _db.GetMarketingConfig(profile.ProfileId);
+                    var afterMerge = KmHoSoGop.Merge(local, remote, nowUtc);
+                    if (!ConfigOrMilestonesEqual(local, afterMerge))
+                    {
+                        _db.SaveMarketingConfig(afterMerge);
+                        merged++;
+                    }
                 }
             }
 
@@ -830,12 +928,15 @@ public sealed class MarketingSidecarManager
                             continue;
                         }
 
-                        var local = _db.GetMarketingConfig(profile.ProfileId);
-                        var afterMerge = KmHoSoGop.Merge(local, remote, nowUtc);
-                        if (!ConfigOrMilestonesEqual(local, afterMerge))
+                        lock (_db.WriteLock)
                         {
-                            _db.SaveMarketingConfig(afterMerge);
-                            merged++;
+                            var local = _db.GetMarketingConfig(profile.ProfileId);
+                            var afterMerge = KmHoSoGop.Merge(local, remote, nowUtc);
+                            if (!ConfigOrMilestonesEqual(local, afterMerge))
+                            {
+                                _db.SaveMarketingConfig(afterMerge);
+                                merged++;
+                            }
                         }
                     }
                 }
@@ -973,4 +1074,12 @@ public sealed class MarketingSidecarManager
            && a.ComboLanThuTuDong == b.ComboLanThuTuDong
            && a.FlashLanChayCuoi == b.FlashLanChayCuoi
            && a.FlashLanThuTuDong == b.FlashLanThuTuDong;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _hubSyncGate.Dispose();
+        }
+    }
 }

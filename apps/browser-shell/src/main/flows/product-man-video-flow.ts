@@ -20,6 +20,7 @@ import type { SidecarClient } from '../sidecar-client';
 import type { TabManager } from '../tab-manager';
 import { classifyShopeeTabAlert, isBanhangUrl } from '../shopee-url-classifier';
 import { ensureTrustedDebugger } from '../trusted-input';
+import { closeOrReturnShopTab, loadUrlSafe, sleepOrReject } from './flow-common';
 import {
   loadVendorSyncCoreSource,
   readShopInfoOnly,
@@ -361,20 +362,7 @@ function trunc(v: unknown, n = 160): string {
 }
 
 function defaultSleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal?.aborted) {
-    return Promise.resolve();
-  }
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+  return sleepOrReject(ms, signal);
 }
 
 function randomBetween(minMs: number, maxMs: number, rng: () => number): number {
@@ -901,13 +889,13 @@ export async function attachVideoSingleProduct(
       };
     }
 
-    // Xác minh lại bằng get_product_info(productId, false) tối đa 6 lần cách nhau 3s
+    // Xác minh lại bằng get_product_info(productId, job.kind === 'draft') tối đa 6 lần cách nhau 3s
     deps.onStep?.(`Đã lưu — đang xác minh video cho SP ${job.sku}...`);
     let lastVerifyReason = 'đã lưu nhưng chưa thấy video';
     let verifyRateOrForb = false;
     for (let attempt = 0; attempt < t.verifyTries; attempt++) {
       if (attempt > 0) {
-        await sleep(t.verifyGapMs, deps.signal);
+        await sleep(t.verifyGapMs, deps.signal).catch(() => undefined);
       }
       if (deps.signal?.aborted) {
         return {
@@ -919,7 +907,12 @@ export async function attachVideoSingleProduct(
         };
       }
       try {
-        const info = await core.readProductInfo(deps.io.fetchJson, cds, job.productId, false);
+        const info = await core.readProductInfo(
+          deps.io.fetchJson,
+          cds,
+          job.productId,
+          job.kind === 'draft'
+        );
         if (info.videoCount > 0) {
           return {
             status: 'attached',
@@ -1594,6 +1587,11 @@ export async function executeAttachVideoMultiShop(
 
   emit();
 
+  let consecutiveRejectedShops = 0;
+  const MAX_CONSECUTIVE_REJECTED_SHOPS = 3;
+  const REJECTED_COOLDOWN_MS = 60_000;
+  const sleep = deps.sleep ?? defaultSleepAbortable;
+
   for (let i = 0; i < input.targets.length; i++) {
     if (signal?.aborted) {
       return finish(
@@ -1727,10 +1725,14 @@ export async function executeAttachVideoMultiShop(
 
       if (shopRes.rejected) {
         status.rejectedShops += 1;
-      } else if (shopRes.shopProgress.status === 'done') {
-        status.completedShops += 1;
+        consecutiveRejectedShops += 1;
       } else {
-        status.failedShops += 1;
+        consecutiveRejectedShops = 0;
+        if (shopRes.shopProgress.status === 'done') {
+          status.completedShops += 1;
+        } else {
+          status.failedShops += 1;
+        }
       }
 
       emit();
@@ -1746,6 +1748,29 @@ export async function executeAttachVideoMultiShop(
           false,
           `Đã dừng Gắn video sau ${status.completedShops} xong / ${status.rejectedShops} bị từ chối / ${status.failedShops} lỗi.`
         );
+      }
+      if (shopRes.rejected) {
+        if (consecutiveRejectedShops >= MAX_CONSECUTIVE_REJECTED_SHOPS) {
+          const stopMsg = `Dừng sớm Gắn video sau ${consecutiveRejectedShops} shop liên tiếp bị Shopee từ chối (HTTP 429/403).`;
+          onLog?.('warn', 'video', stopMsg);
+          return finish(false, stopMsg);
+        }
+        if (i < input.targets.length - 1) {
+          onLog?.(
+            'warn',
+            'video',
+            `[${target.label}] Bị từ chối (${consecutiveRejectedShops}/${MAX_CONSECUTIVE_REJECTED_SHOPS}) — nghỉ ${Math.round(REJECTED_COOLDOWN_MS / 1000)}s trước khi sang shop kế...`
+          );
+          status.phaseText = `Bị từ chối — nghỉ ${Math.round(REJECTED_COOLDOWN_MS / 1000)}s trước khi sang shop kế...`;
+          emit();
+          await sleep(REJECTED_COOLDOWN_MS, signal).catch(() => undefined);
+          if (signal?.aborted) {
+            return finish(
+              false,
+              `Đã dừng Gắn video sau ${status.completedShops} xong / ${status.rejectedShops} bị từ chối / ${status.failedShops} lỗi.`
+            );
+          }
+        }
       }
     } finally {
       await deps
@@ -2117,7 +2142,7 @@ export function createWebContentsVideoPageIo(
   return {
     navigateTo: async (url, signal) => {
       if (wc.isDestroyed()) throw new Error('Tab đã đóng');
-      await wc.loadURL(url);
+      await loadUrlSafe(wc, url, { timeoutMs: 25_000, signal });
       await tabManager.waitForTabFinishLoad(tabId, 25_000, signal).catch(() => undefined);
     },
     getUrl: () => (wc.isDestroyed() ? null : wc.getURL()),
@@ -2312,17 +2337,15 @@ export async function runAttachVideoMultiShop(
       };
     },
     closeOrReturnShop: async ({ tabId, sameTab, keepForHuman, signal: s }) => {
-      const tab = tabManager.getTab(tabId);
-      if (!tab || keepForHuman || tab.state.attentionRequired) return;
-      if (sameTab) {
-        const wc = tabManager.getWebContents(tabId);
-        if (wc && !wc.isDestroyed() && !s?.aborted) {
-          await wc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
-          await tabManager.waitForTabFinishLoad(tabId, 20_000, s).catch(() => undefined);
-        }
-      } else if (tab.state.role !== 'picker') {
-        tabManager.closeTab(tabId);
-      }
+      await closeOrReturnShopTab({
+        tabManager,
+        profile,
+        tabId,
+        sameTab,
+        keepForHuman,
+        signal: s,
+        returnUrl: getSellerReturnUrl(profile.loginType)
+      });
     }
   });
 }

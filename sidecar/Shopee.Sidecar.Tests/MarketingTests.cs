@@ -347,16 +347,16 @@ public sealed class MarketingTests : IDisposable
         Assert.True(_db.CapNhatMocThuTuDong(mktProf.ProfileId, LoaiChuongTrinh.ChuongTrinhShop, tFirst.AddMinutes(5)));
     }
 
-    // ── All 14 mkt.* RPC round-trips + system.ping 0.8.0 ──────────────────────
+    // ── All mkt.* RPC round-trips + dynamic ping version ──────────────────────
 
     [Fact]
-    public async Task Dispatcher_All14MarketingRpcs_And_PingVersion080()
+    public async Task Dispatcher_All14MarketingRpcs_And_PingVersion()
     {
         var dispatcher = CreateDispatcher();
 
-        // 0. Ping version 1.1.0
+        // 0. Ping version matches SidecarDispatcher.SidecarVersion
         var ping = await CallRpcAsync(dispatcher, "system.ping");
-        Assert.Equal("1.1.0", ping.GetProperty("version").GetString());
+        Assert.Equal(SidecarDispatcher.SidecarVersion, ping.GetProperty("version").GetString());
 
         // Set hub config for machine code + mock sync
         _db.SaveHubConfig(new HubConfigSaveInput("https://hub.example.test", "tok", false, "MACHINE-A", false));
@@ -781,5 +781,167 @@ public sealed class MarketingTests : IDisposable
             },
         });
         Assert.Equal(["400"], _db.GetFlashSkuProgress(prof.Id, "shop_sku"));
+    }
+
+    [Fact]
+    public void SaveMarketingFormConfig_PreservesMilestonesAndAutoAttempts()
+    {
+        var prof = _db.SaveProfile(new ProfileSaveInput(null, "Mkt Preserve", "xem", "subaccount", "preserve@sub"));
+        var tKm = new DateTime(2026, 12, 20, 9, 0, 0);
+        var tKmTry = new DateTime(2026, 12, 20, 9, 15, 0);
+        var tCombo = new DateTime(2026, 12, 21, 11, 0, 0);
+        var tFlash = new DateTime(2026, 12, 22, 13, 0, 0);
+
+        var initial = KmConfig.MacDinh(prof.Id) with
+        {
+            TuDong = true,
+            PhanTram = 5,
+            LanChayCuoi = tKm,
+            LanThuTuDong = tKmTry,
+            ComboLanChayCuoi = tCombo,
+            ComboLanThuTuDong = tCombo.AddMinutes(5),
+            FlashLanChayCuoi = tFlash,
+            FlashLanThuTuDong = tFlash.AddMinutes(10),
+            AutoAttemptDay = "2026-12-22",
+            AutoAttemptsKm = 2,
+            AutoAttemptsCombo = 1,
+            AutoAttemptsFlash = 3,
+        };
+        _db.SaveMarketingConfig(initial);
+
+        // Save form config with different discount & wiped milestones in the passed record.
+        _db.SaveMarketingFormConfig(KmConfig.MacDinh(prof.Id) with
+        {
+            TuDong = true,
+            PhanTram = 12,
+            SoNgay = 5,
+            CfgUpdatedAt = new DateTime(2026, 12, 22, 14, 0, 0),
+            LanChayCuoi = null,
+            LanThuTuDong = null,
+            ComboLanChayCuoi = null,
+            ComboLanThuTuDong = null,
+            FlashLanChayCuoi = null,
+            FlashLanThuTuDong = null,
+            AutoAttemptDay = null,
+            AutoAttemptsKm = 0,
+            AutoAttemptsCombo = 0,
+            AutoAttemptsFlash = 0,
+        });
+
+        var reloaded = _db.GetMarketingConfig(prof.Id);
+        Assert.Equal(12, reloaded.PhanTram);
+        Assert.Equal(5, reloaded.SoNgay);
+        Assert.Equal(tKm, reloaded.LanChayCuoi);
+        Assert.Equal(tKmTry, reloaded.LanThuTuDong);
+        Assert.Equal(tCombo, reloaded.ComboLanChayCuoi);
+        Assert.Equal(tCombo.AddMinutes(5), reloaded.ComboLanThuTuDong);
+        Assert.Equal(tFlash, reloaded.FlashLanChayCuoi);
+        Assert.Equal(tFlash.AddMinutes(10), reloaded.FlashLanThuTuDong);
+        Assert.Equal("2026-12-22", reloaded.AutoAttemptDay);
+        Assert.Equal(2, reloaded.AutoAttemptsKm);
+        Assert.Equal(1, reloaded.AutoAttemptsCombo);
+        Assert.Equal(3, reloaded.AutoAttemptsFlash);
+    }
+
+    [Fact]
+    public void CheckDueSchedules_InvalidPlanCooldown_OnePerProfile_And_ExcludeProfileIds()
+    {
+        var now = new DateTime(2026, 12, 25, 11, 30, 0);
+        var p1 = _db.SaveProfile(new ProfileSaveInput(null, "P1", "xem", "subaccount", "p1@sub"));
+        var p2 = _db.SaveProfile(new ProfileSaveInput(null, "P2", "xem", "subaccount", "p2@sub"));
+        _db.UpsertShopsFromPicker(p1.Id, [new PickerShopInput("s1", "Shop 1", "shop_1")], complete: true);
+        _db.UpsertShopsFromPicker(p2.Id, [new PickerShopInput("s2", "Shop 2", "shop_2")], complete: true);
+        _db.SaveMarketingSettings(new MktGlobalSettingsDto(ParallelCount: 1, RestMinSeconds: 0, RestMaxSeconds: 0, AutoScheduleEnabled: true));
+
+        // P1 has invalid Flash (0% discount) + valid KM + valid Combo.
+        _db.SaveMarketingConfig(KmConfig.MacDinh(p1.Id) with
+        {
+            TuDong = true,
+            GioBatDau = "10:00",
+            ComboBat = true,
+            ComboGioBatDau = "11:00",
+            FlashBat = true,
+            FlashPhanTramGiam = 0, // invalid -> triggers cooldown without incrementing attempts
+        });
+        // P2 has valid KM + valid Flash.
+        _db.SaveMarketingConfig(KmConfig.MacDinh(p2.Id) with
+        {
+            TuDong = true,
+            GioBatDau = "10:00",
+            FlashBat = true,
+            FlashPhanTramGiam = 5,
+        });
+
+        var mgr = new MarketingSidecarManager(_db, new HubSyncClient(), () => now);
+        var res = mgr.CheckDueSchedules(new MktCheckDueSchedulesRequest(
+            NowLocal: now,
+            ClaimAttempt: true,
+            IncludePlan: true,
+            OnePerProfile: true,
+            ExcludeProfileIds: [p2.Id]));
+
+        // P2 excluded; P1's Flash plan failed (cooldown stamped, attempts stay 0); P1 falls through to KM only (OnePerProfile).
+        Assert.Single(res.Items);
+        Assert.Equal(p1.Id, res.Items[0].ProfileId);
+        Assert.Equal((int)LoaiChuongTrinh.ChuongTrinhShop, res.Items[0].Loai);
+
+        var p1Cfg = _db.GetMarketingConfig(p1.Id);
+        Assert.Equal(now, p1Cfg.FlashLanThuTuDong);
+        Assert.Equal(0, p1Cfg.AutoAttemptsFlash);
+        Assert.Equal(1, p1Cfg.AutoAttemptsKm);
+    }
+
+    [Fact]
+    public async Task FinalizeProgramRun_IsAutoRun_And_ClaimAutoAttempt_Rpc()
+    {
+        var now = new DateTime(2026, 12, 25, 10, 0, 0);
+        var finish = now.AddMinutes(12);
+        var prof = _db.SaveProfile(new ProfileSaveInput(null, "AutoRun", "xem", "subaccount", "autorun@sub"));
+        var dispatcher = CreateDispatcher();
+
+        // TouchCooldownOnly updates cooldown without incrementing attempts.
+        var touchRes = await CallRpcAsync(dispatcher, "mkt.claimAutoAttempt", new
+        {
+            profileId = prof.Id,
+            loai = (int)LoaiChuongTrinh.ChuongTrinhShop,
+            touchCooldownOnly = true,
+            nowLocal = now,
+        });
+        Assert.False(touchRes.GetProperty("claimed").GetBoolean());
+        Assert.Equal(0, touchRes.GetProperty("attemptsToday").GetInt32());
+        Assert.True(touchRes.GetProperty("cooldownUpdated").GetBoolean());
+        Assert.Equal(now, _db.GetMarketingConfig(prof.Id).LanThuTuDong);
+
+        // Normal claim respects 30m cooldown.
+        var tooSoon = await CallRpcAsync(dispatcher, "mkt.claimAutoAttempt", new
+        {
+            profileId = prof.Id,
+            loai = (int)LoaiChuongTrinh.ChuongTrinhShop,
+            touchCooldownOnly = false,
+            nowLocal = now.AddMinutes(10),
+        });
+        Assert.False(tooSoon.GetProperty("claimed").GetBoolean());
+
+        var afterGap = await CallRpcAsync(dispatcher, "mkt.claimAutoAttempt", new
+        {
+            profileId = prof.Id,
+            loai = (int)LoaiChuongTrinh.ChuongTrinhShop,
+            touchCooldownOnly = false,
+            nowLocal = now.AddMinutes(31),
+        });
+        Assert.True(afterGap.GetProperty("claimed").GetBoolean());
+        Assert.Equal(1, afterGap.GetProperty("attemptsToday").GetInt32());
+
+        // FinalizeProgramRun with IsAutoRun = true advances LanThuTuDong to completion timestamp.
+        var finalize = await CallRpcAsync(dispatcher, "mkt.finalizeProgramRun", new
+        {
+            profileId = prof.Id,
+            loai = (int)LoaiChuongTrinh.ChuongTrinhShop,
+            isAutoRun = true,
+            nowLocal = finish.AddMinutes(35),
+            shops = Array.Empty<object>(),
+        });
+        Assert.True(finalize.GetProperty("ok").GetBoolean());
+        Assert.Equal(finish.AddMinutes(35), _db.GetMarketingConfig(prof.Id).LanThuTuDong);
     }
 }

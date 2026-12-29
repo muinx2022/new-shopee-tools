@@ -35,6 +35,10 @@ public sealed partial class SidecarDb
     };
 
     private readonly string _connectionString;
+    private readonly object _writeLock = new();
+    private static readonly int[] BusyRetryDelaysMs = [25, 60, 150, 300];
+
+    internal object WriteLock => _writeLock;
 
     public string DataDir { get; }
     public string DbPath { get; }
@@ -55,10 +59,30 @@ public sealed partial class SidecarDb
             DataSource = DbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
             Pooling = true,
+            DefaultTimeout = 10,
         };
         _connectionString = builder.ToString();
 
         InitializeSchema();
+    }
+
+    internal T RunWriteWithRetry<T>(Func<T> action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        lock (_writeLock)
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    return action();
+                }
+                catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6 && attempt < BusyRetryDelaysMs.Length)
+                {
+                    Thread.Sleep(BusyRetryDelaysMs[attempt]);
+                }
+            }
+        }
     }
 
     public List<BrowserProfileDto> ListProfiles()
@@ -118,7 +142,78 @@ public sealed partial class SidecarDb
         var notes = NullIfEmpty(input.Notes);
         var now = UtcNowIso();
 
-        using var conn = OpenConnection();
+        return RunWriteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            return SaveProfileCore(conn, tx, input, name, loginType, subaccountUser, proxyUrl, notes, now, commit: true);
+        });
+    }
+
+    internal (BrowserProfileDto Profile, bool Created) GetOrCreateSubaccountProfile(ProfileSaveInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        var name = (input.Name ?? string.Empty).Trim();
+        if (name.Length == 0)
+        {
+            throw new SidecarValidationException("Profile name is required.");
+        }
+
+        var loginType = (input.LoginType ?? string.Empty).Trim().ToLowerInvariant();
+        if (!ValidLoginTypes.Contains(loginType))
+        {
+            throw new SidecarValidationException("Invalid loginType. Allowed values: subaccount, direct.");
+        }
+
+        var subaccountUser = NullIfEmpty(input.SubaccountUser);
+        var proxyUrl = NullIfEmpty(input.ProxyUrl);
+        var notes = NullIfEmpty(input.Notes);
+        var now = UtcNowIso();
+
+        return RunWriteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            if (subaccountUser is not null)
+            {
+                using var findCmd = conn.CreateCommand();
+                findCmd.Transaction = tx;
+                findCmd.CommandText = """
+                    SELECT id
+                    FROM browser_profiles
+                    WHERE subaccount_user IS NOT NULL
+                      AND LOWER(TRIM(subaccount_user)) = LOWER(TRIM(@sub))
+                    ORDER BY id ASC
+                    LIMIT 1;
+                    """;
+                findCmd.Parameters.AddWithValue("@sub", subaccountUser);
+                if (findCmd.ExecuteScalar() is long existingId)
+                {
+                    var existing = GetProfileById(conn, existingId, tx);
+                    tx.Commit();
+                    return (existing, false);
+                }
+            }
+
+            var created = SaveProfileCore(conn, tx, input with { Id = null }, name, loginType, subaccountUser, proxyUrl, notes, now, commit: true);
+            return (created, true);
+        });
+    }
+
+    private static BrowserProfileDto SaveProfileCore(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        ProfileSaveInput input,
+        string name,
+        string loginType,
+        string? subaccountUser,
+        string? proxyUrl,
+        string? notes,
+        string now,
+        bool commit)
+    {
         string lane;
         string? existingPassword = null;
         string? existingPhone = null;
@@ -128,6 +223,7 @@ public sealed partial class SidecarDb
         if (input.Id is > 0)
         {
             using var existingCmd = conn.CreateCommand();
+            existingCmd.Transaction = tx;
             existingCmd.CommandText = """
                 SELECT lane, shopee_password, phone, verify_email, verify_email_password
                 FROM browser_profiles
@@ -186,6 +282,7 @@ public sealed partial class SidecarDb
                 : NullIfEmpty(input.VerifyEmailPassword);
 
             using var updateCmd = conn.CreateCommand();
+            updateCmd.Transaction = tx;
             updateCmd.CommandText = """
                 UPDATE browser_profiles
                 SET name = @name,
@@ -222,6 +319,7 @@ public sealed partial class SidecarDb
         else
         {
             using var insertCmd = conn.CreateCommand();
+            insertCmd.Transaction = tx;
             insertCmd.CommandText = """
                 INSERT INTO browser_profiles (
                     name, lane, login_type, subaccount_user, proxy_url, notes,
@@ -252,12 +350,19 @@ public sealed partial class SidecarDb
 
         using (var initMktCmd = conn.CreateCommand())
         {
+            initMktCmd.Transaction = tx;
             initMktCmd.CommandText = "INSERT OR IGNORE INTO marketing_configs (profile_id) VALUES (@id);";
             initMktCmd.Parameters.AddWithValue("@id", id);
             initMktCmd.ExecuteNonQuery();
         }
 
-        return GetProfileById(conn, id);
+        var saved = GetProfileById(conn, id, tx);
+        if (commit)
+        {
+            tx.Commit();
+        }
+
+        return saved;
     }
 
     public bool DeleteProfile(long id)
@@ -1062,65 +1167,71 @@ public sealed partial class SidecarDb
             throw new SidecarValidationException($"sharedToRow ({input.SharedToRow}) must be >= sharedFromRow ({input.SharedFromRow}).");
         }
 
-        using var conn = OpenConnection();
-        var existingCategory = string.Empty;
-        var existingLocalVideoDir = string.Empty;
-        var existingVideoSourcePath = string.Empty;
-        var existingVideoSourceSheet = string.Empty;
-        using (var readExistingCmd = conn.CreateCommand())
+        return RunWriteWithRetry(() =>
         {
-            readExistingCmd.CommandText = """
-                SELECT auto_upload_category, local_video_directory, video_source_path, video_source_sheet
-                FROM pm_export_settings
-                WHERE id = 1;
-                """;
-            using var reader = readExistingCmd.ExecuteReader();
-            if (reader.Read())
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            var existingCategory = string.Empty;
+            var existingLocalVideoDir = string.Empty;
+            var existingVideoSourcePath = string.Empty;
+            var existingVideoSourceSheet = string.Empty;
+            using (var readExistingCmd = conn.CreateCommand())
             {
-                existingCategory = reader.IsDBNull(0) ? string.Empty : reader.GetString(0).Trim();
-                existingLocalVideoDir = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-                existingVideoSourcePath = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
-                existingVideoSourceSheet = reader.IsDBNull(3) ? string.Empty : reader.GetString(3);
+                readExistingCmd.Transaction = tx;
+                readExistingCmd.CommandText = """
+                    SELECT auto_upload_category, local_video_directory, video_source_path, video_source_sheet
+                    FROM pm_export_settings
+                    WHERE id = 1;
+                    """;
+                using var reader = readExistingCmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    existingCategory = reader.IsDBNull(0) ? string.Empty : reader.GetString(0).Trim();
+                    existingLocalVideoDir = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                    existingVideoSourcePath = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+                    existingVideoSourceSheet = reader.IsDBNull(3) ? string.Empty : reader.GetString(3);
+                }
             }
-        }
 
-        var incomingCategory = (input.AutoUploadCategory ?? string.Empty).Trim();
-        var autoUploadCategory = incomingCategory.Length > 0
-            ? incomingCategory
-            : string.IsNullOrEmpty(existingCategory) ? DefaultAutoUploadCategory : existingCategory;
+            var incomingCategory = (input.AutoUploadCategory ?? string.Empty).Trim();
+            var autoUploadCategory = incomingCategory.Length > 0
+                ? incomingCategory
+                : string.IsNullOrEmpty(existingCategory) ? DefaultAutoUploadCategory : existingCategory;
 
-        var localVideoDirectory = preserveLocalVideoDirectory || input.LocalVideoDirectory is null
-            ? existingLocalVideoDir
-            : input.LocalVideoDirectory.Trim();
-        var videoSourcePath = preserveVideoSourcePath || input.VideoSourcePath is null
-            ? existingVideoSourcePath
-            : input.VideoSourcePath.Trim();
-        var videoSourceSheet = preserveVideoSourceSheet || input.VideoSourceSheet is null
-            ? existingVideoSourceSheet
-            : input.VideoSourceSheet.Trim();
+            var localVideoDirectory = preserveLocalVideoDirectory || input.LocalVideoDirectory is null
+                ? existingLocalVideoDir
+                : input.LocalVideoDirectory.Trim();
+            var videoSourcePath = preserveVideoSourcePath || input.VideoSourcePath is null
+                ? existingVideoSourcePath
+                : input.VideoSourcePath.Trim();
+            var videoSourceSheet = preserveVideoSourceSheet || input.VideoSourceSheet is null
+                ? existingVideoSourceSheet
+                : input.VideoSourceSheet.Trim();
 
-        var normalized = new PmExportSettingsDto(
-            SizeChartImagePath: (input.SizeChartImagePath ?? string.Empty).Trim(),
-            ExportDirectory: (input.ExportDirectory ?? string.Empty).Trim(),
-            SkipMissingHubImages: input.SkipMissingHubImages,
-            SharedWorkbookPath: (input.SharedWorkbookPath ?? string.Empty).Trim(),
-            SharedSheetMode: mode,
-            SharedSheet: (input.SharedSheet ?? string.Empty).Trim(),
-            SharedFromRow: input.SharedFromRow,
-            SharedToRow: input.SharedToRow,
-            SharedTemplatePaths: CleanPaths(input.SharedTemplatePaths ?? []),
-            DropOutOfStock: input.DropOutOfStock,
-            AllowDuplicateLinks: input.AllowDuplicateLinks,
-            AutoUploadCategory: autoUploadCategory,
-            LocalVideoDirectory: localVideoDirectory,
-            VideoSourcePath: videoSourcePath,
-            VideoSourceSheet: videoSourceSheet);
+            var normalized = new PmExportSettingsDto(
+                SizeChartImagePath: (input.SizeChartImagePath ?? string.Empty).Trim(),
+                ExportDirectory: (input.ExportDirectory ?? string.Empty).Trim(),
+                SkipMissingHubImages: input.SkipMissingHubImages,
+                SharedWorkbookPath: (input.SharedWorkbookPath ?? string.Empty).Trim(),
+                SharedSheetMode: mode,
+                SharedSheet: (input.SharedSheet ?? string.Empty).Trim(),
+                SharedFromRow: input.SharedFromRow,
+                SharedToRow: input.SharedToRow,
+                SharedTemplatePaths: CleanPaths(input.SharedTemplatePaths ?? []),
+                DropOutOfStock: input.DropOutOfStock,
+                AllowDuplicateLinks: input.AllowDuplicateLinks,
+                AutoUploadCategory: autoUploadCategory,
+                LocalVideoDirectory: localVideoDirectory,
+                VideoSourcePath: videoSourcePath,
+                VideoSourceSheet: videoSourceSheet);
 
-        var templatesJson = JsonSerializer.Serialize(normalized.SharedTemplatePaths, SidecarJson.Options);
-        var now = UtcNowIso();
+            var templatesJson = JsonSerializer.Serialize(normalized.SharedTemplatePaths, SidecarJson.Options);
+            var now = UtcNowIso();
 
-        SavePmExportSettingsCore(conn, null, normalized, templatesJson, now);
-        return normalized;
+            SavePmExportSettingsCore(conn, tx, normalized, templatesJson, now);
+            tx.Commit();
+            return normalized;
+        });
     }
 
     public List<PmExportShopDto> ListPmExportShops()
@@ -2314,14 +2425,15 @@ public sealed partial class SidecarDb
         var conn = new SqliteConnection(_connectionString);
         conn.Open();
         using var pragmaCmd = conn.CreateCommand();
-        pragmaCmd.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+        pragmaCmd.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=10000; PRAGMA synchronous=NORMAL;";
         pragmaCmd.ExecuteNonQuery();
         return conn;
     }
 
-    private static void EnsureProfileExists(SqliteConnection conn, long profileId)
+    private static void EnsureProfileExists(SqliteConnection conn, long profileId, SqliteTransaction? tx = null)
     {
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = "SELECT 1 FROM browser_profiles WHERE id = @id LIMIT 1;";
         cmd.Parameters.AddWithValue("@id", profileId);
         if (cmd.ExecuteScalar() is null)
@@ -2330,9 +2442,10 @@ public sealed partial class SidecarDb
         }
     }
 
-    private static BrowserProfileDto GetProfileById(SqliteConnection conn, long id)
+    private static BrowserProfileDto GetProfileById(SqliteConnection conn, long id, SqliteTransaction? tx = null)
     {
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
             SELECT
                 p.id,

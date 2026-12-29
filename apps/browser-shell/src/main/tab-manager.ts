@@ -641,7 +641,7 @@ export class TabManager {
 
     this.termsModalWatcher.cancelTab(tabId);
     this.lastDirectHomeRedirectAt.delete(tabId);
-    detachTrustedDebugger(tab.view.webContents);
+    detachTrustedDebugger(tab.view.webContents, { force: true });
 
     if (this.attachedTabId === tabId && !this.hostWindow.isDestroyed()) {
       try {
@@ -768,6 +768,9 @@ export class TabManager {
   }
 
   async waitForTabFinishLoad(tabId: string, timeoutMs = 25_000, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      throw new Error('Đã dừng bởi người dùng');
+    }
     const tab = this.tabs.get(tabId);
     if (!tab || tab.view.webContents.isDestroyed()) return;
     const wc = tab.view.webContents;
@@ -881,7 +884,7 @@ export class TabManager {
     this.termsModalWatcher.cancelAll();
     this.lastDirectHomeRedirectAt.clear();
     for (const tab of [...this.tabs.values()]) {
-      detachTrustedDebugger(tab.view.webContents);
+      detachTrustedDebugger(tab.view.webContents, { force: true });
       if (this.attachedTabId === tab.state.id && !this.hostWindow.isDestroyed()) {
         try {
           this.hostWindow.contentView.removeChildView(tab.view);

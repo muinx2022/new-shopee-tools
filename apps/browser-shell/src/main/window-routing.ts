@@ -88,15 +88,18 @@ export function sanitizeViewportBounds(bounds: ViewportBounds): ViewportBounds |
 
 export function shouldAutoRevealBrowserOnAttention(opts: {
   attention: 'verify' | 'login';
-  suppressLoginAttentionCount: number;
+  isLoginAttentionSuppressed?: boolean;
+  suppressLoginAttentionCount?: number;
   profileAction: string | null;
   lane: ProfileLane;
   isHarvestLaneBusy: boolean;
   profileId: number;
 }): boolean {
+  const loginSuppressed =
+    opts.isLoginAttentionSuppressed ?? (opts.suppressLoginAttentionCount ?? 0) > 0;
   if (
     opts.attention === 'login' &&
-    (opts.suppressLoginAttentionCount > 0 ||
+    (loginSuppressed ||
       opts.profileAction === 'gotoSellerCentre' ||
       opts.profileAction === 'openPortalShop')
   ) {

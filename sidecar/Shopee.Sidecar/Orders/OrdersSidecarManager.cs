@@ -11,7 +11,7 @@ namespace Shopee.Sidecar.Orders;
 /// Orchestrates Orders O1 workflows: final-amount target selection, order sync persistence,
 /// return-code page evaluation &amp; commit, queries/stats, Hub push, CSV export, and shop visits.
 /// </summary>
-public sealed class OrdersSidecarManager
+public sealed class OrdersSidecarManager : IDisposable
 {
     private const string LocalMissingWarningShort = " ĐÃ GIAO / ĐÃ HỦY / DOANH THU bị HỤT — rê chuột để xem vì sao.";
     private const string LocalMissingWarningTooltip =
@@ -30,14 +30,18 @@ public sealed class OrdersSidecarManager
     private readonly SidecarDb _db;
     private readonly HubSyncClient _hubClient;
     private readonly GoogleSheetSyncService _gsheetService;
+    private readonly bool _ownsGsheetService;
     private readonly OrderNotifyService _notifyService;
+    private readonly bool _ownsNotifyService;
     private readonly Func<DateTimeOffset> _nowUtc;
     private readonly object _seenCmdLock = new();
     private readonly object _persistDbLock = new();
     private readonly SemaphoreSlim _hubPushGate = new(1, 1);
     private readonly SemaphoreSlim _gsheetPushGate = new(1, 1);
+    private readonly SemaphoreSlim _soldCountGate = new(1, 1);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _pickupSlackSentAt = new(StringComparer.OrdinalIgnoreCase);
     private List<string>? _seenCmdIds;
+    private int _disposed;
 
     public OrdersSidecarManager(
         SidecarDb db,
@@ -49,8 +53,31 @@ public sealed class OrdersSidecarManager
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _hubClient = hubClient ?? throw new ArgumentNullException(nameof(hubClient));
         _nowUtc = nowUtc ?? (() => DateTimeOffset.UtcNow);
+        _ownsGsheetService = gsheetService is null;
         _gsheetService = gsheetService ?? new GoogleSheetSyncService();
+        _ownsNotifyService = notifyService is null;
         _notifyService = notifyService ?? new OrderNotifyService();
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _hubPushGate.Dispose();
+        _gsheetPushGate.Dispose();
+        _soldCountGate.Dispose();
+        if (_ownsGsheetService)
+        {
+            _gsheetService.Dispose();
+        }
+
+        if (_ownsNotifyService)
+        {
+            _notifyService.Dispose();
+        }
     }
 
     public OrdersPrepareFinalsResult PrepareFinals(OrdersPrepareFinalsRequest req)
@@ -92,14 +119,18 @@ public sealed class OrdersSidecarManager
         List<NormalizedOrderRow> insertedOrders;
         lock (_persistDbLock)
         {
-            var existing = _db.GetAllOrderSns();
+            var existing = _db.GetExistingOrderStatesForSync();
             var toUpsert = onlyNewPrepare
-                ? validRows.Where(r => existing.Contains(r.OrderSn) || OrdersTextRules.LaChuanBiHang(r.Status)).ToList()
+                ? validRows.Where(r => existing.ContainsKey(r.OrderSn) || OrdersTextRules.LaChuanBiHang(r.Status)).ToList()
                 : validRows;
 
             skipped = validRows.Count - toUpsert.Count;
             insertedOrders = toUpsert
-                .Where(r => !existing.Contains(r.OrderSn))
+                .Where(r =>
+                    !existing.TryGetValue(r.OrderSn, out var info)
+                    || (info.Status is null
+                        && string.Equals(info.Source, "prepare", StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrWhiteSpace(r.Status)))
                 .DistinctBy(r => r.OrderSn, StringComparer.Ordinal)
                 .ToList();
 
@@ -137,18 +168,26 @@ public sealed class OrdersSidecarManager
             hubPushedCount = pushOutcome.Pushed;
             hubFailedCount = pushOutcome.Failed;
 
-            if (soldDetect.SkusToIncrement.Count > 0)
+            if (soldDetect.PendingMarkOrderSns.Count > 0)
             {
+                await _soldCountGate.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    await _hubClient.MarkProductsSoldBySkuAsync(
-                        hubCfg.BaseUrl,
-                        hubCfg.ApiToken,
-                        soldDetect.SkusToIncrement,
-                        hubCfg.MachineCode,
-                        ct).ConfigureAwait(false);
-                    _db.MarkSoldCounted(soldDetect.PendingMarkOrderSns, nowUtc);
-                    soldMarkedCount = soldDetect.PendingMarkOrderSns.Count;
+                    var pendingSet = new HashSet<string>(soldDetect.PendingMarkOrderSns, StringComparer.Ordinal);
+                    var stillPending = _db.GetPendingSoldCountRetries()
+                        .Where(x => pendingSet.Contains(x.OrderSn))
+                        .ToList();
+                    if (stillPending.Count > 0)
+                    {
+                        await _hubClient.MarkProductsSoldBySkuAsync(
+                            hubCfg.BaseUrl,
+                            hubCfg.ApiToken,
+                            stillPending.Select(x => x.Sku).ToList(),
+                            hubCfg.MachineCode,
+                            ct).ConfigureAwait(false);
+                        _db.MarkSoldCounted(stillPending.Select(x => x.OrderSn), nowUtc);
+                        soldMarkedCount = stillPending.Count;
+                    }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -158,9 +197,13 @@ public sealed class OrdersSidecarManager
                 {
                     warnings.Add($"Mark sold by SKU failed: {ex.Message}");
                 }
+                finally
+                {
+                    _soldCountGate.Release();
+                }
             }
         }
-        else if (upsert.InsertedCount > 0 && insertedOrders.Count > 0)
+        else if (insertedOrders.Count > 0)
         {
             var notifyCfg = _db.GetOrdersNotifyConfig();
             if (!string.IsNullOrWhiteSpace(notifyCfg.WebhookDonMoi))
@@ -559,28 +602,85 @@ public sealed class OrdersSidecarManager
 
         var soldMarked = 0;
         var soldFailed = 0;
-        var pendingSold = _db.GetPendingSoldCountRetries();
-        if (pendingSold.Count > 0)
+        await _soldCountGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            try
+            var pendingSold = _db.GetPendingSoldCountRetries();
+            if (pendingSold.Count > 0)
             {
-                await _hubClient.MarkProductsSoldBySkuAsync(
-                    hubCfg.BaseUrl,
-                    hubCfg.ApiToken,
-                    pendingSold.Select(x => x.Sku).ToList(),
-                    hubCfg.MachineCode,
+                try
+                {
+                    await _hubClient.MarkProductsSoldBySkuAsync(
+                        hubCfg.BaseUrl,
+                        hubCfg.ApiToken,
+                        pendingSold.Select(x => x.Sku).ToList(),
+                        hubCfg.MachineCode,
+                        ct).ConfigureAwait(false);
+                    _db.MarkSoldCounted(pendingSold.Select(x => x.OrderSn), nowUtc);
+                    soldMarked = pendingSold.Count;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    soldFailed = pendingSold.Count;
+                    warnings.Add($"Mark sold by SKU failed: {ex.Message}");
+                }
+            }
+        }
+        finally
+        {
+            _soldCountGate.Release();
+        }
+
+        // Retry pending local slip PDF uploads that have not yet been synced to Hub.
+        var pendingSlips = _db.GetPendingHubSlipOrders(limit: 50, forceShopId: req.ForceShopId);
+        if (pendingSlips.Count > 0)
+        {
+            var invoiceDirCache = new Dictionary<long, string?>();
+            foreach (var slipCandidate in pendingSlips)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (slipCandidate.ProfileId is not > 0)
+                {
+                    continue;
+                }
+
+                var pid = slipCandidate.ProfileId.Value;
+                if (!invoiceDirCache.TryGetValue(pid, out var invoiceDir))
+                {
+                    invoiceDir = _db.GetOrdersProfileSettings(pid).InvoiceDir;
+                    invoiceDirCache[pid] = invoiceDir;
+                }
+
+                if (string.IsNullOrWhiteSpace(invoiceDir))
+                {
+                    continue;
+                }
+
+                var slipPath = SlipFiles.SlipPath(invoiceDir, slipCandidate.OrderSn);
+                if (!SlipFiles.SlipFileIsValidPdf(slipPath))
+                {
+                    continue;
+                }
+
+                var shopUsername = FirstNonEmpty(
+                    slipCandidate.ShopLogin,
+                    slipCandidate.ShopName,
+                    slipCandidate.ShopId,
+                    slipCandidate.ShopRowKey);
+                var (uploaded, slipErr) = await TryUploadSlipToHubAsync(
+                    slipCandidate.OrderSn,
+                    slipPath,
+                    shopUsername,
+                    FirstNonEmpty(slipCandidate.ShopName, slipCandidate.ShopLogin),
                     ct).ConfigureAwait(false);
-                _db.MarkSoldCounted(pendingSold.Select(x => x.OrderSn), nowUtc);
-                soldMarked = pendingSold.Count;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                soldFailed = pendingSold.Count;
-                warnings.Add($"Mark sold by SKU failed: {ex.Message}");
+                if (!uploaded && !string.IsNullOrWhiteSpace(slipErr))
+                {
+                    warnings.Add($"Retry slip upload {slipCandidate.OrderSn} failed: {slipErr}");
+                }
             }
         }
 
@@ -902,13 +1002,74 @@ public sealed class OrdersSidecarManager
         if (req.NotifySlack == true)
         {
             var throttleKey = $"{req.ProfileId}:{alert.ShopLogin}";
-            if (req.ThrottleRepeat == true
-                && _pickupSlackSentAt.TryGetValue(throttleKey, out var lastSent)
-                && (nowUtc - lastSent) < PickupAlertSlackThrottle)
+            DateTimeOffset? previousSent = null;
+            var reserved = false;
+
+            if (req.ThrottleRepeat == true)
             {
-                slackThrottled = true;
+                while (true)
+                {
+                    if (_pickupSlackSentAt.TryGetValue(throttleKey, out var lastSent))
+                    {
+                        if ((nowUtc - lastSent) < PickupAlertSlackThrottle)
+                        {
+                            slackThrottled = true;
+                            break;
+                        }
+
+                        if (_pickupSlackSentAt.TryUpdate(throttleKey, nowUtc, lastSent))
+                        {
+                            previousSent = lastSent;
+                            reserved = true;
+                            break;
+                        }
+                    }
+                    else if (_pickupSlackSentAt.TryAdd(throttleKey, nowUtc))
+                    {
+                        reserved = true;
+                        break;
+                    }
+                }
             }
             else
+            {
+                while (true)
+                {
+                    if (_pickupSlackSentAt.TryGetValue(throttleKey, out var existingSent))
+                    {
+                        if (_pickupSlackSentAt.TryUpdate(throttleKey, nowUtc, existingSent))
+                        {
+                            previousSent = existingSent;
+                            reserved = true;
+                            break;
+                        }
+                    }
+                    else if (_pickupSlackSentAt.TryAdd(throttleKey, nowUtc))
+                    {
+                        reserved = true;
+                        break;
+                    }
+                }
+            }
+
+            void RollbackThrottle()
+            {
+                if (!reserved)
+                {
+                    return;
+                }
+
+                if (previousSent is { } prev)
+                {
+                    _pickupSlackSentAt.TryUpdate(throttleKey, prev, nowUtc);
+                }
+                else
+                {
+                    _pickupSlackSentAt.TryRemove(new KeyValuePair<string, DateTimeOffset>(throttleKey, nowUtc));
+                }
+            }
+
+            if (!slackThrottled)
             {
                 var notifyCfg = _db.GetOrdersNotifyConfig();
                 var shopDisplay = FirstNonEmpty(req.ShopName, alert.ShopLogin) ?? alert.ShopLogin;
@@ -931,11 +1092,10 @@ public sealed class OrdersSidecarManager
                         if (ok)
                         {
                             slackSent = true;
-                            _pickupSlackSentAt[throttleKey] = nowUtc;
                         }
                         else
                         {
-                            _pickupSlackSentAt.TryRemove(throttleKey, out _);
+                            RollbackThrottle();
                             slackError = logs.Count > 0
                                 ? string.Join(" | ", logs)
                                 : "Gửi thông báo Slack thất bại.";
@@ -943,11 +1103,12 @@ public sealed class OrdersSidecarManager
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
+                        RollbackThrottle();
                         throw;
                     }
                     catch (Exception ex)
                     {
-                        _pickupSlackSentAt.TryRemove(throttleKey, out _);
+                        RollbackThrottle();
                         slackError = ex.Message;
                     }
                 }
@@ -972,21 +1133,21 @@ public sealed class OrdersSidecarManager
                             hubCfg.MachineCode,
                             ct).ConfigureAwait(false);
                         slackSent = true;
-                        _pickupSlackSentAt[throttleKey] = nowUtc;
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
+                        RollbackThrottle();
                         throw;
                     }
                     catch (Exception ex)
                     {
-                        _pickupSlackSentAt.TryRemove(throttleKey, out _);
+                        RollbackThrottle();
                         slackError = ex.Message;
                     }
                 }
                 else
                 {
-                    _pickupSlackSentAt.TryRemove(throttleKey, out _);
+                    RollbackThrottle();
                     slackError = "Chưa cấu hình Slack Webhook cảnh báo lỗi.";
                 }
             }
@@ -1971,7 +2132,7 @@ public sealed class OrdersSidecarManager
         }
 
         var dayKey = string.IsNullOrWhiteSpace(req.DayKey)
-            ? DateTimeOffset.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+            ? _nowUtc().ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
             : req.DayKey.Trim();
 
         var shops = _db.ListShops(req.ProfileId);
@@ -2226,7 +2387,7 @@ public sealed class OrdersSidecarManager
                             {
                                 var inferredLoginType = HubAccountIdentity.InferLoginTypeFromHub(login, acct.Shops?.Count ?? 0, acct.VerifyEmail);
                                 var subUser = HubAccountIdentity.ResolveSubaccountUserForNewHubProfile(inferredLoginType, login);
-                                profile = _db.SaveProfile(new ProfileSaveInput(
+                                var (resolvedProfile, wasCreated) = _db.GetOrCreateSubaccountProfile(new ProfileSaveInput(
                                     Id: null,
                                     Name: login,
                                     Lane: "xem",
@@ -2237,8 +2398,40 @@ public sealed class OrdersSidecarManager
                                     Password: FirstNonEmpty(acct.Password),
                                     VerifyEmail: FirstNonEmpty(acct.VerifyEmail),
                                     VerifyEmailPassword: FirstNonEmpty(acct.VerifyEmailPassword)));
+                                profile = resolvedProfile;
+                                if (wasCreated)
+                                {
+                                    createdProfiles++;
+                                }
+                                else
+                                {
+                                    var patchPassword = string.IsNullOrWhiteSpace(profile.Password)
+                                        ? FirstNonEmpty(acct.Password)
+                                        : null;
+                                    var patchVerifyEmail = string.IsNullOrWhiteSpace(profile.VerifyEmail)
+                                        ? FirstNonEmpty(acct.VerifyEmail)
+                                        : null;
+                                    var patchVerifyEmailPassword = string.IsNullOrWhiteSpace(profile.VerifyEmailPassword)
+                                        ? FirstNonEmpty(acct.VerifyEmailPassword)
+                                        : null;
+                                    if (patchPassword is not null
+                                        || patchVerifyEmail is not null
+                                        || patchVerifyEmailPassword is not null)
+                                    {
+                                        profile = _db.SaveProfile(new ProfileSaveInput(
+                                            Id: profile.Id,
+                                            Name: profile.Name,
+                                            Lane: null,
+                                            LoginType: profile.LoginType,
+                                            SubaccountUser: profile.SubaccountUser,
+                                            ProxyUrl: profile.ProxyUrl,
+                                            Notes: profile.Notes,
+                                            Password: patchPassword,
+                                            VerifyEmail: patchVerifyEmail,
+                                            VerifyEmailPassword: patchVerifyEmailPassword));
+                                    }
+                                }
                                 profilesByLogin[login] = profile;
-                                createdProfiles++;
                             }
                         }
                         else
@@ -2772,6 +2965,7 @@ public sealed class OrdersSidecarManager
                 ct).ConfigureAwait(false);
             if (res.Saved > 0)
             {
+                _db.MarkHubSlipSynced(orderSn, _nowUtc());
                 return (true, null);
             }
 

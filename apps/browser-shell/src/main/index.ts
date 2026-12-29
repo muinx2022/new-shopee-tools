@@ -160,6 +160,7 @@ import {
   runDeleteLiveForShop,
   runReconfirmDeleteLiveForShop
 } from './flows/product-man-delete-live-flow';
+import { closeOrReturnShopTab } from './flows/flow-common';
 import { execPageFn, pageIsLoginForm } from './flows/page-scripts';
 import {
   ensureShopListTab,
@@ -234,7 +235,7 @@ let appUpdater: AppUpdaterService | null = null;
 let sessionManager: SessionManager | null = null;
 let tabManager: TabManager | null = null;
 const flowCoordinator = new FlowCoordinator();
-let suppressLoginAttentionCount = 0;
+const suppressLoginAttentionCounts = new Map<string, number>();
 const autoSsoCoordinator = new SubaccountAutoSsoCoordinator();
 let loginHandlerRegistered = false;
 const IDLE_XEM_PROGRESS_BASE: Omit<
@@ -934,13 +935,25 @@ function flowDeps() {
   };
 }
 
-async function withLoginAttentionSuppressed<T>(fn: () => Promise<T>): Promise<T> {
-  suppressLoginAttentionCount++;
-  try {
-    return await fn();
-  } finally {
-    suppressLoginAttentionCount = Math.max(0, suppressLoginAttentionCount - 1);
-  }
+function loginAttentionSuppressKey(profileId: number, lane: ProfileLane): string {
+  return `${profileId}:${lane}`;
+}
+
+function createScopedLoginAttentionSuppressor(profileId: number, lane: ProfileLane) {
+  const key = loginAttentionSuppressKey(profileId, lane);
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    suppressLoginAttentionCounts.set(key, (suppressLoginAttentionCounts.get(key) ?? 0) + 1);
+    try {
+      return await fn();
+    } finally {
+      const next = (suppressLoginAttentionCounts.get(key) ?? 1) - 1;
+      if (next <= 0) {
+        suppressLoginAttentionCounts.delete(key);
+      } else {
+        suppressLoginAttentionCounts.set(key, next);
+      }
+    }
+  };
 }
 
 function formatHumanAbortMessage(reason: 'verify' | 'login'): string {
@@ -1370,6 +1383,9 @@ function registerIpcHandlers(): void {
     return saved;
   });
   ipcMain.handle('profiles:delete', async (_e, id: number) => {
+    if (flowCoordinator.getActiveProfileIds().includes(id)) {
+      throw new Error(`Hồ sơ #${id} đang chạy tác vụ tự động — hãy bấm Dừng trước khi xoá.`);
+    }
     autoSsoCoordinator.clearPending(id);
     // Đóng mọi tab của hồ sơ trước khi xoá
     if (tabManager) {
@@ -1510,7 +1526,10 @@ function registerIpcHandlers(): void {
     return res;
   });
 
-  const createShopListEntryIo = (moduleLane: ProfileLane = 'xem'): ShopListEntryIo => ({
+  const createShopListEntryIo = (
+    moduleLane: ProfileLane = 'xem',
+    profileId?: number
+  ): ShopListEntryIo => ({
     findValidPickerTab: (profileId) => {
       const picker = tabManager!.findPickerTab(profileId, moduleLane);
       if (!picker || picker.state.attentionRequired) return null;
@@ -1555,7 +1574,10 @@ function registerIpcHandlers(): void {
       }
       return gotoSellerCentreFromSubaccount(flowDeps(), profile, subTab.state.id, signal);
     },
-    withLoginAttentionSuppressed,
+    withLoginAttentionSuppressed:
+      profileId !== undefined
+        ? createScopedLoginAttentionSuppressor(profileId, moduleLane)
+        : (fn) => fn(),
     readShopList: (profile, pickerTabId, signal) => {
       if (moduleLane === 'xem' && flowCoordinator.isLaneBusy('xem')) {
         setProgress({
@@ -1612,7 +1634,9 @@ function registerIpcHandlers(): void {
     signal: AbortSignal,
     moduleLane: ProfileLane = profile.lane
   ): Promise<{ ok: true; tabId: string } | { ok: false; failedResult: FlowActionResult }> => {
-    const res = await ensureShopListTab(profile, createShopListEntryIo(moduleLane), { signal });
+    const res = await ensureShopListTab(profile, createShopListEntryIo(moduleLane, profile.id), {
+      signal
+    });
     if (res.ok && res.tabId) {
       autoSsoCoordinator.clearPending(profile.id, moduleLane);
       return { ok: true, tabId: res.tabId };
@@ -1685,10 +1709,14 @@ function registerIpcHandlers(): void {
       moduleLane,
       'openPortalShop',
       async (signal) => {
-        const res = await openAndOptionallyReadShopList(profile, createShopListEntryIo(moduleLane), {
-          signal,
-          autoReadShopList: opts.autoReadShopList
-        });
+        const res = await openAndOptionallyReadShopList(
+          profile,
+          createShopListEntryIo(moduleLane, profile.id),
+          {
+            signal,
+            autoReadShopList: opts.autoReadShopList
+          }
+        );
         if (res.ok && res.tabId) {
           autoSsoCoordinator.clearPending(profile.id, moduleLane);
           return { ok: true, tabId: res.tabId, message: res.message };
@@ -1793,7 +1821,11 @@ function registerIpcHandlers(): void {
       async (signal) => {
         const profile = await getRuntimeProfileById(profileId, 'xem');
         if (profile.loginType !== 'subaccount') {
-          return openAndOptionallyReadShopList(profile, createShopListEntryIo('xem'), { signal });
+          return openAndOptionallyReadShopList(
+            profile,
+            createShopListEntryIo('xem', profile.id),
+            { signal }
+          );
         }
         const subTab = tabManager!.findSubaccountTab(profileId, 'xem');
         const pickerTab = tabManager!.findPickerTab(profileId, 'xem');
@@ -1892,18 +1924,16 @@ function registerIpcHandlers(): void {
             sendToRenderer('event:shopsChanged', profileId);
             return syncRes;
           } finally {
-            if (openedTemp && !keepForHuman) {
-              const tab = tabManager!.getTab(targetShopTabId);
-              if (tab && !tab.state.attentionRequired) {
-                if (openedSameTab) {
-                  const wc = tabManager!.getWebContents(targetShopTabId);
-                  if (wc && !signal.aborted) {
-                    await wc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
-                  }
-                } else if (tab.state.role !== 'picker') {
-                  tabManager!.closeTab(targetShopTabId);
-                }
-              }
+            if (openedTemp) {
+              await closeOrReturnShopTab({
+                tabManager: tabManager!,
+                profile,
+                tabId: targetShopTabId,
+                sameTab: openedSameTab,
+                keepForHuman,
+                signal,
+                returnUrl: getSellerReturnUrl(profile.loginType)
+              });
             }
           }
         },
@@ -2890,19 +2920,16 @@ function registerIpcHandlers(): void {
               error: savedRes.error
             };
           } finally {
-            if (openedTemp && shopTabId && !keepForHuman) {
-              const tab = tabManager!.getTab(shopTabId);
-              if (tab && !tab.state.attentionRequired) {
-                if (openedSameTab) {
-                  const tabWc = tabManager!.getWebContents(shopTabId);
-                  if (tabWc && !tabWc.isDestroyed() && !signal.aborted) {
-                    await tabWc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
-                    await tabManager!.waitForTabFinishLoad(shopTabId, 20_000, signal).catch(() => undefined);
-                  }
-                } else if (tab.state.role !== 'picker') {
-                  tabManager!.closeTab(shopTabId);
-                }
-              }
+            if (openedTemp && shopTabId) {
+              await closeOrReturnShopTab({
+                tabManager: tabManager!,
+                profile,
+                tabId: shopTabId,
+                sameTab: openedSameTab,
+                keepForHuman,
+                signal,
+                returnUrl: getSellerReturnUrl(profile.loginType)
+              });
             }
           }
         },
@@ -3132,9 +3159,12 @@ function registerIpcHandlers(): void {
   ipcMain.handle('harvest:saveAccount', (_e, input: HarvestSaveBuyerAccountInput) =>
     ensureSidecar().harvestSaveAccount(input)
   );
-  ipcMain.handle('harvest:deleteAccounts', (_e, accountIds: number[]) =>
-    ensureSidecar().harvestDeleteAccounts(accountIds)
-  );
+  ipcMain.handle('harvest:deleteAccounts', (_e, accountIds: number[]) => {
+    if (flowCoordinator.isLaneBusy('harvest')) {
+      throw new Error('Luồng Harvest đang chạy — hãy bấm Dừng trước khi xoá tài khoản.');
+    }
+    return ensureSidecar().harvestDeleteAccounts(accountIds);
+  });
   ipcMain.handle('harvest:reenableAccounts', (_e, accountIds: number[]) =>
     ensureSidecar().harvestReenableAccounts(accountIds)
   );
@@ -3292,6 +3322,9 @@ function registerIpcHandlers(): void {
     }
   );
   ipcMain.handle('harvest:clearAccountCookies', async (_e, accountId: number) => {
+    if (flowCoordinator.isLaneBusy('harvest')) {
+      throw new Error('Luồng Harvest đang chạy — hãy bấm Dừng trước khi xoá cookie tài khoản.');
+    }
     const partitionKey = `persist:harvest-buyer-${accountId}`;
     const closedTabs = closeTabsForPartition(partitionKey);
     const clearedCookies = await sessionManager!.clearPartitionCookies(partitionKey);
@@ -3550,7 +3583,7 @@ async function ensurePickerForProfileInCurrentFlow(
           background: isBg
         });
       },
-      withLoginAttentionSuppressed,
+      withLoginAttentionSuppressed: createScopedLoginAttentionSuppressor(profile.id, moduleLane),
       onLog: emitLog
     },
     { signal }
@@ -3985,15 +4018,21 @@ async function startHarvestRunInternal(input: HarvestRunInput): Promise<HarvestR
         const finalStatus = await runHarvestScrapeFlow(input, {
           sidecar: ensureSidecar(),
           applyProxyForProfile: (profile) => sessionManager!.applyProxyForProfile(profile),
-          openTabForProfile: async (profile, initialUrl) => {
+          openTabForProfile: async (profile, initialUrl, opts) => {
             const opened = await tabManager!.openTab(profile, initialUrl, {
-              activate: true,
+              activate: opts?.activate ?? true,
               role: 'general'
             });
             return { tabId: opened.id };
           },
           closeTab: (tabId) => {
             tabManager!.closeTab(tabId);
+          },
+          forceDetachTab: (tabId) => {
+            const wc = tabManager!.getWebContents(tabId);
+            if (wc && !wc.isDestroyed()) {
+              detachTrustedDebugger(wc, { force: true });
+            }
           },
           navigateTab: async (tabId, url) => {
             tabManager!.navigate(tabId, url);
@@ -4076,9 +4115,8 @@ async function startHarvestRunInternal(input: HarvestRunInput): Promise<HarvestR
   return res;
 }
 
-const pickerTabByProfile = new Map<number, string>();
-
 async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStatusDto> {
+  const pickerTabByProfile = new Map<number, string>();
   let lockProfileIds: readonly number[] = input.profileIds;
   if (input.profileIds.length > 1 && sidecarClient?.getStatus().connected) {
     try {
@@ -4101,7 +4139,7 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
   const res = await runExclusiveFlow<FlowActionResult & MktRunStatusDto>(
     'marketing',
     'marketing:run',
-    async (signal, getAbortReason) => {
+    async (signal, getAbortReason, handle) => {
       const bootStatus: MktRunStatusDto = {
         ...createIdleMktRunStatus(),
         running: true,
@@ -4113,66 +4151,29 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
       setMktRunStatus(bootStatus);
 
       try {
-        const finalStatus = await runMarketingFlow(input, {
+        const finalStatus = await runMarketingFlow(
+          { ...input, profileIds: [...lockProfileIds] },
+          {
           sidecar: ensureSidecar(),
+          getProfileSignal: (pid) => handle.getProfileSignal(pid),
+          getProfileAbortReason: (pid) => handle.getProfileAbortReason(pid),
           ensurePickerAndReadShops: async (profile, sig) => {
             const profileDto = await getRuntimeProfileById(profile.profileId, 'marketing');
-            const ens = await ensureShopListTab(profileDto, {
-              findValidPickerTab: (pid) => {
-                const picker = tabManager!.findPickerTab(pid, 'marketing');
-                if (!picker || picker.state.attentionRequired) return null;
-                return { id: picker.state.id, url: picker.state.url };
-              },
-              findValidBanhangTab: (pid) => {
-                const found = tabManager!.listTabs().tabs.find(
-                  (t) =>
-                    t.profileId === pid &&
-                    t.lane === 'marketing' &&
-                    isBanhangUrl(t.url) &&
-                    !t.attentionRequired
-                );
-                return found ? { id: found.id, url: found.url } : null;
-              },
-              activateTab: (tid) => tabManager!.activateTab(tid),
-              navigateTab: async (tid, url) => { tabManager!.navigate(tid, url); },
-              openTab: async (p, url, role) => {
-                const opened = await tabManager!.openTab(p, url, { activate: true, role });
-                return { id: opened.id };
-              },
-              waitForTabFinishLoad: (tid, timeoutMs, s) =>
-                tabManager!.waitForTabFinishLoad(tid, timeoutMs, s),
-              getTabUrl: (tid) =>
-                tabManager!.getWebContents(tid)?.getURL() ?? tabManager!.getTab(tid)?.state.url ?? null,
-              closeTab: (tid) => tabManager!.closeTab(tid),
-              cleanupStaleEntryTabs: (pid, keepTabId) => {
-                tabManager!.closeSubaccountAndLoginTabs(pid, keepTabId, undefined, 'marketing');
-              },
-              readShopeeCookie: (partitionKey, name) =>
-                sessionManager!.readShopeeCookie(partitionKey, name),
-              runSubaccountSso: async (p, s) => {
-                let subTab = tabManager!.findSubaccountTab(p.id, 'marketing');
-                if (!subTab) {
-                  const opened = await tabManager!.openTab(p, SUBACCOUNT_URL, {
-                    activate: true,
-                    role: 'general'
-                  });
-                  await tabManager!.waitForTabFinishLoad(opened.id, 20_000, s);
-                  subTab = tabManager!.getTab(opened.id) ?? null;
-                }
-                if (!subTab) {
-                  return { ok: false, message: 'Không mở được tab Subaccount.' };
-                }
-                return gotoSellerCentreFromSubaccount(flowDeps(), p, subTab.state.id, s);
-              },
-              withLoginAttentionSuppressed,
-              onLog: emitMktLog
-            }, { signal: sig });
-
-            if (!ens.ok || !ens.tabId) {
-              return { ok: false, needsHuman: ens.needsHuman, message: ens.message };
+            const isBg = lockProfileIds.length > 1;
+            const ens = await ensurePickerForProfileInCurrentFlow(profileDto, sig, {
+              background: isBg
+            });
+            if (!ens.ok) {
+              return {
+                ok: false,
+                needsHuman: ens.failedResult.needsHuman,
+                message: ens.failedResult.message
+              };
             }
             pickerTabByProfile.set(profile.profileId, ens.tabId);
-            const readRes = await readShopListFromPicker(flowDeps(), profileDto, ens.tabId, sig);
+            const readRes = await readShopListFromPicker(flowDeps(), profileDto, ens.tabId, sig, {
+              background: isBg
+            });
             if (!readRes.ok) {
               return { ok: false, needsHuman: readRes.needsHuman, message: readRes.message };
             }
@@ -4217,20 +4218,21 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
                     : 'Mất tab Kênh Người bán cho hồ sơ Marketing.'
               };
             }
-            return openShopFromPicker(flowDeps(), profileDto, pickerTabId, rowKey, sig);
+            return openShopFromPicker(flowDeps(), profileDto, pickerTabId, rowKey, sig, {
+              background: lockProfileIds.length > 1
+            });
           },
           closeShopTab: async (tabId, sameTab) => {
             const tab = tabManager!.getTab(tabId);
-            if (!tab || tab.state.attentionRequired) return;
-            if (sameTab) {
-              const wc = tabManager!.getWebContents(tabId);
-              if (wc && !wc.isDestroyed()) {
-                await wc.loadURL(getSellerReturnUrl(tab.profile.loginType)).catch(() => undefined);
-                await tabManager!.waitForTabFinishLoad(tabId, 20_000).catch(() => undefined);
-              }
-            } else if (tab.state.role !== 'picker') {
-              tabManager!.closeTab(tabId);
-            }
+            if (!tab) return;
+            await closeOrReturnShopTab({
+              tabManager: tabManager!,
+              profile: tab.profile,
+              tabId,
+              sameTab,
+              signal: handle.getProfileSignal(tab.profile.id),
+              returnUrl: getSellerReturnUrl(tab.profile.loginType)
+            });
           },
           getTabUrl: (tabId) =>
             tabManager!.getWebContents(tabId)?.getURL() ?? tabManager!.getTab(tabId)?.state.url ?? '',
@@ -4252,6 +4254,7 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
           dbgSend: async (tabId, method, params) => {
             const wc = tabManager!.getWebContents(tabId);
             if (!wc || wc.isDestroyed()) throw new Error('Tab shop đã đóng');
+            await ensureTrustedDebugger(wc);
             return wc.debugger.sendCommand(method, params ?? {});
           },
           dbgDetach: async (tabId) => {
@@ -4263,8 +4266,9 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
             const value = await sessionManager!.readShopeeCookie(profileDto.partitionKey, name);
             return value || null;
           },
-          markTabAttention: (tabId) => {
-            tabManager!.activateTab(tabId);
+          markTabAttention: (tabId, reason) => {
+            tabManager!.setTabAttention(tabId, reason);
+            revealBrowserWindow({ focus: true });
           },
           isSubaccountBusyByProductMan,
           onStatusChange: (next) => {
@@ -4334,27 +4338,97 @@ async function runMktSchedulerTick(): Promise<void> {
   mktSchedulerTickRunning = true;
   const startEpoch = mktSchedulerEpoch;
   try {
-    const due = await sidecarClient.mktCheckDueSchedules({ claimAttempt: true });
-    if (!due.length || mktSchedulerEpoch !== startEpoch) return;
-    for (const item of due) {
+    const settings = await sidecarClient.mktGetSettings();
+    if (!settings.autoScheduleEnabled || mktSchedulerEpoch !== startEpoch) return;
+
+    const allProfiles = await sidecarClient.listProfiles().catch(() => [] as BrowserProfileDto[]);
+    const excludeProfileIds = allProfiles
+      .filter(
+        (p) =>
+          flowCoordinator.isProfileBusy(p.id, 'marketing') ||
+          (Boolean(p.subaccountUser) && isSubaccountBusyByProductMan(p.subaccountUser))
+      )
+      .map((p) => p.id);
+
+    const rawDue = await sidecarClient.mktCheckDueSchedules({
+      claimAttempt: false,
+      includePlan: true,
+      onePerProfile: true,
+      excludeProfileIds
+    });
+    if (!rawDue.length || mktSchedulerEpoch !== startEpoch) return;
+
+    const validDue = rawDue.filter((item) => item.plan?.ok !== false);
+    if (!validDue.length) return;
+
+    const priorityOrder: ReadonlyArray<2 | 0 | 1> = [2, 0, 1];
+    let chosenLoai: 2 | 0 | 1 | null = null;
+    for (const loai of priorityOrder) {
+      if (validDue.some((item) => item.loai === loai)) {
+        chosenLoai = loai;
+        break;
+      }
+    }
+    if (chosenLoai === null) return;
+
+    const maxParallel = Math.max(1, Math.min(4, Math.floor(Number(settings.parallelCount) || 1)));
+    const seenIds = new Set<number>();
+    const selectedItems = validDue.filter((item) => {
+      if (item.loai !== chosenLoai || seenIds.has(item.profileId)) return false;
+      seenIds.add(item.profileId);
+      return true;
+    }).slice(0, maxParallel);
+
+    const claimedIds: number[] = [];
+    try {
+      for (const item of selectedItems) {
+        if (
+          mktSchedulerEpoch !== startEpoch ||
+          flowCoordinator.isLaneBusy('marketing') ||
+          !sidecarClient?.getStatus().connected
+        ) {
+          break;
+        }
+        const claim = await sidecarClient.mktClaimAutoAttempt({
+          profileId: item.profileId,
+          loai: chosenLoai
+        });
+        if (claim.claimed) {
+          claimedIds.push(item.profileId);
+        }
+      }
       if (
+        claimedIds.length === 0 ||
         mktSchedulerEpoch !== startEpoch ||
         flowCoordinator.isLaneBusy('marketing') ||
         !sidecarClient?.getStatus().connected
       ) {
-        break;
+        return;
       }
-      const program = loaiToProgramKind(item.loai);
+
+      const program = loaiToProgramKind(chosenLoai);
       emitMktLog(
         'info',
         'mkt-scheduler',
-        `Tự động chạy hồ sơ #${item.profileId} (${program}): ${item.moTa}`
+        `Tự động chạy song song ${claimedIds.length} hồ sơ (${claimedIds.map((id) => `#${id}`).join(', ')}) cho ${program}.`
       );
       await startMarketingRunInternal({
-        profileIds: [item.profileId],
+        profileIds: claimedIds,
         programs: [program],
         manual: false
       });
+    } finally {
+      if (sidecarClient?.getStatus().connected) {
+        await Promise.allSettled(
+          claimedIds.map((profileId) =>
+            sidecarClient!.mktClaimAutoAttempt({
+              profileId,
+              loai: chosenLoai!,
+              touchCooldownOnly: true
+            })
+          )
+        );
+      }
     }
   } catch (err) {
     emitMktLog(
@@ -4435,9 +4509,7 @@ async function handleOrdersHubCommand(cmd: {
 
     if (action === 'stop') {
       if (cmd.ordersProfileId != null) {
-        if (flowCoordinator.laneHoldsProfile('orders', cmd.ordersProfileId)) {
-          flowCoordinator.abortLane('orders');
-        }
+        flowCoordinator.abortProfile(cmd.ordersProfileId, undefined, 'orders');
       } else {
         flowCoordinator.abortLane('orders');
       }
@@ -4451,21 +4523,20 @@ async function handleOrdersHubCommand(cmd: {
         flowCoordinator.abortLane('orders');
         flowCoordinator.abortLane('marketing');
       } else {
-        if (cmd.ordersProfileId != null && flowCoordinator.laneHoldsProfile('orders', cmd.ordersProfileId)) {
-          flowCoordinator.abortLane('orders');
+        if (cmd.ordersProfileId != null) {
+          flowCoordinator.abortProfile(cmd.ordersProfileId, undefined, 'orders');
         }
-        if (
-          cmd.marketingProfileId != null &&
-          flowCoordinator.laneHoldsProfile('marketing', cmd.marketingProfileId)
-        ) {
-          flowCoordinator.abortLane('marketing');
+        if (cmd.marketingProfileId != null) {
+          flowCoordinator.abortProfile(cmd.marketingProfileId, undefined, 'marketing');
         }
         if (targetLogin) {
-          if (flowCoordinator.isSubaccountBusyInLane('orders', targetLogin)) {
-            flowCoordinator.abortLane('orders');
-          }
-          if (flowCoordinator.isSubaccountBusyInLane('marketing', targetLogin)) {
-            flowCoordinator.abortLane('marketing');
+          const allProfiles = await sidecarClient
+            .listProfiles()
+            .catch(() => [] as BrowserProfileDto[]);
+          for (const p of allProfiles) {
+            if (normalizeSubaccountUser(p.subaccountUser) !== targetLogin) continue;
+            flowCoordinator.abortProfile(p.id, undefined, 'orders');
+            flowCoordinator.abortProfile(p.id, undefined, 'marketing');
           }
         }
       }
@@ -5035,10 +5106,12 @@ async function createMainWindow(): Promise<void> {
     onLog: emitLog,
     onAttention: (tab, attention) => {
       const profileAction = flowCoordinator.getActionForProfile(tab.profileId, tab.lane);
+      const suppressKey = loginAttentionSuppressKey(tab.profileId, tab.lane);
+      const isLoginAttentionSuppressed = (suppressLoginAttentionCounts.get(suppressKey) ?? 0) > 0;
       if (
         !shouldAutoRevealBrowserOnAttention({
           attention,
-          suppressLoginAttentionCount,
+          isLoginAttentionSuppressed,
           profileAction,
           lane: tab.lane,
           isHarvestLaneBusy: flowCoordinator.isLaneBusy('harvest'),
@@ -5092,9 +5165,10 @@ async function createMainWindow(): Promise<void> {
                 moduleLane,
                 'openPortalShop',
                 async (signal) => {
-                  const ssoRes = await withLoginAttentionSuppressed(() =>
-                    gotoSellerCentreFromSubaccount(flowDeps(), profile, tid, signal)
-                  );
+                  const ssoRes = await createScopedLoginAttentionSuppressor(
+                    profile.id,
+                    moduleLane
+                  )(() => gotoSellerCentreFromSubaccount(flowDeps(), profile, tid, signal));
                   if (ssoRes.ok && ssoRes.tabId && profile.loginType === 'subaccount') {
                     if (moduleLane === 'xem') {
                       setProgress({
@@ -5246,7 +5320,7 @@ app.on('before-quit', async (event) => {
   stopPmAutoDeleteWorker();
   flowCoordinator.abortAll();
   tabManager?.destroyAll();
-  if (sidecarClient && sidecarClient.getStatus().connected) {
+  if (sidecarClient) {
     event.preventDefault();
     const client = sidecarClient;
     sidecarClient = null;

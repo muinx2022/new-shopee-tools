@@ -182,11 +182,12 @@ public sealed class HubSyncClient : IDisposable
                 ObservedAgeMs: snapshot.ObservedAgeMs,
                 KeepDeboostedFlags: snapshot.KeepDeboostedFlags);
 
+            using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(45));
             using var req = CreateJsonRequest(HttpMethod.Post, endpoint, apiToken, machineCode, payload);
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
-                var errCode = await TryReadErrorCodeAsync(resp, ct).ConfigureAwait(false);
+                var errCode = await TryReadErrorCodeAsync(resp, timeoutCts.Token).ConfigureAwait(false);
                 var detail = string.IsNullOrEmpty(errCode) ? resp.ReasonPhrase ?? "error" : errCode;
                 throw new HttpRequestException(
                     $"Hub sync part {part} failed ({(int)resp.StatusCode}): {detail}",
@@ -194,7 +195,7 @@ public sealed class HubSyncClient : IDisposable
                     resp.StatusCode);
             }
 
-            var respText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var respText = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
             var parsed = JsonSerializer.Deserialize<SellerShopSyncResponse>(respText, SidecarJson.HubJsonOptions)
                 ?? throw new InvalidOperationException($"Hub returned empty body for sync part {part}.");
 
@@ -548,18 +549,19 @@ public sealed class HubSyncClient : IDisposable
     {
         ArgumentNullException.ThrowIfNull(req);
         var normalizedBaseUrl = RequireBaseUrl(baseUrl);
+        using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(45));
         using var httpReq = CreateJsonRequest(
             HttpMethod.Post,
             normalizedBaseUrl + HubRoutes.HarvestedProductsBatch,
             apiToken,
             machineCode,
             req);
-        using var resp = await _http.SendAsync(httpReq, ct).ConfigureAwait(false);
+        using var resp = await _http.SendAsync(httpReq, timeoutCts.Token).ConfigureAwait(false);
         if (resp.IsSuccessStatusCode)
         {
             try
             {
-                var bodyText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                var bodyText = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
                 var parsed = JsonSerializer.Deserialize<HarvestedProductBatchResponse>(bodyText, SidecarJson.HubJsonOptions);
                 return (resp.StatusCode, parsed, null);
             }
@@ -568,7 +570,7 @@ public sealed class HubSyncClient : IDisposable
         }
 
         string? rawError = null;
-        var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        var text = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(text))
         {
             try
@@ -697,20 +699,21 @@ public sealed class HubSyncClient : IDisposable
         }
 
         var normalizedBaseUrl = RequireBaseUrl(baseUrl);
+        using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(90));
         using var req = CreateRequest(HttpMethod.Put, normalizedBaseUrl + HubRoutes.SourceImages + "/" + id, apiToken, machineCode);
         req.Content = new ByteArrayContent(image);
         req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
 
-        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
         {
-            return (resp.StatusCode, null, await TryReadErrorCodeAsync(resp, ct).ConfigureAwait(false));
+            return (resp.StatusCode, null, await TryReadErrorCodeAsync(resp, timeoutCts.Token).ConfigureAwait(false));
         }
 
         SourceImagePutResponse? body;
         try
         {
-            var bodyText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var bodyText = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
             body = JsonSerializer.Deserialize<SourceImagePutResponse>(bodyText, SidecarJson.HubJsonOptions);
         }
         catch (JsonException) { body = null; }
@@ -732,10 +735,11 @@ public sealed class HubSyncClient : IDisposable
 
         foreach (var lot in itemIds.Distinct().Chunk(HarvestedProductLimits.MaxByItems))
         {
+            using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(45));
             using var req = CreateJsonRequest(HttpMethod.Post, endpoint, apiToken, machineCode, new HarvestedByItemsRequest([.. lot]));
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            await EnsureSuccessOrThrowAsync(resp, "Get harvested products by items", ct).ConfigureAwait(false);
-            var body = await ReadJsonAsync<HarvestedByItemsResponse>(resp, "harvested-products by-items", ct).ConfigureAwait(false);
+            using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+            await EnsureSuccessOrThrowAsync(resp, "Get harvested products by items", timeoutCts.Token).ConfigureAwait(false);
+            var body = await ReadJsonAsync<HarvestedByItemsResponse>(resp, "harvested-products by-items", timeoutCts.Token).ConfigureAwait(false);
             all.AddRange(body.Items ?? []);
         }
 
@@ -804,17 +808,18 @@ public sealed class HubSyncClient : IDisposable
     {
         ArgumentNullException.ThrowIfNull(image);
         var normalizedBaseUrl = RequireBaseUrl(baseUrl);
+        using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(90));
         using var req = CreateRequest(HttpMethod.Put, normalizedBaseUrl + HubRoutes.PublicMedia, apiToken, machineCode);
         req.Content = new ByteArrayContent(image);
         req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
 
-        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
         if (resp.IsSuccessStatusCode)
         {
             PublicMediaUploadResponse? body;
             try
             {
-                var bodyText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                var bodyText = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
                 body = JsonSerializer.Deserialize<PublicMediaUploadResponse>(bodyText, SidecarJson.HubJsonOptions);
             }
             catch (JsonException) { body = null; }
@@ -826,7 +831,7 @@ public sealed class HubSyncClient : IDisposable
             return (resp.StatusCode, body, null);
         }
 
-        var errCode = await TryReadErrorCodeAsync(resp, ct).ConfigureAwait(false);
+        var errCode = await TryReadErrorCodeAsync(resp, timeoutCts.Token).ConfigureAwait(false);
         return (resp.StatusCode, null, errCode);
     }
 
@@ -883,7 +888,7 @@ public sealed class HubSyncClient : IDisposable
 
         foreach (var lot in all.Chunk(SourceImageLimits.MaxIdsPerCall))
         {
-            using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(30));
+            using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(45));
             using var req = CreateJsonRequest(HttpMethod.Post, endpoint, apiToken, machineCode, new SourceImageLinksRequest(shopKey, [.. lot]));
             using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
@@ -985,8 +990,9 @@ public sealed class HubSyncClient : IDisposable
                 idx++;
             }
 
+            using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(45));
             using var req = CreateJsonRequest(HttpMethod.Post, endpoint, apiToken, machineCode, new SourceImageLinksBatchRequest(chunk));
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
             if (resp.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
             {
                 fallbackSingle = true;
@@ -995,13 +1001,13 @@ public sealed class HubSyncClient : IDisposable
 
             if (!resp.IsSuccessStatusCode)
             {
-                return (resp.StatusCode, null, await TryReadErrorCodeAsync(resp, ct).ConfigureAwait(false));
+                return (resp.StatusCode, null, await TryReadErrorCodeAsync(resp, timeoutCts.Token).ConfigureAwait(false));
             }
 
             SourceImageLinksBatchResponse? body;
             try
             {
-                var bodyText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                var bodyText = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
                 body = JsonSerializer.Deserialize<SourceImageLinksBatchResponse>(bodyText, SidecarJson.HubJsonOptions);
             }
             catch (JsonException) { body = null; }
@@ -1083,15 +1089,16 @@ public sealed class HubSyncClient : IDisposable
         CancellationToken ct = default)
     {
         var normalizedBaseUrl = RequireBaseUrl(baseUrl);
+        using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(45));
         using var req = CreateJsonRequest(
             HttpMethod.Delete,
             normalizedBaseUrl + HubRoutes.SourceImages,
             apiToken,
             machineCode,
             new SourceImageDeleteAllRequest(SourceImageLimits.DeleteAllConfirm));
-        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-        await EnsureSuccessOrThrowAsync(resp, "Delete all source images", ct).ConfigureAwait(false);
-        return await ReadJsonAsync<SourceImageDeleteAllResponse>(resp, "DELETE source-images", ct).ConfigureAwait(false);
+        using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+        await EnsureSuccessOrThrowAsync(resp, "Delete all source images", timeoutCts.Token).ConfigureAwait(false);
+        return await ReadJsonAsync<SourceImageDeleteAllResponse>(resp, "DELETE source-images", timeoutCts.Token).ConfigureAwait(false);
     }
 
     public static readonly TimeSpan LimitedDownloadIdleTimeout = TimeSpan.FromSeconds(20);

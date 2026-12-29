@@ -132,10 +132,10 @@ export function MarketingPanel({
           profileId,
           dayKey: targetDayKey || null
         });
-        if (dayReqRef.current !== reqId) return;
+        if (dayReqRef.current !== reqId || selectedProfileIdRef.current !== profileId) return;
         setDayRows(rows);
       } catch (err) {
-        if (dayReqRef.current !== reqId) return;
+        if (dayReqRef.current !== reqId || selectedProfileIdRef.current !== profileId) return;
         setDayRows([]);
         onError(
           `Không tải được bảng kết quả Marketing: ${err instanceof Error ? err.message : String(err)}`
@@ -197,7 +197,10 @@ export function MarketingPanel({
 
       if (wasRunning && !status.running) {
         void loadProfiles();
-        void loadDayRows(selectedProfileIdRef.current, dayKeyRef.current);
+        const curPid = selectedProfileIdRef.current;
+        if (curPid !== null && (!status.currentProfileId || status.currentProfileId === curPid)) {
+          void loadDayRows(curPid, dayKeyRef.current);
+        }
       } else if (shopChanged && status.running) {
         void loadDayRows(selectedProfileIdRef.current, dayKeyRef.current);
       }
@@ -334,7 +337,9 @@ export function MarketingPanel({
           customNgayBatDau: opts?.customNgayBatDau ?? null
         });
         setRunStatus(status);
-        void loadDayRows(profileId, dayKeyRef.current);
+        if (selectedProfileIdRef.current === profileId) {
+          void loadDayRows(profileId, dayKeyRef.current);
+        }
       } catch (err) {
         onError(`Chạy chương trình thất bại: ${err instanceof Error ? err.message : String(err)}`);
       }

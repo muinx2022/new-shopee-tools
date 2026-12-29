@@ -8,7 +8,10 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
-  Write-Host '==> [1/5] Publish Shopee.Sidecar (self-contained win-x64)...' -ForegroundColor Cyan
+  $pkg = Get-Content -LiteralPath (Join-Path $repoRoot 'apps\browser-shell\package.json') -Raw | ConvertFrom-Json
+  $version = $pkg.version
+
+  Write-Host "==> [1/5] Publish Shopee.Sidecar v$version (self-contained win-x64)..." -ForegroundColor Cyan
   $dotnetExe = $null
   $dotnetCandidates = @()
   if ($env:DOTNET_ROOT) {
@@ -28,7 +31,7 @@ try {
   }
   Write-Host "    Dung dotnet: $dotnetExe"
   $publishOut = Join-Path $repoRoot 'sidecar\Shopee.Sidecar\bin\Publish\win-x64'
-  & $dotnetExe publish 'sidecar/Shopee.Sidecar/Shopee.Sidecar.csproj' -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o $publishOut
+  & $dotnetExe publish 'sidecar/Shopee.Sidecar/Shopee.Sidecar.csproj' -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false "-p:Version=$version" -o $publishOut
   if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish that bai (exit $LASTEXITCODE)"
   }
@@ -102,8 +105,6 @@ try {
   }
 
   Write-Host '==> [5/5] Kiem tra ket qua dong goi...' -ForegroundColor Cyan
-  $pkg = Get-Content -LiteralPath (Join-Path $repoRoot 'apps\browser-shell\package.json') -Raw | ConvertFrom-Json
-  $version = $pkg.version
   $releaseDir = Join-Path $repoRoot 'apps\browser-shell\release'
 
   if ($DirOnly) {

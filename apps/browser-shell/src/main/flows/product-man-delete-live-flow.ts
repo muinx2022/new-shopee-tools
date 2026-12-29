@@ -23,6 +23,7 @@ import {
   readShopInfoOnly,
   syncShopProductsReadOnly
 } from './seller-sync-runner';
+import { sleepOrReject } from './flow-common';
 import { getSellerReturnUrl } from './subaccount-entry-flow';
 
 const SHOPEE_ORIGIN = 'https://banhang.shopee.vn';
@@ -331,7 +332,7 @@ export async function executeDeleteLiveWithDeps(
   opts: ExecuteDeleteLiveDepsOptions
 ): Promise<DeleteLiveRunResultDto> {
   const core = opts.core ?? loadVendorDeleteLiveCore();
-  const sleepFn = opts.sleep ?? ((ms: number) => defaultSleepAbortable(ms, opts.signal));
+  const sleepFn = opts.sleep ?? ((ms: number) => sleepOrReject(ms, opts.signal));
   const reportPayloadOf = (report: CoreDeleteReport): DeleteResultRequestDto => ({
     deletedItemIds: report.deletedItemIds,
     notDeletedItemIds: report.notDeletedItemIds,
@@ -568,25 +569,63 @@ export interface ExecuteReconfirmDeleteLiveDepsOptions {
   sleep?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
   progress?: (text: string) => void;
+  signal?: AbortSignal;
 }
 
 export async function executeReconfirmDeleteLiveWithDeps(
   opts: ExecuteReconfirmDeleteLiveDepsOptions
 ): Promise<DeleteLiveRunResultDto> {
+  if (opts.signal?.aborted) {
+    return {
+      ok: false,
+      stopped: true,
+      reportedToHub: false,
+      message: 'Đã dừng bởi người dùng'
+    };
+  }
   const core = opts.core ?? loadVendorDeleteLiveCore();
-  const sleepFn = opts.sleep ?? ((ms: number) => defaultSleepAbortable(ms));
+  const sleepFn = opts.sleep ?? ((ms: number) => sleepOrReject(ms, opts.signal));
 
   opts.progress?.('Đang đọc lại danh sách live và bản nháp để xác nhận...');
-  const res = await core.reconfirmDeleteLive({
-    fetchJson: opts.fetchJson,
-    cds: opts.cds,
-    getUnconfirmed: opts.getUnconfirmed,
-    sleep: sleepFn,
-    log: opts.log,
-    progress: (p) => {
-      if (p?.text) opts.progress?.(p.text);
+  let res: CoreReconfirmResult;
+  try {
+    res = await core.reconfirmDeleteLive({
+      fetchJson: opts.fetchJson,
+      cds: opts.cds,
+      getUnconfirmed: opts.getUnconfirmed,
+      sleep: sleepFn,
+      log: opts.log,
+      progress: (p) => {
+        if (p?.text) opts.progress?.(p.text);
+      }
+    });
+  } catch (err) {
+    if (opts.signal?.aborted) {
+      return {
+        ok: false,
+        stopped: true,
+        reportedToHub: false,
+        message: 'Đã dừng bởi người dùng'
+      };
     }
-  });
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      needsHuman: isHumanAuthErrorMessage(msg) || undefined,
+      reportedToHub: false,
+      summaryText: msg,
+      message: msg
+    };
+  }
+
+  if (opts.signal?.aborted) {
+    return {
+      ok: false,
+      stopped: true,
+      reportedToHub: false,
+      message: 'Đã dừng bởi người dùng'
+    };
+  }
 
   if (!res.ok) {
     const needsHuman = isHumanAuthErrorMessage(res.error);
@@ -613,6 +652,15 @@ export async function executeReconfirmDeleteLiveWithDeps(
       reportedToHub: false,
       summaryText: msg,
       message: msg
+    };
+  }
+
+  if (opts.signal?.aborted) {
+    return {
+      ok: false,
+      stopped: true,
+      reportedToHub: false,
+      message: 'Đã dừng bởi người dùng'
     };
   }
 
@@ -669,7 +717,8 @@ export interface WebContentsDeleteLiveTransport {
 export function createWebContentsDeleteLiveTransport(
   wc: WebContents,
   sessionManager: SessionManager,
-  partitionKey: string
+  partitionKey: string,
+  signal?: AbortSignal
 ): WebContentsDeleteLiveTransport {
   const readCds = async (): Promise<string | null> => {
     const fromJar = await sessionManager.readShopeeCookie(partitionKey, 'SPC_CDS');
@@ -687,6 +736,7 @@ export function createWebContentsDeleteLiveTransport(
   };
 
   const bridgePing = async (): Promise<boolean> => {
+    if (signal?.aborted) return false;
     if (wc.isDestroyed()) return false;
     if (!isBanhangUrl(wc.getURL())) return false;
     try {
@@ -697,6 +747,7 @@ export function createWebContentsDeleteLiveTransport(
   };
 
   const fetchJson = async (targetUrl: string): Promise<unknown> => {
+    if (signal?.aborted) throw new Error('Đã dừng bởi người dùng');
     if (wc.isDestroyed()) throw new Error('Tab đã đóng');
     let parsed: URL;
     try {
@@ -757,6 +808,7 @@ export function createWebContentsDeleteLiveTransport(
     targetUrl: string,
     body: unknown
   ): Promise<{ status: number; json: unknown }> => {
+    if (signal?.aborted) throw new Error('Đã dừng bởi người dùng');
     if (wc.isDestroyed()) throw new Error('Tab đã đóng');
     const check = validateDeleteLivePostRequest(targetUrl, body);
     if (!check.ok) {
@@ -976,7 +1028,12 @@ export async function runDeleteLiveForShop(
       return { ok: false, shopId, needsHuman: needsHuman || undefined, message: errText };
     }
 
-    const transport = createWebContentsDeleteLiveTransport(wc, sessionManager, profile.partitionKey);
+    const transport = createWebContentsDeleteLiveTransport(
+      wc,
+      sessionManager,
+      profile.partitionKey,
+      signal
+    );
     const cds = await transport.readCds();
     if (!cds) {
       keepForHuman = true;
@@ -1144,7 +1201,12 @@ export async function runReconfirmDeleteLiveForShop(
       return { ok: false, shopId, needsHuman: needsHuman || undefined, message: errText };
     }
 
-    const transport = createWebContentsDeleteLiveTransport(wc, sessionManager, profile.partitionKey);
+    const transport = createWebContentsDeleteLiveTransport(
+      wc,
+      sessionManager,
+      profile.partitionKey,
+      signal
+    );
     const cds = await transport.readCds();
     if (!cds) {
       keepForHuman = true;
@@ -1175,7 +1237,8 @@ export async function runReconfirmDeleteLiveForShop(
           action: 'productMan:reconfirmDeleteLive',
           message: `${logPrefix}${text}`,
           currentShop: info.shopName ?? `#${shopId}`
-        })
+        }),
+      signal
     });
 
     if (res.needsHuman) {

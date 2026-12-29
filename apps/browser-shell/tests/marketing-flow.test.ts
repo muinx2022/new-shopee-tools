@@ -1,3 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   MktFinalizeProgramRunInput,
@@ -555,5 +559,156 @@ describe('runMarketingFlow', () => {
     expect(recorded).toHaveLength(0);
     expect(finalized).toHaveLength(0);
     expect(status.ok).toBe(true);
+  });
+
+  it('vendor flow-flashsale.js removes 120s idle wait and filters bulk wrappers in pageAnhBangSanPhamFlash', () => {
+    const flashPath = resolve(__dirname, '../src/main/flows/vendor/marketing/flow-flashsale.js');
+    const source = readFileSync(flashPath, 'utf8');
+
+    expect(source).toMatch(/const\s+CHO_DIALOG_TAO_NHIP\s*=\s*4\s*;/);
+    expect(source).toMatch(/const\s+CHO_O_NGAY_DO_NHIP\s*=\s*40\s*;/);
+
+    const fnMatch = source.match(/function\s+pageAnhBangSanPhamFlash\s*\([^)]*\)\s*\{[\s\S]*?\n\}/);
+    expect(fnMatch).not.toBeNull();
+
+    const mkSuffix = (val: string, ancestorClasses: string[]) => ({
+      textContent: '%GIẢM',
+      closest: (selector: string) => {
+        const targets = selector.split(',').map((s) => s.trim().replace(/^\./, ''));
+        return ancestorClasses.some((c) => targets.includes(c)) ? {} : null;
+      },
+      parentElement: {
+        querySelector: () => ({ value: val })
+      }
+    });
+
+    const suffixes = [
+      mkSuffix('15', ['detail-batch']),
+      mkSuffix('15', ['batch-setting-panel']),
+      mkSuffix('15', ['batch-setting-wrapper']),
+      mkSuffix('15', ['product-row']),
+      mkSuffix('20', ['product-row']),
+      mkSuffix('', ['product-row'])
+    ];
+
+    const sandbox: Record<string, unknown> = {
+      document: {
+        querySelectorAll: (sel: string) => (sel === '.eds-input__suffix' ? suffixes : [])
+      }
+    };
+    vm.runInNewContext(`${fnMatch![0]}\nthis.fn = pageAnhBangSanPhamFlash;`, sandbox);
+    const fn = sandbox.fn as (target?: number | string) => {
+      soO: number;
+      soODaCoSo: number;
+      soDungGiaTri: number;
+      mauDau: string[];
+    };
+
+    expect(fn(15)).toEqual({
+      soO: 3,
+      soODaCoSo: 2,
+      soDungGiaTri: 1,
+      mauDau: ['15', '20', '']
+    });
+  });
+
+  it('isolates per-profile captcha and abort from sibling parallel workers and passes isAutoRun', async () => {
+    const p1 = makeProfile({ profileId: 10, name: 'MKT A', subaccountUser: 'sub_a' });
+    const p2 = makeProfile({ profileId: 20, name: 'MKT B', subaccountUser: 'sub_b' });
+    const recorded: MktRecordShopResultInput[] = [];
+    const finalized: MktFinalizeProgramRunInput[] = [];
+    const p2Finished = { done: false };
+    const abortP1 = new AbortController();
+
+    const vendor = makeMockVendor({
+      onKm: async ({ send }, ts, token) => {
+        if (token.startsWith('10-')) {
+          send({ action: 'captcha', message: 'verify on p1' });
+          send({ action: 'pageData', kind: 'kmKetQua', token, data: JSON.stringify({ daTao: false, captcha: true }) });
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+        p2Finished.done = true;
+        send({ action: 'pageData', kind: 'kmKetQua', token, data: JSON.stringify({ daTao: true, soSanPham: 5 }) });
+      }
+    });
+    // Enable ALS so concurrency=2 runs both workers in parallel
+    const als = new AsyncLocalStorage<{ onMessage: (m: MarketingVendorMessage) => void }>();
+    vendor.core.createDefaultMarketingCtx = () => ({
+      listTabId: null,
+      shopTabId: null,
+      lastTabUrls: [],
+      theHeTabShop: 0,
+      shopPageMap: {},
+      workerShopTabs: {},
+      theHeWorkerTabs: 0
+    });
+    vendor.core.runWithMarketingContext = async (store, fn) =>
+      als.run({ onMessage: store.hooks.onMessage }, fn);
+    vendor.flowKm.doChayKm = async (_ts, token) => {
+      if (token.startsWith('10-')) {
+        abortP1.abort();
+        throw new Error('Đã dừng bởi người dùng');
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      p2Finished.done = true;
+      als.getStore()?.onMessage({
+        action: 'pageData',
+        kind: 'kmKetQua',
+        token,
+        data: JSON.stringify({ daTao: true, soSanPham: 5 })
+      });
+    };
+
+    const { deps } = createBaseDeps({
+      vendorModules: vendor,
+      getProfileSignal: (pid) => (pid === 10 ? abortP1.signal : new AbortController().signal),
+      sidecar: {
+        mktGetSettings: vi.fn(async () => makeDefaultSettings({ parallelCount: 2 })),
+        mktListProfiles: vi.fn(async () => [p1, p2]),
+        mktBuildProgramPlan: vi.fn(async (inp): Promise<MktProgramPlanDto> => ({
+          ok: true,
+          error: null,
+          profileId: inp.profileId,
+          loai: inp.loai,
+          loaiName: 'KM của Shop',
+          moTa: 'Test',
+          dayKey: '2026-12-29',
+          ngayDichFlash: null,
+          hanChotIso: null,
+          totalShops: 1,
+          skippedDoneCount: 0,
+          skippedDoneShopKeys: [],
+          flashSoShopTungThay: 0,
+          shops: [
+            { shopKey: 's1', rowKey: '1', shopId: 1, shopName: 'Shop 1', shopLogin: 'shop1', thamSo: {} }
+          ]
+        })),
+        mktRecordShopResult: vi.fn(async (inp) => {
+          recorded.push(inp);
+          return { ok: true };
+        }),
+        mktUpdateFlashSkuProgress: vi.fn(async () => ({ ok: true })),
+        mktFinalizeProgramRun: vi.fn(async (inp) => {
+          finalized.push(inp);
+          return { ok: true };
+        })
+      }
+    });
+
+    const status = await runMarketingFlow(
+      { profileIds: [10, 20], programs: ['km'], manual: false },
+      deps
+    );
+
+    expect(p2Finished.done).toBe(true);
+    // Aborted p1 must not record a fake shop error
+    expect(recorded.filter((r) => r.profileId === 10)).toHaveLength(0);
+    expect(recorded.filter((r) => r.profileId === 20)).toHaveLength(1);
+    expect(recorded.find((r) => r.profileId === 20)?.daTao).toBe(true);
+    // isAutoRun is true because manual: false
+    expect(finalized.every((f) => f.isAutoRun === true)).toBe(true);
+    expect(finalized.every((f) => f.loi === null)).toBe(true);
+    expect(status.completedShops).toBe(1);
   });
 });

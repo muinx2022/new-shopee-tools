@@ -18,7 +18,7 @@ public enum NotifyKenh
 /// Gửi thông báo Slack / Discord / Telegram qua webhook thuần HTTP POST JSON.
 /// Port từ <c>XuLyDonShopee.Core.Services.OrderNotifyService</c>.
 /// </summary>
-public sealed class OrderNotifyService
+public sealed class OrderNotifyService : IDisposable
 {
     private const int TimeoutSec = 30;
     private const string TiepTucPrefix = "(tiếp) ";
@@ -38,9 +38,21 @@ public sealed class OrderNotifyService
     };
 
     private readonly HttpClient _http;
+    private readonly bool _ownsHttpClient;
 
     public OrderNotifyService(HttpClient? httpClient = null)
-        => _http = httpClient ?? SharedHttp;
+    {
+        _http = httpClient ?? SharedHttp;
+        _ownsHttpClient = false;
+    }
+
+    public void Dispose()
+    {
+        if (_ownsHttpClient)
+        {
+            _http.Dispose();
+        }
+    }
 
     public static NotifyKenh NhanDienKenh(string? url)
     {

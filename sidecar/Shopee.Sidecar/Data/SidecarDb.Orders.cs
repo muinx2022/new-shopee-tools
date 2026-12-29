@@ -213,6 +213,26 @@ public sealed partial class SidecarDb
         return set;
     }
 
+    internal Dictionary<string, (string? Status, string? Source)> GetExistingOrderStatesForSync()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT order_sn, status, source FROM orders;";
+        var map = new Dictionary<string, (string? Status, string? Source)>(StringComparer.Ordinal);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            if (!reader.IsDBNull(0))
+            {
+                var status = reader.IsDBNull(1) ? null : reader.GetString(1);
+                var source = reader.IsDBNull(2) ? null : reader.GetString(2);
+                map[reader.GetString(0)] = (status, source);
+            }
+        }
+
+        return map;
+    }
+
     internal HashSet<string> GetOrderSnsWithFinalAmount()
     {
         using var conn = OpenConnection();
@@ -409,9 +429,12 @@ public sealed partial class SidecarDb
                         shop_row_key = COALESCE(NULLIF(@shopRowKey, ''), shop_row_key),
                         shop_name = COALESCE(NULLIF(@shopName, ''), shop_name),
                         shop_login = COALESCE(NULLIF(@shopLogin, ''), shop_login),
-                        status = @status,
-                        status_description = @statusDesc,
-                        cancel_reason = @cancelReason,
+                        status = COALESCE(NULLIF(@status, ''), status),
+                        status_description = CASE
+                            WHEN NULLIF(@status, '') IS NOT NULL THEN @statusDesc
+                            ELSE COALESCE(NULLIF(@statusDesc, ''), status_description)
+                        END,
+                        cancel_reason = COALESCE(NULLIF(@cancelReason, ''), cancel_reason),
                         payment_method = COALESCE(NULLIF(@payment, ''), payment_method),
                         channel = COALESCE(NULLIF(@channel, ''), channel),
                         shipping_carrier = COALESCE(NULLIF(@carrier, ''), shipping_carrier),
@@ -431,15 +454,15 @@ public sealed partial class SidecarDb
                         hub_synced_at = CASE
                             WHEN (@tracking IS NOT NULL AND @tracking <> '' AND (tracking_number IS NULL OR tracking_number <> @tracking))
                               OR (@finalAmount IS NOT NULL AND (final_amount IS NULL OR final_amount <> @finalAmount))
-                              OR (COALESCE(status, '') <> COALESCE(@status, ''))
-                              OR (COALESCE(cancel_reason, '') <> COALESCE(@cancelReason, ''))
+                              OR (NULLIF(@status, '') IS NOT NULL AND COALESCE(status, '') <> @status)
+                              OR (NULLIF(@cancelReason, '') IS NOT NULL AND COALESCE(cancel_reason, '') <> @cancelReason)
                               OR (@returnCode IS NOT NULL AND @returnCode <> '' AND (return_request_code IS NULL OR return_request_code <> @returnCode))
                             THEN NULL ELSE hub_synced_at END,
                         hub_push_gen = CASE
                             WHEN (@tracking IS NOT NULL AND @tracking <> '' AND (tracking_number IS NULL OR tracking_number <> @tracking))
                               OR (@finalAmount IS NOT NULL AND (final_amount IS NULL OR final_amount <> @finalAmount))
-                              OR (COALESCE(status, '') <> COALESCE(@status, ''))
-                              OR (COALESCE(cancel_reason, '') <> COALESCE(@cancelReason, ''))
+                              OR (NULLIF(@status, '') IS NOT NULL AND COALESCE(status, '') <> @status)
+                              OR (NULLIF(@cancelReason, '') IS NOT NULL AND COALESCE(cancel_reason, '') <> @cancelReason)
                               OR (@returnCode IS NOT NULL AND @returnCode <> '' AND (return_request_code IS NULL OR return_request_code <> @returnCode))
                             THEN hub_push_gen + 1 ELSE hub_push_gen END,
                         tracking_number = COALESCE(NULLIF(@tracking, ''), tracking_number),
@@ -695,6 +718,68 @@ public sealed partial class SidecarDb
 
         tx.Commit();
         return updated;
+    }
+
+    internal int MarkHubSlipSynced(string orderSn, DateTimeOffset atUtc)
+    {
+        var sn = (orderSn ?? string.Empty).Trim();
+        if (sn.Length == 0)
+        {
+            return 0;
+        }
+
+        var atStr = atUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+        return RunWriteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE orders SET hub_slip_synced_at = @at WHERE order_sn = @sn;";
+            cmd.Parameters.AddWithValue("@at", atStr);
+            cmd.Parameters.AddWithValue("@sn", sn);
+            return cmd.ExecuteNonQuery();
+        });
+    }
+
+    internal List<(string OrderSn, long? ProfileId, string? ShopLogin, string? ShopName, string? ShopId, string? ShopRowKey)>
+        GetPendingHubSlipOrders(int limit = 50, string? forceShopId = null)
+    {
+        var effectiveLimit = limit <= 0 ? 50 : Math.Min(limit, 500);
+        var shopFilter = NullIfEmpty(forceShopId);
+
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        var sql = new StringBuilder("""
+            SELECT order_sn, profile_id, shop_login, shop_name, shop_id, shop_row_key
+            FROM orders
+            WHERE hub_slip_synced_at IS NULL
+              AND profile_id IS NOT NULL
+              AND ((prepared_at IS NOT NULL AND TRIM(prepared_at) <> '')
+                OR (tracking_number IS NOT NULL AND TRIM(tracking_number) <> ''))
+            """);
+        if (shopFilter is not null)
+        {
+            sql.Append(" AND shop_id = @shopId");
+            cmd.Parameters.AddWithValue("@shopId", shopFilter);
+        }
+
+        sql.Append(" ORDER BY updated_at DESC, order_sn ASC LIMIT @limit;");
+        cmd.Parameters.AddWithValue("@limit", effectiveLimit);
+        cmd.CommandText = sql.ToString();
+
+        var list = new List<(string, long?, string?, string?, string?, string?)>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add((
+                reader.GetString(0),
+                reader.IsDBNull(1) ? null : reader.GetInt64(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5)));
+        }
+
+        return list;
     }
 
     internal ShopReturnStateRecord? GetShopReturnState(string shopKey)
@@ -1787,7 +1872,7 @@ public sealed partial class SidecarDb
         cmd.Parameters.AddWithValue("@shipByDate", DbValue(o.ShipByDate));
         cmd.Parameters.AddWithValue("@shipByDateText", DbValue(o.ShipByDateText));
         cmd.Parameters.AddWithValue("@returnCode", DbValue(o.ReturnRequestCode));
-        cmd.Parameters.AddWithValue("@preparedAt", DbValue(o.PreparedAt));
+        cmd.Parameters.AddWithValue("@preparedAt", DbValue(OrdersJsonParser.NormalizePreparedAt(o.PreparedAt)));
         cmd.Parameters.AddWithValue("@source", DbValue(source));
         cmd.Parameters.AddWithValue("@now", nowStr);
     }
@@ -1847,24 +1932,27 @@ public sealed partial class SidecarDb
         DateTimeOffset nowUtc)
     {
         var nowStr = nowUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
-        using var conn = OpenConnection();
-        using var tx = conn.BeginTransaction();
+        return RunWriteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
 
-        var existingLoiApp = GetAppSettingCore(conn, tx, SettingKeyNotifyWebhookLoiApp) ?? string.Empty;
-        var existingDonMoi = GetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonMoi) ?? string.Empty;
-        var existingDonTra = GetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonTra) ?? string.Empty;
+            var existingLoiApp = GetAppSettingCore(conn, tx, SettingKeyNotifyWebhookLoiApp) ?? string.Empty;
+            var existingDonMoi = GetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonMoi) ?? string.Empty;
+            var existingDonTra = GetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonTra) ?? string.Empty;
 
-        var nextLoiApp = hasLoiApp ? (loiApp ?? string.Empty).Trim() : existingLoiApp;
-        var nextDonMoi = hasDonMoi ? (donMoi ?? string.Empty).Trim() : existingDonMoi;
-        var nextDonTra = hasDonTra ? (donTra ?? string.Empty).Trim() : existingDonTra;
+            var nextLoiApp = hasLoiApp ? (loiApp ?? string.Empty).Trim() : existingLoiApp;
+            var nextDonMoi = hasDonMoi ? (donMoi ?? string.Empty).Trim() : existingDonMoi;
+            var nextDonTra = hasDonTra ? (donTra ?? string.Empty).Trim() : existingDonTra;
 
-        SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookLoiApp, nextLoiApp, nowStr);
-        SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonMoi, nextDonMoi, nowStr);
-        SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonTra, nextDonTra, nowStr);
-        SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookUpdatedAt, nowStr, nowStr);
+            SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookLoiApp, nextLoiApp, nowStr);
+            SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonMoi, nextDonMoi, nowStr);
+            SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonTra, nextDonTra, nowStr);
+            SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookUpdatedAt, nowStr, nowStr);
 
-        tx.Commit();
-        return new OrdersNotifyConfigDto(nextLoiApp, nextDonMoi, nextDonTra, nowStr);
+            tx.Commit();
+            return new OrdersNotifyConfigDto(nextLoiApp, nextDonMoi, nextDonTra, nowStr);
+        });
     }
 
     internal OrdersProfileSettingsDto GetOrdersProfileSettings(long profileId)
@@ -1887,53 +1975,56 @@ public sealed partial class SidecarDb
         }
 
         var nowStr = UtcNowIso();
-        using var conn = OpenConnection();
-        using var tx = conn.BeginTransaction();
-
-        var existing = ReadOrdersProfileSettingsCore(conn, tx, req.ProfileId);
-        var nextProvince = req.HasPickupProvince ? NullIfEmpty(req.PickupProvince) : existing.PickupProvince;
-        if (req.HasPickupProvince && nextProvince is not null && !OrdersPrepareRules.IsAllowedPickupProvince(nextProvince))
+        return RunWriteWithRetry(() =>
         {
-            throw new SidecarValidationException(
-                "Tỉnh lấy hàng không hợp lệ. Chỉ cho phép chọn: Thanh Hóa, Hà Nội, TP Hồ Chí Minh.");
-        }
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
 
-        var nextInvoiceDir = req.HasInvoiceDir ? NullIfEmpty(req.InvoiceDir) : existing.InvoiceDir;
-        var nextAutoPrepare = req.AutoPrepare ?? existing.AutoPrepare;
-        var nextAutoRedownload = req.AutoRedownloadMissingSlips ?? existing.AutoRedownloadMissingSlips;
+            var existing = ReadOrdersProfileSettingsCore(conn, tx, req.ProfileId);
+            var nextProvince = req.HasPickupProvince ? NullIfEmpty(req.PickupProvince) : existing.PickupProvince;
+            if (req.HasPickupProvince && nextProvince is not null && !OrdersPrepareRules.IsAllowedPickupProvince(nextProvince))
+            {
+                throw new SidecarValidationException(
+                    "Tỉnh lấy hàng không hợp lệ. Chỉ cho phép chọn: Thanh Hóa, Hà Nội, TP Hồ Chí Minh.");
+            }
 
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-            INSERT INTO orders_profile_settings (
-                profile_id, pickup_province, invoice_dir, auto_prepare, auto_redownload_missing_slips, updated_at
-            )
-            VALUES (
-                @profileId, @province, @invoiceDir, @autoPrepare, @autoRedownload, @now
-            )
-            ON CONFLICT(profile_id) DO UPDATE SET
-                pickup_province = excluded.pickup_province,
-                invoice_dir = excluded.invoice_dir,
-                auto_prepare = excluded.auto_prepare,
-                auto_redownload_missing_slips = excluded.auto_redownload_missing_slips,
-                updated_at = excluded.updated_at;
-            """;
-        cmd.Parameters.AddWithValue("@profileId", req.ProfileId);
-        cmd.Parameters.AddWithValue("@province", DbValue(nextProvince));
-        cmd.Parameters.AddWithValue("@invoiceDir", DbValue(nextInvoiceDir));
-        cmd.Parameters.AddWithValue("@autoPrepare", nextAutoPrepare ? 1 : 0);
-        cmd.Parameters.AddWithValue("@autoRedownload", nextAutoRedownload ? 1 : 0);
-        cmd.Parameters.AddWithValue("@now", nowStr);
-        cmd.ExecuteNonQuery();
+            var nextInvoiceDir = req.HasInvoiceDir ? NullIfEmpty(req.InvoiceDir) : existing.InvoiceDir;
+            var nextAutoPrepare = req.AutoPrepare ?? existing.AutoPrepare;
+            var nextAutoRedownload = req.AutoRedownloadMissingSlips ?? existing.AutoRedownloadMissingSlips;
 
-        tx.Commit();
-        return new OrdersProfileSettingsDto(
-            ProfileId: req.ProfileId,
-            PickupProvince: nextProvince,
-            InvoiceDir: nextInvoiceDir,
-            AutoPrepare: nextAutoPrepare,
-            AutoRedownloadMissingSlips: nextAutoRedownload,
-            UpdatedAt: nowStr);
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO orders_profile_settings (
+                    profile_id, pickup_province, invoice_dir, auto_prepare, auto_redownload_missing_slips, updated_at
+                )
+                VALUES (
+                    @profileId, @province, @invoiceDir, @autoPrepare, @autoRedownload, @now
+                )
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    pickup_province = excluded.pickup_province,
+                    invoice_dir = excluded.invoice_dir,
+                    auto_prepare = excluded.auto_prepare,
+                    auto_redownload_missing_slips = excluded.auto_redownload_missing_slips,
+                    updated_at = excluded.updated_at;
+                """;
+            cmd.Parameters.AddWithValue("@profileId", req.ProfileId);
+            cmd.Parameters.AddWithValue("@province", DbValue(nextProvince));
+            cmd.Parameters.AddWithValue("@invoiceDir", DbValue(nextInvoiceDir));
+            cmd.Parameters.AddWithValue("@autoPrepare", nextAutoPrepare ? 1 : 0);
+            cmd.Parameters.AddWithValue("@autoRedownload", nextAutoRedownload ? 1 : 0);
+            cmd.Parameters.AddWithValue("@now", nowStr);
+            cmd.ExecuteNonQuery();
+
+            tx.Commit();
+            return new OrdersProfileSettingsDto(
+                ProfileId: req.ProfileId,
+                PickupProvince: nextProvince,
+                InvoiceDir: nextInvoiceDir,
+                AutoPrepare: nextAutoPrepare,
+                AutoRedownloadMissingSlips: nextAutoRedownload,
+                UpdatedAt: nowStr);
+        });
     }
 
     internal string GetProfileAccountLogin(long profileId)
@@ -1997,26 +2088,32 @@ public sealed partial class SidecarDb
         var cleanSheet2 = (sheet2 ?? string.Empty).Trim();
         var nowStr = nowUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
 
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO orders_shared_config (
-                id, gsheet_web_app_url, gsheet_tab_name, gsheet_sheet2, updated_at
-            )
-            VALUES (1, @url, @tab, @sheet2, @now)
-            ON CONFLICT(id) DO UPDATE SET
-                gsheet_web_app_url = excluded.gsheet_web_app_url,
-                gsheet_tab_name = excluded.gsheet_tab_name,
-                gsheet_sheet2 = excluded.gsheet_sheet2,
-                updated_at = excluded.updated_at;
-            """;
-        cmd.Parameters.AddWithValue("@url", cleanUrl);
-        cmd.Parameters.AddWithValue("@tab", cleanTab);
-        cmd.Parameters.AddWithValue("@sheet2", cleanSheet2);
-        cmd.Parameters.AddWithValue("@now", nowStr);
-        cmd.ExecuteNonQuery();
+        return RunWriteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO orders_shared_config (
+                    id, gsheet_web_app_url, gsheet_tab_name, gsheet_sheet2, updated_at
+                )
+                VALUES (1, @url, @tab, @sheet2, @now)
+                ON CONFLICT(id) DO UPDATE SET
+                    gsheet_web_app_url = excluded.gsheet_web_app_url,
+                    gsheet_tab_name = excluded.gsheet_tab_name,
+                    gsheet_sheet2 = excluded.gsheet_sheet2,
+                    updated_at = excluded.updated_at;
+                """;
+            cmd.Parameters.AddWithValue("@url", cleanUrl);
+            cmd.Parameters.AddWithValue("@tab", cleanTab);
+            cmd.Parameters.AddWithValue("@sheet2", cleanSheet2);
+            cmd.Parameters.AddWithValue("@now", nowStr);
+            cmd.ExecuteNonQuery();
 
-        return new OrdersSharedConfigRecord(cleanUrl, cleanTab, cleanSheet2, nowStr);
+            tx.Commit();
+            return new OrdersSharedConfigRecord(cleanUrl, cleanTab, cleanSheet2, nowStr);
+        });
     }
 
     /// <summary>
@@ -2533,12 +2630,12 @@ public sealed partial class SidecarDb
                 INSERT INTO orders (
                     order_sn, profile_id, shop_id, shop_row_key, shop_name, shop_login,
                     tracking_number, items_json, item_count, prepared_at,
-                    hub_synced_at, hub_push_gen, hub_push_gen_sent, created_at, updated_at
+                    hub_synced_at, hub_push_gen, hub_push_gen_sent, source, created_at, updated_at
                 )
                 VALUES (
                     @sn, @profileId, @shopId, @shopRowKey, @shopName, @shopLogin,
                     @tracking, '[]', 0, @now,
-                    NULL, 0, NULL, @now, @now
+                    NULL, 0, NULL, 'prepare', @now, @now
                 );
                 """;
             ins.Parameters.AddWithValue("@sn", sn);

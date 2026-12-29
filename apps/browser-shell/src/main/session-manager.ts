@@ -17,12 +17,20 @@ export interface SessionLogger {
   warn: (source: string, message: string) => void;
 }
 
+interface ProxyAuthAttempt {
+  count: number;
+  lastAttemptMs: number;
+}
+
 interface StoredProxyAuth {
+  partitionKey: string;
   profileName: string;
   username: string;
   password: string;
-  attemptsByHostPort: Map<string, number>;
+  attemptsByHostPort: Map<string, ProxyAuthAttempt>;
 }
+
+const PROXY_AUTH_WINDOW_MS = 15_000;
 
 function uniqueDownloadPath(dir: string, originalName: string): string {
   const cleaned = originalName.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim();
@@ -41,6 +49,7 @@ function uniqueDownloadPath(dir: string, originalName: string): string {
 export class SessionManager {
   private configuredPartitions = new Set<string>();
   private downloadHookedPartitions = new Set<string>();
+  private profileNameByPartition = new Map<string, string>();
   private proxyAuthBySession = new Map<Session, StoredProxyAuth>();
   private cleanUa: string;
 
@@ -53,6 +62,7 @@ export class SessionManager {
   }
 
   async getOrConfigureSession(profile: BrowserProfileDto): Promise<Session> {
+    this.profileNameByPartition.set(profile.partitionKey, profile.name);
     const ses = session.fromPartition(profile.partitionKey, { cache: true });
 
     if (!this.configuredPartitions.has(profile.partitionKey)) {
@@ -88,16 +98,18 @@ export class SessionManager {
             targetPath = uniqueDownloadPath(downloadDir, item.getFilename());
             item.setSavePath(targetPath);
           }
-          this.logger.info('download', `[${profile.name}] Bắt đầu tải: ${basename(targetPath)}`);
+          const profileName = this.profileNameByPartition.get(profile.partitionKey) ?? profile.name;
+          this.logger.info('download', `[${profileName}] Bắt đầu tải: ${basename(targetPath)}`);
           item.once('done', (_e, state) => {
+            const currentName = this.profileNameByPartition.get(profile.partitionKey) ?? profile.name;
             const finalPath =
               (typeof item.getSavePath === 'function' && item.getSavePath()) || targetPath;
             if (state === 'completed') {
-              this.logger.info('download', `[${profile.name}] Đã tải xong: ${finalPath}`);
+              this.logger.info('download', `[${currentName}] Đã tải xong: ${finalPath}`);
             } else {
               this.logger.warn(
                 'download',
-                `[${profile.name}] Tải kết thúc trạng thái ${state}: ${basename(finalPath)}`
+                `[${currentName}] Tải kết thúc trạng thái ${state}: ${basename(finalPath)}`
               );
             }
           });
@@ -112,6 +124,7 @@ export class SessionManager {
   }
 
   async applyProxyForProfile(profile: BrowserProfileDto): Promise<void> {
+    this.profileNameByPartition.set(profile.partitionKey, profile.name);
     const ses = session.fromPartition(profile.partitionKey, { cache: true });
     const parsed = parseProxyUrl(profile.proxyUrl);
     if (!parsed.ok) {
@@ -124,6 +137,7 @@ export class SessionManager {
     if (parsed.mode === 'fixed_servers' && parsed.proxyRules) {
       if (parsed.username !== null) {
         this.proxyAuthBySession.set(ses, {
+          partitionKey: profile.partitionKey,
           profileName: profile.name,
           username: parsed.username,
           password: parsed.password ?? '',
@@ -156,14 +170,17 @@ export class SessionManager {
     if (!entry) return;
 
     const hostKey = `${authInfo.host}:${authInfo.port}`.toLowerCase();
-    const attempts = (entry.attemptsByHostPort.get(hostKey) ?? 0) + 1;
-    entry.attemptsByHostPort.set(hostKey, attempts);
+    const now = Date.now();
+    const prev = entry.attemptsByHostPort.get(hostKey);
+    const count = prev && now - prev.lastAttemptMs <= PROXY_AUTH_WINDOW_MS ? prev.count + 1 : 1;
+    entry.attemptsByHostPort.set(hostKey, { count, lastAttemptMs: now });
 
-    if (attempts > MAX_PROXY_AUTH_ATTEMPTS) {
+    const currentName = this.profileNameByPartition.get(entry.partitionKey) ?? entry.profileName;
+    if (count > MAX_PROXY_AUTH_ATTEMPTS) {
       event.preventDefault();
       this.logger.warn(
         'session',
-        `[${entry.profileName}] Proxy ${hostKey} từ chối xác thực quá ${MAX_PROXY_AUTH_ATTEMPTS} lần — dừng gửi thông tin đăng nhập.`
+        `[${currentName}] Proxy ${hostKey} từ chối xác thực quá ${MAX_PROXY_AUTH_ATTEMPTS} lần — dừng gửi thông tin đăng nhập.`
       );
       callback();
       return;

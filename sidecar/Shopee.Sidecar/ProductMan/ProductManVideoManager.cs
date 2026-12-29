@@ -11,7 +11,7 @@ namespace Shopee.Sidecar.ProductMan;
 /// Manages Product Man M4 video attachment backend: source sheet inspection/caching, video planning,
 /// MD5-tailored MP4 staging, known-video ID store, and per-profile round tracking.
 /// </summary>
-public sealed class ProductManVideoManager
+public sealed class ProductManVideoManager : IDisposable
 {
     public static readonly TimeSpan StagedMaxAge = TimeSpan.FromHours(6);
 
@@ -23,6 +23,8 @@ public sealed class ProductManVideoManager
     private readonly string _cacheDir;
     private readonly string _stagedDir;
     private readonly Func<DateTimeOffset> _now;
+    private readonly SemaphoreSlim _sourceGate = new(1, 1);
+    private int _disposed;
 
     public string CacheDir => _cacheDir;
     public string StagedDir => _stagedDir;
@@ -70,89 +72,97 @@ public sealed class ProductManVideoManager
         string? sheetName,
         CancellationToken ct = default)
     {
-        var normPath = VideoSourceReader.NormalizeSourceText(sourcePath);
-        var normSheet = VideoSourceReader.NormalizeSheetKey(sheetName);
-        if (normPath.Length == 0)
-        {
-            _sourceProvider.Configure(string.Empty, string.Empty);
-            return new PmVideoSourceInspectResultDto(
-                Ok: true,
-                SourcePath: string.Empty,
-                Sheets: [],
-                SelectedSheet: string.Empty,
-                Loaded: false,
-                BaseSkuCount: 0,
-                DistinctItemIdCount: 0,
-                RowCount: 0,
-                SummaryText: "Đang để trống — Gắn video sẽ tra theo sổ SKU đã xuất cục bộ và Hub.",
-                Error: null);
-        }
-
+        await _sourceGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var (sheets, map, sheetError) = await _sourceProvider
-                .InspectAndReloadAsync(normPath, normSheet, ct)
-                .ConfigureAwait(false);
-
-            if (map is not null)
+            var normPath = VideoSourceReader.NormalizeSourceText(sourcePath);
+            var normSheet = VideoSourceReader.NormalizeSheetKey(sheetName);
+            if (normPath.Length == 0)
             {
+                _sourceProvider.Configure(string.Empty, string.Empty);
+                return new PmVideoSourceInspectResultDto(
+                    Ok: true,
+                    SourcePath: string.Empty,
+                    Sheets: [],
+                    SelectedSheet: string.Empty,
+                    Loaded: false,
+                    BaseSkuCount: 0,
+                    DistinctItemIdCount: 0,
+                    RowCount: 0,
+                    SummaryText: "Đang để trống — Gắn video sẽ tra theo sổ SKU đã xuất cục bộ và Hub.",
+                    Error: null);
+            }
+
+            try
+            {
+                var (sheets, map, sheetError) = await _sourceProvider
+                    .InspectAndReloadAsync(normPath, normSheet, ct)
+                    .ConfigureAwait(false);
+
+                if (map is not null)
+                {
+                    return new PmVideoSourceInspectResultDto(
+                        Ok: true,
+                        SourcePath: normPath,
+                        Sheets: sheets.ToList(),
+                        SelectedSheet: map.ActualSheetName,
+                        Loaded: true,
+                        BaseSkuCount: map.BaseSkuCount,
+                        DistinctItemIdCount: map.DistinctItemIdCount,
+                        RowCount: map.RowCount,
+                        SummaryText: map.SummaryText,
+                        Error: null);
+                }
+
+                if (sheetError is not null)
+                {
+                    return new PmVideoSourceInspectResultDto(
+                        Ok: false,
+                        SourcePath: normPath,
+                        Sheets: sheets.ToList(),
+                        SelectedSheet: normSheet,
+                        Loaded: false,
+                        BaseSkuCount: 0,
+                        DistinctItemIdCount: 0,
+                        RowCount: 0,
+                        SummaryText: string.Empty,
+                        Error: sheetError);
+                }
+
                 return new PmVideoSourceInspectResultDto(
                     Ok: true,
                     SourcePath: normPath,
                     Sheets: sheets.ToList(),
-                    SelectedSheet: map.ActualSheetName,
-                    Loaded: true,
-                    BaseSkuCount: map.BaseSkuCount,
-                    DistinctItemIdCount: map.DistinctItemIdCount,
-                    RowCount: map.RowCount,
-                    SummaryText: map.SummaryText,
+                    SelectedSheet: string.Empty,
+                    Loaded: false,
+                    BaseSkuCount: 0,
+                    DistinctItemIdCount: 0,
+                    RowCount: 0,
+                    SummaryText: $"Nguồn có {sheets.Count} sheet — hãy chọn hoặc nhập tên sheet.",
                     Error: null);
             }
-
-            if (sheetError is not null)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
             {
                 return new PmVideoSourceInspectResultDto(
                     Ok: false,
                     SourcePath: normPath,
-                    Sheets: sheets.ToList(),
+                    Sheets: [],
                     SelectedSheet: normSheet,
                     Loaded: false,
                     BaseSkuCount: 0,
                     DistinctItemIdCount: 0,
                     RowCount: 0,
                     SummaryText: string.Empty,
-                    Error: sheetError);
+                    Error: ex.Message);
             }
-
-            return new PmVideoSourceInspectResultDto(
-                Ok: true,
-                SourcePath: normPath,
-                Sheets: sheets.ToList(),
-                SelectedSheet: string.Empty,
-                Loaded: false,
-                BaseSkuCount: 0,
-                DistinctItemIdCount: 0,
-                RowCount: 0,
-                SummaryText: $"Nguồn có {sheets.Count} sheet — hãy chọn hoặc nhập tên sheet.",
-                Error: null);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        finally
         {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return new PmVideoSourceInspectResultDto(
-                Ok: false,
-                SourcePath: normPath,
-                Sheets: [],
-                SelectedSheet: normSheet,
-                Loaded: false,
-                BaseSkuCount: 0,
-                DistinctItemIdCount: 0,
-                RowCount: 0,
-                SummaryText: string.Empty,
-                Error: ex.Message);
+            _sourceGate.Release();
         }
     }
 
@@ -170,37 +180,45 @@ public sealed class ProductManVideoManager
 
         ArgumentNullException.ThrowIfNull(items);
 
-        if (sourcePath is not null)
-        {
-            _sourceProvider.Configure(sourcePath, sourceSheet ?? string.Empty);
-        }
-        else
-        {
-            var settings = _db.GetPmExportSettings();
-            _sourceProvider.Configure(settings.VideoSourcePath, settings.VideoSourceSheet);
-        }
-
+        await _sourceGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var rows = await _videoService.PlanAsync(shopId, items, ct).ConfigureAwait(false);
-            var mapped = rows.Select(r => new PmVideoPlanItemDto(
-                ProductId: r.ProductId,
-                Sku: r.Sku,
-                Status: r.Status,
-                Reason: r.Reason,
-                ItemIdGoc: r.ItemIdGoc,
-                Bytes: r.Bytes,
-                DurationSec: r.DurationSec)).ToList();
+            if (sourcePath is not null)
+            {
+                _sourceProvider.Configure(sourcePath, sourceSheet ?? string.Empty);
+            }
+            else
+            {
+                var settings = _db.GetPmExportSettings();
+                _sourceProvider.Configure(settings.VideoSourcePath, settings.VideoSourceSheet);
+            }
 
-            return new PmVideoPlanResultDto(Ok: true, Items: mapped, Error: null);
+            try
+            {
+                var rows = await _videoService.PlanAsync(shopId, items, ct).ConfigureAwait(false);
+                var mapped = rows.Select(r => new PmVideoPlanItemDto(
+                    ProductId: r.ProductId,
+                    Sku: r.Sku,
+                    Status: r.Status,
+                    Reason: r.Reason,
+                    ItemIdGoc: r.ItemIdGoc,
+                    Bytes: r.Bytes,
+                    DurationSec: r.DurationSec)).ToList();
+
+                return new PmVideoPlanResultDto(Ok: true, Items: mapped, Error: null);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new PmVideoPlanResultDto(Ok: false, Items: [], Error: ex.Message);
+            }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        finally
         {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return new PmVideoPlanResultDto(Ok: false, Items: [], Error: ex.Message);
+            _sourceGate.Release();
         }
     }
 
@@ -401,6 +419,14 @@ public sealed class ProductManVideoManager
         catch
         {
             // Logging must never crash video logic.
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _sourceGate.Dispose();
         }
     }
 }

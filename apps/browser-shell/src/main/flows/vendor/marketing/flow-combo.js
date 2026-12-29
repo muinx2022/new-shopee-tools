@@ -1393,7 +1393,7 @@ export async function chayComboChoTabDangMo(ts) {
       const sang = await chay(pageSangTrangSau, []);
       if (sang && sang.coSan) { soTrangThayDuoc = Math.max(soTrangThayDuoc, soTrangLonNhat(sang.coSan)); }
       if (!sang || !sang.ok) {
-        // Ba ca RẤT KHÁC NÀU, đừng gộp (y phân loại của `flow-km.js`):
+        // Ba ca RẤT KHÁC NHAU, đừng gộp (y phân loại của `flow-km.js`):
         //  · `hetTrang` — nút trang sau disabled ⇒ BÌNH THƯỜNG, đây là cách vòng kết thúc.
         //  · `khongCoNut` — bình thường VỚI ĐIỀU KIỆN lúc mở modal cũng không có nút (shop ít hàng); lúc mở CÓ
         //    mà giờ MẤT là hỏng hạ tầng giữa chừng.

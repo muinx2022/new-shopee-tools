@@ -28,6 +28,7 @@ public sealed class ProductManExportManager : IAsyncDisposable
     private readonly Func<DateTimeOffset> _clock;
 
     private readonly object _jobLock = new();
+    private readonly SemaphoreSlim _startupGate = new(1, 1);
     private CancellationTokenSource? _activeCts;
     private Task? _activeTask;
     private PmExportJobStatusDto _status = IdleStatus();
@@ -873,6 +874,8 @@ public sealed class ProductManExportManager : IAsyncDisposable
             _fetch.Dispose();
         }
 
+        _store.Dispose();
+        _startupGate.Dispose();
         cts?.Dispose();
     }
 
@@ -889,6 +892,7 @@ public sealed class ProductManExportManager : IAsyncDisposable
         var ct = cts.Token;
         try
         {
+            await EnsureInterruptedMarkedAsync(ct).ConfigureAwait(false);
             if (!isBulk)
             {
                 await RunSingleShopJobAsync(jobId, input, allShops, targets[0], templates, blockedToUnblock, ct).ConfigureAwait(false);
@@ -1431,15 +1435,24 @@ public sealed class ProductManExportManager : IAsyncDisposable
         return BulkExportSheetMatcher.MatchSheet(workbookSheets, shop.ShopName, shop.ShopName, shop.ShopLogin, shop.RowKey);
     }
 
-    private async Task EnsureInterruptedMarkedAsync(CancellationToken ct)
+    internal async Task EnsureInterruptedMarkedAsync(CancellationToken ct)
     {
         if (_interruptedMarked) return;
-        await _store.MarkInterruptedBatchesAsync(ct).ConfigureAwait(false);
-        _interruptedMarked = true;
-        var all = await _store.ListBatchesAsync(int.MaxValue, ct).ConfigureAwait(false);
-        foreach (var msg in MassUploadExporter.CleanupStaleStaging(all))
+        await _startupGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            LogStderr("[xuất] " + msg);
+            if (_interruptedMarked) return;
+            await _store.MarkInterruptedBatchesAsync(ct).ConfigureAwait(false);
+            _interruptedMarked = true;
+            var all = await _store.ListBatchesAsync(int.MaxValue, ct).ConfigureAwait(false);
+            foreach (var msg in MassUploadExporter.CleanupStaleStaging(all))
+            {
+                LogStderr("[xuất] " + msg);
+            }
+        }
+        finally
+        {
+            _startupGate.Release();
         }
     }
 

@@ -1137,9 +1137,9 @@ describe('resolveTargetShopRowKeysForProfile', () => {
     ]);
   });
 
-  it('falls back to all row keys when custom subset is non-empty but stale', () => {
+  it('returns empty array instead of falling back when custom subset is non-empty but stale', () => {
     expect(resolveTargetShopRowKeysForProfile(all, { 1: ['removed-a', 'removed-b'] }, 1)).toEqual(
-      all
+      []
     );
   });
 

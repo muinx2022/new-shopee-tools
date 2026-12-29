@@ -25,7 +25,7 @@ import type {
   LogLevel
 } from '@new-shopee-tools/shared-contracts';
 import { sleepAbortable } from '../tab-wait-helpers';
-import { ensureTrustedDebugger } from '../trusted-input';
+import { acquireTrustedDebuggerLease } from '../trusted-input';
 import {
   toHarvestBuyerRuntimeProfile,
   type EnsureBuyerLoggedInResult
@@ -117,9 +117,14 @@ export interface HarvestSidecarApi {
 
 export interface HarvestScrapeFlowDeps {
   sidecar: HarvestSidecarApi;
-  openTabForProfile: (profile: BrowserProfileDto, initialUrl: string) => Promise<{ tabId: string }>;
+  openTabForProfile: (
+    profile: BrowserProfileDto,
+    initialUrl: string,
+    opts?: { activate?: boolean }
+  ) => Promise<{ tabId: string }>;
   applyProxyForProfile?: (profile: BrowserProfileDto) => Promise<void>;
   closeTab?: (tabId: string) => void;
+  forceDetachTab?: (tabId: string) => void;
   navigateTab: (tabId: string, url: string) => Promise<void>;
   reloadTab: (tabId: string) => Promise<void>;
   getTabUrl: (tabId: string) => Promise<string>;
@@ -153,19 +158,25 @@ export async function attachCdpPdpCapture(
   wc: WebContents,
   targetUrlMatcher: (url: string) => boolean = (url) => DEFAULT_PDP_URL_RE.test(url)
 ): Promise<CdpPdpCaptureHandle> {
-  await ensureTrustedDebugger(wc);
+  const releaseLease = await acquireTrustedDebuggerLease(wc);
 
   const matchedRequests = new Map<string, { url: string; status: number; generation: number }>();
   const captures: CdpPdpCaptureEvent[] = [];
   let generation = 0;
   let disposed = false;
+  let detached = false;
+
+  const onDetach = (): void => {
+    detached = true;
+    matchedRequests.clear();
+  };
 
   const onMessage = (
     _event: Electron.Event,
     method: string,
     params: Record<string, unknown>
   ): void => {
-    if (disposed || wc.isDestroyed()) return;
+    if (disposed || detached || wc.isDestroyed()) return;
 
     if (method === 'Network.responseReceived') {
       const requestId = typeof params.requestId === 'string' ? params.requestId : '';
@@ -223,16 +234,19 @@ export async function attachCdpPdpCapture(
   };
 
   wc.debugger.on('message', onMessage);
+  wc.debugger.on('detach', onDetach);
   try {
     await wc.debugger.sendCommand('Network.enable', {});
   } catch (err) {
     try {
       if (!wc.isDestroyed()) {
         wc.debugger.removeListener('message', onMessage);
+        wc.debugger.removeListener('detach', onDetach);
       }
     } catch {
       // ignore
     }
+    releaseLease();
     throw err;
   }
 
@@ -252,9 +266,18 @@ export async function attachCdpPdpCapture(
       try {
         if (!wc.isDestroyed()) {
           wc.debugger.removeListener('message', onMessage);
+          wc.debugger.removeListener('detach', onDetach);
         }
       } catch {
         // ignore listener cleanup errors
+      }
+      if (!detached && !wc.isDestroyed() && wc.debugger.isAttached()) {
+        void wc.debugger
+          .sendCommand('Network.disable', {})
+          .catch(() => undefined)
+          .finally(() => releaseLease());
+      } else {
+        releaseLease();
       }
     }
   };
@@ -539,6 +562,7 @@ export async function runHarvestScrapeFlow(
   const loginRequiredSet = new Set<number>();
   const tabByAccount = new Map<number, AccountTabEntry>();
   const keepTabIds = new Set<string>();
+  let sawVerifyQuarantine = false;
   const touchedAccounts = new Set<number>();
   const rowsPerAccount = Math.max(1, Number(settings.rowsPerAccount) || 1);
 
@@ -648,7 +672,13 @@ export async function runHarvestScrapeFlow(
       // ignore
     }
     tabByAccount.delete(accountId);
-    if (!keepTabIds.has(entry.tabId)) {
+    if (keepTabIds.has(entry.tabId)) {
+      try {
+        deps.forceDetachTab?.(entry.tabId);
+      } catch {
+        // ignore
+      }
+    } else {
       try {
         deps.closeTab?.(entry.tabId);
       } catch {
@@ -699,6 +729,14 @@ export async function runHarvestScrapeFlow(
         };
       }
 
+      if (activeSignal?.aborted || manuallyEvictedIds.has(account.id)) {
+        return {
+          ok: false,
+          fatalStop: Boolean(deps.signal?.aborted),
+          blockedByVerify: false,
+          reason: 'Đã dừng theo yêu cầu người dùng.'
+        };
+      }
       const runtimeProfile = toHarvestBuyerRuntimeProfile(account, proxyRes.proxyUrl);
       if (entry) {
         entry.profile = runtimeProfile;
@@ -706,8 +744,51 @@ export async function runHarvestScrapeFlow(
         entry.maskedProxy = proxyRes.maskedProxy;
         await deps.applyProxyForProfile?.(runtimeProfile);
       } else {
-        const opened = await deps.openTabForProfile(runtimeProfile, 'about:blank');
-        const capture = await deps.attachCapture(opened.tabId);
+        const opened = await deps.openTabForProfile(runtimeProfile, 'about:blank', {
+          activate: workerCount <= 1
+        });
+        if (activeSignal?.aborted || manuallyEvictedIds.has(account.id)) {
+          try {
+            deps.closeTab?.(opened.tabId);
+          } catch {
+            // ignore
+          }
+          return {
+            ok: false,
+            fatalStop: Boolean(deps.signal?.aborted),
+            blockedByVerify: false,
+            reason: 'Đã dừng theo yêu cầu người dùng.'
+          };
+        }
+        let capture: CdpPdpCaptureHandle;
+        try {
+          capture = await deps.attachCapture(opened.tabId);
+        } catch (err) {
+          try {
+            deps.closeTab?.(opened.tabId);
+          } catch {
+            // ignore
+          }
+          throw err;
+        }
+        if (activeSignal?.aborted || manuallyEvictedIds.has(account.id)) {
+          try {
+            capture.dispose();
+          } catch {
+            // ignore
+          }
+          try {
+            deps.closeTab?.(opened.tabId);
+          } catch {
+            // ignore
+          }
+          return {
+            ok: false,
+            fatalStop: Boolean(deps.signal?.aborted),
+            blockedByVerify: false,
+            reason: 'Đã dừng theo yêu cầu người dùng.'
+          };
+        }
         entry = {
           tabId: opened.tabId,
           capture,
@@ -889,6 +970,9 @@ export async function runHarvestScrapeFlow(
         }
 
         if (healthyAccounts.length === 0) {
+          if (sawVerifyQuarantine) {
+            status.blockedByVerify = true;
+          }
           if (!stopReason) {
             stopReason = status.blockedByVerify
               ? 'Tạm dừng do toàn bộ tài khoản khả dụng gặp Captcha / xác minh.'
@@ -991,7 +1075,9 @@ export async function runHarvestScrapeFlow(
                 finalOk = false;
                 break;
               }
-              if (!prep.blockedByVerify && !failedAccSet.has(activeAcc.id)) {
+              if (prep.blockedByVerify) {
+                sawVerifyQuarantine = true;
+              } else if (!failedAccSet.has(activeAcc.id)) {
                 quarantinedSet.add(activeAcc.id);
               }
               accountControllers.delete(activeAcc.id);
@@ -1017,12 +1103,24 @@ export async function runHarvestScrapeFlow(
             tabEntry = prep.entry;
           } catch (err) {
             if (handleEvictedIfNeeded()) continue;
+            if (deps.signal?.aborted) {
+              fatalStop = true;
+              stopReason = 'Đã dừng theo yêu cầu người dùng.';
+              finalOk = false;
+              break;
+            }
             const msg = err instanceof Error ? err.message : String(err);
-            fatalStop = true;
-            stopReason = `Không mở/gắn CDP cho tab acc "${activeAcc.displayName}": ${msg}`;
-            log('error', stopReason);
-            finalOk = false;
-            break;
+            quarantinedSet.add(activeAcc.id);
+            accountControllers.delete(activeAcc.id);
+            dropAccount(activeAcc.id);
+            closeAccountTabIfUnflagged(activeAcc.id);
+            acc = null;
+            rowsOnCurrentAcc = 0;
+            currentAccUsedAny = false;
+            requeueRows.push(row);
+            log('warn', `[${activeAcc.displayName}] Không mở/gắn CDP cho tab (${msg}) — cách ly acc và xoay acc khác.`);
+            emitStatus();
+            continue;
           }
 
           emitStatus({
@@ -1160,6 +1258,9 @@ export async function runHarvestScrapeFlow(
               rowsOnCurrentAcc = 0;
               currentAccUsedAny = false;
               requeueRows.push(row);
+              if (reLogin.blockedByVerify) {
+                sawVerifyQuarantine = true;
+              }
               if (reLogin.blockedByVerify && healthyAccounts.length === 0) {
                 status.blockedByVerify = true;
                 stopReason = `Phát hiện chặn / xác minh (${reLogin.reason}) trên "${activeAcc.displayName}" — tạm dừng để xử lý thủ công.`;
@@ -1288,6 +1389,7 @@ export async function runHarvestScrapeFlow(
               })
               .catch(() => undefined);
             quarantinedSet.add(activeAcc.id);
+            sawVerifyQuarantine = true;
             keepTabIds.add(tabId);
             deps.markTabAttention(tabId, 'verify');
             accountControllers.delete(activeAcc.id);

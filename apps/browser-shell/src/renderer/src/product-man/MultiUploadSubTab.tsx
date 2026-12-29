@@ -836,12 +836,10 @@ export function MultiUploadSubTab({
       message: 'Đang dừng Auto Upload…'
     }));
     try {
-      await Promise.allSettled([
-        api.productMan.stopAutoUpload(),
-        api.flows.stopActiveFlow()
-      ]);
+      await api.productMan.stopAutoUpload();
       setNotice({ level: 'warn', text: 'Đã gửi yêu cầu dừng ngay Auto Upload.' });
     } catch (err) {
+      setStopping(false);
       onError(err instanceof Error ? err.message : String(err));
     }
   };

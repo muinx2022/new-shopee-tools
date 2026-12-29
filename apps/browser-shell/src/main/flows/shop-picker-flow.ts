@@ -909,15 +909,52 @@ export async function openShopFromPicker(
   let shopName: string | null = null;
 
   if (shopWc) {
-    const info = await readShopInfoOnly(shopWc, deps.sessionManager, profile.partitionKey, {
-      expectedShopId,
-      signal,
-      onLog: deps.onLog,
-      logPrefix: `[${profile.name}] `
-    });
+    const closeOrphanIfNeeded = () => {
+      if (!jumped.sameTab && deps.tabManager.getTab(jumped.tabId)) {
+        deps.tabManager.closeTab(jumped.tabId);
+      }
+    };
+    let info: Awaited<ReturnType<typeof readShopInfoOnly>>;
+    try {
+      info = await readShopInfoOnly(shopWc, deps.sessionManager, profile.partitionKey, {
+        expectedShopId,
+        signal,
+        onLog: deps.onLog,
+        logPrefix: `[${profile.name}] `
+      });
+    } catch (err) {
+      closeOrphanIfNeeded();
+      throw err;
+    }
+    if (signal?.aborted) {
+      closeOrphanIfNeeded();
+      throw new Error('Đã dừng bởi người dùng');
+    }
+    if (!info.ok && info.error) {
+      const errLower = info.error.toLowerCase();
+      const isAuthOrHuman =
+        errLower.includes('401') ||
+        errLower.includes('403') ||
+        errLower.includes('opaqueredirect') ||
+        errLower.includes('/verify') ||
+        errLower.includes('/login') ||
+        errLower.includes('đăng nhập') ||
+        errLower.includes('xác minh');
+      if (isAuthOrHuman) {
+        deps.tabManager.activateTab(jumped.tabId);
+        return {
+          ok: false,
+          needsHuman: true,
+          tabId: jumped.tabId,
+          sameTab: jumped.sameTab,
+          message: info.error
+        };
+      }
+    }
     if (info.mismatch) {
       const msg = info.error ?? `Tab chưa chuyển đúng sang shop #${expectedShopId}.`;
       deps.onLog('warn', 'picker', `[${profile.name}] ${msg}`);
+      closeOrphanIfNeeded();
       return {
         ok: false,
         tabId: jumped.tabId,

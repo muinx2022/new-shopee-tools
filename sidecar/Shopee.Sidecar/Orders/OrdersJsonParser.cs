@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 
 namespace Shopee.Sidecar.Orders;
@@ -72,7 +73,27 @@ public static class OrdersJsonParser
             ItemsSummary: itemsSummary,
             Sku: NullIfBlank(sku),
             ReturnRequestCode: NullIfBlank(raw.ReturnRequestCode),
-            PreparedAt: NullIfBlank(raw.PreparedAt));
+            PreparedAt: NormalizePreparedAt(raw.PreparedAt));
+    }
+
+    internal static string? NormalizePreparedAt(string? raw)
+    {
+        var trimmed = NullIfBlank(raw);
+        if (trimmed is null)
+        {
+            return null;
+        }
+
+        if (DateTimeOffset.TryParse(
+                trimmed,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out var parsed))
+        {
+            return parsed.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+        }
+
+        return trimmed;
     }
 
     public static int CountItemsInJson(string? itemsJson)

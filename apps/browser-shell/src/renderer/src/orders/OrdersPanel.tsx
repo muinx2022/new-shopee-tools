@@ -12,6 +12,7 @@ interface OrdersPanelProps {
   ordersSelection: OrdersAccShopSelectionState;
   onOrdersSelectionChange: React.Dispatch<React.SetStateAction<OrdersAccShopSelectionState>>;
   accountConfigVersion?: number;
+  onOrdersSettingsChanged?: () => void;
   onOpenAccountConfig?: (section: 'profile' | 'orders' | 'marketing') => void;
   flowRunning?: boolean;
   busyProfileIds?: number[];
@@ -32,6 +33,7 @@ export function OrdersPanel({
   ordersSelection,
   onOrdersSelectionChange,
   accountConfigVersion,
+  onOrdersSettingsChanged,
   onOpenAccountConfig,
   flowRunning,
   busyProfileIds,
@@ -82,6 +84,7 @@ export function OrdersPanel({
             ordersSelection={ordersSelection}
             onOrdersSelectionChange={onOrdersSelectionChange}
             accountConfigVersion={accountConfigVersion}
+            onOrdersSettingsChanged={onOrdersSettingsChanged}
             onOpenAccountConfig={onOpenAccountConfig}
             flowRunning={flowRunning}
             busyProfileIds={busyProfileIds}

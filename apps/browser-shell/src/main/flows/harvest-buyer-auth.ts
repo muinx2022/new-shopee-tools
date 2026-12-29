@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { session, type Cookie } from 'electron';
 import type {
   BrowserProfileDto,
@@ -183,13 +184,13 @@ export function toHarvestBuyerRuntimeProfile(
  * Builds a safe isolated Electron partition key for Check Account workers.
  */
 export function sanitizeCheckPartitionKey(username: string): string {
-  const cleaned = (username ?? '')
-    .trim()
-    .toLowerCase()
+  const normalized = (username ?? '').trim().toLowerCase();
+  const cleaned = normalized
     .replace(/[^a-z0-9_-]+/g, '_')
     .replace(/^_+|_+$/g, '')
-    .slice(0, 64);
-  return `persist:harvest-check-${cleaned || 'anon'}`;
+    .slice(0, 48);
+  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 10);
+  return `persist:harvest-check-${cleaned || 'anon'}-${hash}`;
 }
 
 export function isBuyerSessionCookieObject(cookie: Pick<Cookie, 'domain' | 'name' | 'value'>): boolean {

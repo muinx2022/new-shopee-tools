@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   isAllowedPickupProvince,
+  validateOrdersGsheetWebAppUrl,
   validateOrdersWebhookUrl,
   type BrowserProfileDto,
   type DiscoveredShopDto,
@@ -31,6 +32,7 @@ interface OrdersRunSubTabProps {
   ordersSelection: OrdersAccShopSelectionState;
   onOrdersSelectionChange: React.Dispatch<React.SetStateAction<OrdersAccShopSelectionState>>;
   accountConfigVersion?: number;
+  onOrdersSettingsChanged?: () => void;
   onOpenAccountConfig?: (section: 'profile' | 'orders' | 'marketing') => void;
   flowRunning?: boolean;
   busyProfileIds?: number[];
@@ -56,6 +58,7 @@ export function OrdersRunSubTab({
   ordersSelection,
   onOrdersSelectionChange,
   accountConfigVersion,
+  onOrdersSettingsChanged,
   onOpenAccountConfig,
   busyProfileIds,
   sidecarConnected,
@@ -93,6 +96,7 @@ export function OrdersRunSubTab({
 
   // O4 Google Sheet config & sync state
   const [gsheetWebAppUrl, setGsheetWebAppUrl] = useState('');
+  const [savedGsheetUrl, setSavedGsheetUrl] = useState('');
   const [gsheetTabName, setGsheetTabName] = useState('');
   const [gsheetSheet2, setGsheetSheet2] = useState('');
   const [gsheetAutoTab, setGsheetAutoTab] = useState('');
@@ -109,6 +113,7 @@ export function OrdersRunSubTab({
 
   // Slack / Notify webhook config state
   const [notifyLoiApp, setNotifyLoiApp] = useState('');
+  const [savedNotifyLoiApp, setSavedNotifyLoiApp] = useState('');
   const [notifyDonMoi, setNotifyDonMoi] = useState('');
   const [notifyDonTra, setNotifyDonTra] = useState('');
   const [notifyUpdatedAt, setNotifyUpdatedAt] = useState<string | null>(null);
@@ -155,6 +160,13 @@ export function OrdersRunSubTab({
   const prevRunningRef = useRef(false);
   const prevAddrFailCountRef = useRef(0);
   const loadedAutoLoopParallelRef = useRef<number>(1);
+  const selfOrdersVersionBumpRef = useRef(false);
+  const selfGlobalBumpForProfileRef = useRef(false);
+  const prevAccountConfigVersionRef = useRef(accountConfigVersion ?? 0);
+  const prevProfileReloadKeyRef = useRef<{ profileId: number | null; sidecarConnected: boolean }>({
+    profileId: null,
+    sidecarConnected: false
+  });
 
   useEffect(() => {
     profileIdRef.current = profileId;
@@ -191,13 +203,13 @@ export function OrdersRunSubTab({
           api.shops.list(pid),
           api.orders.listShopStates(pid)
         ]);
-        if (loadReqRef.current !== reqId) return;
+        if (loadReqRef.current !== reqId || profileIdRef.current !== pid) return;
         setShops(shopList);
         setShopStates(stateRes.states ?? []);
         const rowKeys = shopList.map((s) => s.rowKey);
         onOrdersSelectionChange((prev) => registerKnownShopsForProfile(prev, pid, rowKeys));
       } catch (err) {
-        if (loadReqRef.current !== reqId) return;
+        if (loadReqRef.current !== reqId || profileIdRef.current !== pid) return;
         onError(`Không tải được danh sách shop Check đơn: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
         if (loadReqRef.current === reqId && !opts?.silent) {
@@ -213,10 +225,10 @@ export function OrdersRunSubTab({
       const reqId = ++alertsReqRef.current;
       try {
         const res = await api.orders.listPickupAlerts({ profileId: pid, activeOnly: true });
-        if (alertsReqRef.current !== reqId) return;
+        if (alertsReqRef.current !== reqId || profileIdRef.current !== pid) return;
         setPickupAlerts(res.alerts ?? []);
       } catch {
-        if (alertsReqRef.current !== reqId) return;
+        if (alertsReqRef.current !== reqId || profileIdRef.current !== pid) return;
         setPickupAlerts([]);
       }
     },
@@ -229,13 +241,13 @@ export function OrdersRunSubTab({
       setLoadingSettings(true);
       try {
         const s = await api.orders.getProfileSettings(pid);
-        if (settingsReqRef.current !== reqId) return;
+        if (settingsReqRef.current !== reqId || profileIdRef.current !== pid) return;
         setPickupProvince(s.pickupProvince ?? '');
         setInvoiceDir(s.invoiceDir ?? '');
         setPrepareOrders(Boolean(s.autoPrepare));
         setRedownloadMissingSlips(Boolean(s.autoRedownloadMissingSlips));
       } catch {
-        if (settingsReqRef.current !== reqId) return;
+        if (settingsReqRef.current !== reqId || profileIdRef.current !== pid) return;
       } finally {
         if (settingsReqRef.current === reqId) {
           setLoadingSettings(false);
@@ -267,6 +279,7 @@ export function OrdersRunSubTab({
     try {
       const cfg = await api.orders.getGsheetConfig();
       setGsheetWebAppUrl(cfg.webAppUrl ?? '');
+      setSavedGsheetUrl(cfg.webAppUrl ?? '');
       setGsheetTabName(cfg.tabName ?? '');
       setGsheetSheet2(cfg.sheet2 ?? '');
       setGsheetAutoTab(cfg.effectiveAutoTab ?? '');
@@ -288,6 +301,7 @@ export function OrdersRunSubTab({
     updatedAt: string | null;
   }) => {
     setNotifyLoiApp(cfg.webhookLoiApp ?? '');
+    setSavedNotifyLoiApp(cfg.webhookLoiApp ?? '');
     setNotifyDonMoi(cfg.webhookDonMoi ?? '');
     setNotifyDonTra(cfg.webhookDonTra ?? '');
     setNotifyUpdatedAt(cfg.updatedAt ?? null);
@@ -365,8 +379,28 @@ export function OrdersRunSubTab({
     };
   }, [api, loadShopsAndStates]);
 
+  // Reload global notify & gsheet configs on external accountConfigVersion changes
+  useEffect(() => {
+    const isSelfBump = selfOrdersVersionBumpRef.current;
+    selfOrdersVersionBumpRef.current = false;
+    const currentVer = accountConfigVersion ?? 0;
+    if (currentVer === prevAccountConfigVersionRef.current) return;
+    prevAccountConfigVersionRef.current = currentVer;
+    if (!sidecarConnected || !currentVer) return;
+    if (isSelfBump) return;
+    void loadGsheetConfig();
+    void loadNotifyConfig();
+  }, [accountConfigVersion, loadGsheetConfig, loadNotifyConfig, sidecarConnected]);
+
   // Reload shops, order states, pickup alerts & profile settings when active profile or saved config changes
   useEffect(() => {
+    const isSelfGlobalBump = selfGlobalBumpForProfileRef.current;
+    selfGlobalBumpForProfileRef.current = false;
+    const prevKey = prevProfileReloadKeyRef.current;
+    const profileOrConnChanged =
+      prevKey.profileId !== profileId || prevKey.sidecarConnected !== sidecarConnected;
+    prevProfileReloadKeyRef.current = { profileId, sidecarConnected };
+
     if (!sidecarConnected || profileId === null) {
       loadReqRef.current += 1;
       alertsReqRef.current += 1;
@@ -378,6 +412,9 @@ export function OrdersRunSubTab({
       setInvoiceDir('');
       setPrepareOrders(false);
       setRedownloadMissingSlips(false);
+      return;
+    }
+    if (isSelfGlobalBump && !profileOrConnChanged) {
       return;
     }
     void loadShopsAndStates(profileId);
@@ -392,18 +429,20 @@ export function OrdersRunSubTab({
     accountConfigVersion
   ]);
 
+  const ordersSlotActive = Boolean(autoLoopStatus?.running) || (busyProfileIds?.length ?? 0) > 0;
+
   // Clear stopping flag once run stops
   useEffect(() => {
-    if (!starting && !status.running) {
+    if (!starting && !status.running && !ordersSlotActive) {
       setStopping(false);
     }
-  }, [starting, status.running]);
+  }, [starting, status.running, ordersSlotActive]);
 
-  // Poll getCheckStatus every 1s while running or starting
+  // Poll getCheckStatus every 1s while running, starting, or background auto-loop/hub run is active
   useEffect(() => {
-    if (!starting && !status.running) return;
+    if (!starting && !status.running && !ordersSlotActive) return;
     let active = true;
-    const timer = window.setInterval(() => {
+    const pollOnce = () => {
       void refreshStatus().then((next) => {
         if (!active || !next) return;
         const addrFailCount = next.results.filter(
@@ -413,14 +452,14 @@ export function OrdersRunSubTab({
         if (next.running && addrFailCount > prevAddrFailCountRef.current) {
           prevAddrFailCountRef.current = addrFailCount;
           const pid = next.profileId ?? profileIdRef.current;
-          if (pid !== null) {
+          if (pid !== null && profileIdRef.current === pid) {
             void loadPickupAlerts(pid);
           }
         }
         if (prevRunningRef.current && !next.running) {
           prevRunningRef.current = false;
           prevAddrFailCountRef.current = 0;
-          const pid = next.profileId ?? profileIdRef.current;
+          const pid = profileIdRef.current;
           if (pid !== null) {
             void loadShopsAndStates(pid, { silent: true });
             void loadPickupAlerts(pid);
@@ -430,12 +469,22 @@ export function OrdersRunSubTab({
           prevRunningRef.current = next.running;
         }
       });
-    }, 1000);
+    };
+    pollOnce();
+    const timer = window.setInterval(pollOnce, 1000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [loadPickupAlerts, loadShopsAndStates, onDataUpdated, refreshStatus, starting, status.running]);
+  }, [
+    loadPickupAlerts,
+    loadShopsAndStates,
+    onDataUpdated,
+    ordersSlotActive,
+    refreshStatus,
+    starting,
+    status.running
+  ]);
 
   const mergedRows = useMemo<MergedOrderShopRow[]>(() => {
     const byRowKey = new Map<string, OrdersShopStateDto>();
@@ -532,21 +581,26 @@ export function OrdersRunSubTab({
 
   const missingPreRunItems = useMemo(() => {
     const items: string[] = [];
-    const gsUrl = gsheetWebAppUrl.trim();
-    if (!gsUrl) {
-      items.push('URL Google Sheet Web App (Apps Script)');
-    } else if (!gsUrl.toLowerCase().startsWith('https://script.google.com/')) {
-      items.push('URL Google Sheet Web App chưa hợp lệ (phải bắt đầu bằng https://script.google.com/)');
+    const persistedGsUrl = savedGsheetUrl.trim();
+    const gsUrlErr = validateOrdersGsheetWebAppUrl(persistedGsUrl);
+    if (gsUrlErr) {
+      items.push(gsUrlErr);
+    }
+    if (gsheetWebAppUrl.trim() !== persistedGsUrl) {
+      items.push('URL Google Sheet có thay đổi chưa bấm "Lưu GSheet (+ đẩy Hub)"');
     }
 
-    const whErr = notifyLoiApp.trim();
-    if (!whErr) {
+    const persistedWh = savedNotifyLoiApp.trim();
+    if (!persistedWh) {
       items.push('Slack Webhook cảnh báo lỗi địa chỉ');
     } else {
-      const invalidMsg = validateOrdersWebhookUrl(whErr);
+      const invalidMsg = validateOrdersWebhookUrl(persistedWh);
       if (invalidMsg) {
         items.push(`Slack Webhook cảnh báo lỗi: ${invalidMsg}`);
       }
+    }
+    if (notifyLoiApp.trim() !== persistedWh) {
+      items.push('Slack Webhook cảnh báo lỗi có thay đổi chưa bấm "Lưu cấu hình Slack"');
     }
 
     if (activeProfile) {
@@ -560,11 +614,19 @@ export function OrdersRunSubTab({
     }
 
     return items;
-  }, [activeProfile, gsheetWebAppUrl, invoiceDir, notifyLoiApp, pickupProvince]);
+  }, [
+    activeProfile,
+    gsheetWebAppUrl,
+    invoiceDir,
+    notifyLoiApp,
+    pickupProvince,
+    savedGsheetUrl,
+    savedNotifyLoiApp
+  ]);
 
-  const isBusy = starting || status.running;
+  const isBusy = starting || status.running || ordersSlotActive;
   const activeProfileBusyElsewhere = Boolean(
-    activeProfile && !status.running && (busyProfileIds?.includes(activeProfile.id) ?? false)
+    activeProfile && !status.running && !ordersSlotActive && (busyProfileIds?.includes(activeProfile.id) ?? false)
   );
   const startDisabled =
     !sidecarConnected ||
@@ -695,8 +757,11 @@ export function OrdersRunSubTab({
       } catch {
         setStatus((prev) => ({ ...prev, running: false }));
       }
-      await loadShopsAndStates(activeProfile.id, { silent: true });
-      await loadPickupAlerts(activeProfile.id);
+      const targetPid = profileIdRef.current;
+      if (targetPid !== null) {
+        await loadShopsAndStates(targetPid, { silent: true });
+        await loadPickupAlerts(targetPid);
+      }
       onDataUpdated();
     }
   };
@@ -818,11 +883,15 @@ export function OrdersRunSubTab({
     setStopping(true);
     try {
       const res = await api.orders.stopCheck();
+      if (!res.ok) {
+        setStopping(false);
+      }
       setNotice({
         level: res.ok ? 'info' : 'warn',
         text: res.message || 'Đã gửi yêu cầu dừng Check đơn.'
       });
     } catch (err) {
+      setStopping(false);
       onError(`Dừng Check đơn thất bại: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
@@ -890,6 +959,7 @@ export function OrdersRunSubTab({
     updatedAt: string | null;
   }) => {
     setGsheetWebAppUrl(cfg.webAppUrl ?? '');
+    setSavedGsheetUrl(cfg.webAppUrl ?? '');
     setGsheetTabName(cfg.tabName ?? '');
     setGsheetSheet2(cfg.sheet2 ?? '');
     setGsheetAutoTab(cfg.effectiveAutoTab ?? '');
@@ -897,11 +967,19 @@ export function OrdersRunSubTab({
   };
 
   const handleSaveGsheetConfig = async () => {
+    const url = gsheetWebAppUrl.trim();
+    if (url) {
+      const urlErr = validateOrdersGsheetWebAppUrl(url);
+      if (urlErr) {
+        setGsheetNotice({ level: 'warn', text: urlErr });
+        return;
+      }
+    }
     setSavingGsheet(true);
     setGsheetNotice(null);
     try {
       const res = await api.orders.saveGsheetConfig({
-        webAppUrl: gsheetWebAppUrl.trim(),
+        webAppUrl: url,
         tabName: gsheetTabName.trim(),
         sheet2: gsheetSheet2.trim(),
         pushToHub: true
@@ -924,6 +1002,11 @@ export function OrdersRunSubTab({
           level: 'ok',
           text: 'Đã lưu cấu hình GSheet cục bộ.'
         });
+      }
+      if (res.saved && onOrdersSettingsChanged) {
+        selfOrdersVersionBumpRef.current = true;
+        selfGlobalBumpForProfileRef.current = true;
+        onOrdersSettingsChanged?.();
       }
     } catch (err) {
       setGsheetNotice({
@@ -949,6 +1032,11 @@ export function OrdersRunSubTab({
             ? 'Đã kéo và áp dụng cấu hình GSheet từ Hub.'
             : 'Không có cấu hình mới từ Hub.')
       });
+      if (res.applied && onOrdersSettingsChanged) {
+        selfOrdersVersionBumpRef.current = true;
+        selfGlobalBumpForProfileRef.current = true;
+        onOrdersSettingsChanged?.();
+      }
     } catch (err) {
       setGsheetNotice({
         level: 'warn',
@@ -1065,6 +1153,11 @@ export function OrdersRunSubTab({
         level: res.saved ? 'ok' : 'warn',
         text: res.saved ? 'Đã lưu cấu hình Slack Webhook.' : 'Không lưu được cấu hình Slack.'
       });
+      if (res.saved && onOrdersSettingsChanged) {
+        selfOrdersVersionBumpRef.current = true;
+        selfGlobalBumpForProfileRef.current = true;
+        onOrdersSettingsChanged?.();
+      }
     } catch (err) {
       setNotifyNotice({
         level: 'warn',
@@ -1511,7 +1604,7 @@ export function OrdersRunSubTab({
 
         <div className="ord-gsheet-grid">
           <label className="field ord-gsheet-full">
-            <span>URL Web App Apps Script</span>
+            <span>URL Web App Apps Script (Bắt buộc *)</span>
             <input
               className="input mono"
               disabled={!sidecarConnected || gsheetBusy}
@@ -1913,13 +2006,13 @@ export function OrdersRunSubTab({
           </label>
         </div>
 
-        {missingPreRunItems.length > 0 && (
+        {!loadingGsheet && !loadingNotify && !loadingSettings && missingPreRunItems.length > 0 && (
           <div className="ord-inline-warn" role="status">
             <span className="ord-pill-warn">Thiếu cấu hình</span>
             <span style={{ flex: 1 }}>
               Chưa đủ cấu hình bắt buộc để chạy Check đơn ({missingPreRunItems.join('; ')}). Khi bấm <strong>Chạy</strong>, hệ thống sẽ dừng ngay cho tới khi cấu hình đầy đủ.
             </span>
-            {activeProfile && onOpenAccountConfig && (
+            {onOpenAccountConfig && (
               <button
                 type="button"
                 className="btn btn-xs"
@@ -2024,7 +2117,9 @@ export function OrdersRunSubTab({
       <section className="card">
         <div className="card-title-row">
           <span className="card-title">4. Tiến độ &amp; Kết quả theo shop</span>
-          {status.running && <span className="ord-badge ord-badge-info">Đang chạy</span>}
+          {(status.running || ordersSlotActive) && (
+            <span className="ord-badge ord-badge-info">Đang chạy</span>
+          )}
         </div>
 
         <div className={`progress-banner ${status.error ? 'human' : ''}`}>

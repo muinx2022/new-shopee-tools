@@ -196,7 +196,7 @@ export function AttachVideoSubTab({
           api.shops.list(profileId),
           api.productMan.getVideoRound(profileId)
         ]);
-        if (shopsReqRef.current !== reqId) return;
+        if (shopsReqRef.current !== reqId || selectedProfileIdRef.current !== profileId) return;
         setShops(shopList);
         setRoundRows(roundList);
 
@@ -233,7 +233,7 @@ export function AttachVideoSubTab({
         }
         if (!opts?.silent) onError(null);
       } catch (err) {
-        if (shopsReqRef.current !== reqId) return;
+        if (shopsReqRef.current !== reqId || selectedProfileIdRef.current !== profileId) return;
         onError(err instanceof Error ? err.message : String(err));
       } finally {
         if (shopsReqRef.current === reqId && !opts?.silent) {
@@ -327,9 +327,9 @@ export function AttachVideoSubTab({
           setStatus(next);
           if (prevRunningRef.current && !next.running) {
             prevRunningRef.current = false;
-            const pid = next.profileId ?? selectedProfileIdRef.current;
-            if (pid !== null) {
-              void loadProfileShopsAndRound(pid, { autoCheck: false, silent: true });
+            const curPid = selectedProfileIdRef.current;
+            if (curPid !== null && (!next.profileId || next.profileId === curPid)) {
+              void loadProfileShopsAndRound(curPid, { autoCheck: false, silent: true });
             }
           } else {
             prevRunningRef.current = next.running;
@@ -556,7 +556,9 @@ export function AttachVideoSubTab({
       if (prevRunningRef.current && !finalStatus.running) {
         prevRunningRef.current = false;
         const pid = finalStatus.profileId ?? selectedProfile.id;
-        await loadProfileShopsAndRound(pid, { autoCheck: false, silent: true });
+        if (selectedProfileIdRef.current === pid) {
+          await loadProfileShopsAndRound(pid, { autoCheck: false, silent: true });
+        }
         setNotice({
           level: finalStatus.ok ? 'ok' : 'warn',
           text: finalStatus.message
@@ -585,6 +587,7 @@ export function AttachVideoSubTab({
       await api.productMan.stopAttachVideo();
       setNotice({ level: 'warn', text: 'Đã gửi yêu cầu dừng tức thời Gắn video.' });
     } catch (err) {
+      setStopping(false);
       onError(err instanceof Error ? err.message : String(err));
     }
   };

@@ -358,7 +358,8 @@ public sealed record MktFinalizeProgramRunRequest(
     bool NhuongChoCheckDon = false,
     string? NgayDich = null,
     int? SoShopTungThay = null,
-    DateTime? NowLocal = null);
+    DateTime? NowLocal = null,
+    bool IsAutoRun = false);
 
 public sealed record MktFinalizeProgramRunResponseDto(
     bool Ok,
@@ -384,7 +385,20 @@ public sealed record MktCheckDueSchedulesRequest(
     DateTime? NowLocal = null,
     bool? ClaimAttempt = null,
     bool? IncludePlan = null,
-    int? MaxItems = null);
+    int? MaxItems = null,
+    bool OnePerProfile = false,
+    IReadOnlyList<long>? ExcludeProfileIds = null);
+
+public sealed record MktClaimAutoAttemptRequest(
+    long ProfileId,
+    int Loai,
+    bool TouchCooldownOnly = false,
+    DateTime? NowLocal = null);
+
+public sealed record MktClaimAutoAttemptResponseDto(
+    bool Claimed,
+    int AttemptsToday,
+    bool CooldownUpdated);
 
 public sealed record MktSyncHubProfilesResponseDto(
     bool Ok,

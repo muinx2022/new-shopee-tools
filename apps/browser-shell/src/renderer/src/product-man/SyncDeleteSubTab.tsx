@@ -158,7 +158,7 @@ export function SyncDeleteSubTab({
   const [selectedItemIds, setSelectedItemIds] = useState<Set<number>>(new Set());
   const [deleteCurrent, setDeleteCurrent] = useState<DeleteRequestInfoDto | null>(null);
   const [deleteCurrentBusy, setDeleteCurrentBusy] = useState(false);
-  const [deleteActionBusy, setDeleteActionBusy] = useState(false);
+  const [deleteActionShopId, setDeleteActionShopId] = useState<number | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [typedDeleteCount, setTypedDeleteCount] = useState('');
   const [mergeWithPending, setMergeWithPending] = useState(false);
@@ -174,6 +174,9 @@ export function SyncDeleteSubTab({
   const hubProdReqRef = useRef(0);
   const salesReqRef = useRef(0);
   const deleteCurReqRef = useRef(0);
+  const selectedProfileIdRef = useRef(selectedProfile.id);
+  selectedProfileIdRef.current = selectedProfile.id;
+  const activeShopIdRef = useRef<number | null>(null);
 
   const effectiveDays = useMemo(() => {
     const raw = daysPreset === 'custom' ? Number(customDays) : Number(daysPreset);
@@ -236,10 +239,10 @@ export function SyncDeleteSubTab({
       setDeleteCurrentBusy(true);
       try {
         const cur = await api.productMan.getDeleteCurrent(shopId);
-        if (deleteCurReqRef.current !== reqId) return;
+        if (deleteCurReqRef.current !== reqId || activeShopIdRef.current !== shopId) return;
         setDeleteCurrent(cur);
       } catch {
-        if (deleteCurReqRef.current !== reqId) return;
+        if (deleteCurReqRef.current !== reqId || activeShopIdRef.current !== shopId) return;
         setDeleteCurrent(null);
       } finally {
         if (deleteCurReqRef.current === reqId) {
@@ -257,10 +260,10 @@ export function SyncDeleteSubTab({
       setHubProductsError(null);
       try {
         const items = await api.productMan.listHubProducts(shopId);
-        if (hubProdReqRef.current !== reqId) return;
+        if (hubProdReqRef.current !== reqId || activeShopIdRef.current !== shopId) return;
         setHubProducts(items);
       } catch (err) {
-        if (hubProdReqRef.current !== reqId) return;
+        if (hubProdReqRef.current !== reqId || activeShopIdRef.current !== shopId) return;
         setHubProducts([]);
         setHubProductsError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -457,6 +460,8 @@ export function SyncDeleteSubTab({
   }, [selectedHubShopId, inspectedShop, unifiedShops]);
 
   const activeShopId = activeShopRow?.shopId ?? null;
+  activeShopIdRef.current = activeShopId;
+  const deleteActionBusy = deleteActionShopId !== null && deleteActionShopId === activeShopId;
   const activeRowKey = activeShopRow?.rowKey ?? null;
   const activeHubShop = activeShopId !== null ? hubByShopId.get(activeShopId) ?? null : null;
   const linkedOrdersShopId = salesEval?.linked
@@ -482,6 +487,8 @@ export function SyncDeleteSubTab({
         void loadHubProductsForShop(activeShopId);
       }
     } else {
+      deleteCurReqRef.current += 1;
+      hubProdReqRef.current += 1;
       setDeleteCurrent(null);
       setHubProducts([]);
     }
@@ -690,24 +697,27 @@ export function SyncDeleteSubTab({
   const handleConfirmDraftAction = async () => {
     if (!pendingDraftConfirm) return;
     const { action, rowKeys } = pendingDraftConfirm;
+    const reqProfileId = selectedProfile.id;
     setPendingDraftConfirm(null);
     onError(null);
     try {
       const res =
         action === 'publish'
-          ? await api.productMan.publishDrafts(selectedProfile.id, rowKeys, {
+          ? await api.productMan.publishDrafts(reqProfileId, rowKeys, {
               pushToHub,
               syncAfter: syncAfterDraft
             })
-          : await api.productMan.deleteDrafts(selectedProfile.id, rowKeys, {
+          : await api.productMan.deleteDrafts(reqProfileId, rowKeys, {
               pushToHub,
               syncAfter: syncAfterDraft
             });
+      if (selectedProfileIdRef.current !== reqProfileId) return;
       setLastDraftResult(res);
       if (!res.ok) {
         onError((res.summaryText || res.message).split('\n')[0] || res.message);
       }
     } catch (err) {
+      if (selectedProfileIdRef.current !== reqProfileId) return;
       onError(
         `${action === 'publish' ? 'Hiển thị bản nháp' : 'Xoá bản nháp'}: ${
           err instanceof Error ? err.message : String(err)
@@ -837,95 +847,117 @@ export function SyncDeleteSubTab({
 
   const handleSubmitDeleteRequest = async () => {
     if (activeShopId === null || !typedConfirmValid || parsedTypedCount === null) return;
-    setDeleteActionBusy(true);
+    const reqShopId = activeShopId;
+    const reqProfileId = selectedProfile.id;
+    setDeleteActionShopId(reqShopId);
     onError(null);
     setLastDeleteResult(null);
     try {
       const isMerging = deleteCurrent?.status === 'pending' && mergeWithPending;
       const created = await api.productMan.createDeleteRequest({
-        shopId: activeShopId,
+        shopId: reqShopId,
         itemIds: [...selectedItemIds],
         days: unsoldEnabled ? effectiveDays : 0,
         mode: unsoldEnabled ? 'unsold' : 'manual',
         confirmedCount: parsedTypedCount,
         mergeWithPending: isMerging
       });
-      setDeleteCurrent(created);
-      setDeleteConfirmOpen(false);
-      setTypedDeleteCount('');
-      setMergeWithPending(false);
-      setSelectedItemIds(new Set());
-      const pReqs = await api.productMan.listPendingDeleteRequests().catch(() => pendingRequests);
-      setPendingRequests(pReqs);
+      if (selectedProfileIdRef.current === reqProfileId && activeShopIdRef.current === reqShopId) {
+        setDeleteCurrent(created);
+        setDeleteConfirmOpen(false);
+        setTypedDeleteCount('');
+        setMergeWithPending(false);
+        setSelectedItemIds(new Set());
+      }
+      const pReqs = await api.productMan.listPendingDeleteRequests().catch(() => null);
+      if (pReqs) setPendingRequests(pReqs);
     } catch (err) {
-      onError(`Tạo yêu cầu xoá thất bại: ${err instanceof Error ? err.message : String(err)}`);
+      if (selectedProfileIdRef.current === reqProfileId && activeShopIdRef.current === reqShopId) {
+        onError(`Tạo yêu cầu xoá thất bại: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      setDeleteActionBusy(false);
+      setDeleteActionShopId((cur) => (cur === reqShopId ? null : cur));
     }
   };
 
   const handleCancelDeleteRequest = async () => {
     if (activeShopId === null || !deleteCurrent) return;
-    setDeleteActionBusy(true);
+    const reqShopId = activeShopId;
+    const reqProfileId = selectedProfile.id;
+    setDeleteActionShopId(reqShopId);
     onError(null);
     try {
-      const cancelled = await api.productMan.cancelDeleteRequest(activeShopId, deleteCurrent.requestId);
-      setDeleteCurrent(cancelled);
-      const pReqs = await api.productMan.listPendingDeleteRequests().catch(() => pendingRequests);
-      setPendingRequests(pReqs);
+      const cancelled = await api.productMan.cancelDeleteRequest(reqShopId, deleteCurrent.requestId);
+      if (selectedProfileIdRef.current === reqProfileId && activeShopIdRef.current === reqShopId) {
+        setDeleteCurrent(cancelled);
+      }
+      const pReqs = await api.productMan.listPendingDeleteRequests().catch(() => null);
+      if (pReqs) setPendingRequests(pReqs);
     } catch (err) {
-      onError(`Huỷ yêu cầu xoá thất bại: ${err instanceof Error ? err.message : String(err)}`);
+      if (selectedProfileIdRef.current === reqProfileId && activeShopIdRef.current === reqShopId) {
+        onError(`Huỷ yêu cầu xoá thất bại: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      setDeleteActionBusy(false);
+      setDeleteActionShopId((cur) => (cur === reqShopId ? null : cur));
     }
   };
 
   const handleRunDeleteLive = async () => {
     if (activeShopId === null || !activeRowKey) return;
-    setDeleteActionBusy(true);
+    const reqProfileId = selectedProfile.id;
+    const reqShopId = activeShopId;
+    const reqRowKey = activeRowKey;
+    setDeleteActionShopId(reqShopId);
     onError(null);
     setLastDeleteResult(null);
     try {
-      const res = await api.productMan.runDeleteLive(selectedProfile.id, activeRowKey, activeShopId, {
+      const res = await api.productMan.runDeleteLive(reqProfileId, reqRowKey, reqShopId, {
         syncAfter: true,
         pushToHub
       });
-      setLastDeleteResult(res);
-      await loadDeleteCurrent(activeShopId);
-      if (dataSource === 'hub') {
-        await loadHubProductsForShop(activeShopId);
+      if (selectedProfileIdRef.current === reqProfileId && activeShopIdRef.current === reqShopId) {
+        setLastDeleteResult(res);
+        await loadDeleteCurrent(reqShopId);
+        if (dataSource === 'hub') {
+          await loadHubProductsForShop(reqShopId);
+        }
       }
-      const pReqs = await api.productMan.listPendingDeleteRequests().catch(() => pendingRequests);
-      setPendingRequests(pReqs);
+      const pReqs = await api.productMan.listPendingDeleteRequests().catch(() => null);
+      if (pReqs) setPendingRequests(pReqs);
     } catch (err) {
-      onError(`Chạy xoá SP lỗi: ${err instanceof Error ? err.message : String(err)}`);
+      if (selectedProfileIdRef.current === reqProfileId && activeShopIdRef.current === reqShopId) {
+        onError(`Chạy xoá SP lỗi: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      setDeleteActionBusy(false);
+      setDeleteActionShopId((cur) => (cur === reqShopId ? null : cur));
     }
   };
 
   const handleReconfirmDeleteLive = async () => {
     if (activeShopId === null || !activeRowKey) return;
-    setDeleteActionBusy(true);
+    const reqProfileId = selectedProfile.id;
+    const reqShopId = activeShopId;
+    const reqRowKey = activeRowKey;
+    setDeleteActionShopId(reqShopId);
     onError(null);
     setLastDeleteResult(null);
     try {
-      const res = await api.productMan.reconfirmDeleteLive(
-        selectedProfile.id,
-        activeRowKey,
-        activeShopId
-      );
-      setLastDeleteResult(res);
-      await loadDeleteCurrent(activeShopId);
-      if (dataSource === 'hub') {
-        await loadHubProductsForShop(activeShopId);
+      const res = await api.productMan.reconfirmDeleteLive(reqProfileId, reqRowKey, reqShopId);
+      if (selectedProfileIdRef.current === reqProfileId && activeShopIdRef.current === reqShopId) {
+        setLastDeleteResult(res);
+        await loadDeleteCurrent(reqShopId);
+        if (dataSource === 'hub') {
+          await loadHubProductsForShop(reqShopId);
+        }
       }
-      const pReqs = await api.productMan.listPendingDeleteRequests().catch(() => pendingRequests);
-      setPendingRequests(pReqs);
+      const pReqs = await api.productMan.listPendingDeleteRequests().catch(() => null);
+      if (pReqs) setPendingRequests(pReqs);
     } catch (err) {
-      onError(`Xác nhận lại lần xoá lỗi: ${err instanceof Error ? err.message : String(err)}`);
+      if (selectedProfileIdRef.current === reqProfileId && activeShopIdRef.current === reqShopId) {
+        onError(`Xác nhận lại lần xoá lỗi: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      setDeleteActionBusy(false);
+      setDeleteActionShopId((cur) => (cur === reqShopId ? null : cur));
     }
   };
 
@@ -2123,10 +2155,16 @@ export function SyncDeleteSubTab({
                                 className="pm-product-link"
                                 title={`Mở trên Seller Centre: ${it.name ?? it.itemId}`}
                                 onClick={() =>
-                                  void api.browser.openUrl(
-                                    selectedProfile.id,
-                                    `https://banhang.shopee.vn/portal/product/${it.itemId}`
-                                  )
+                                  void api.browser
+                                    .openUrl(
+                                      selectedProfile.id,
+                                      `https://banhang.shopee.vn/portal/product/${it.itemId}`
+                                    )
+                                    .catch((err) =>
+                                      onError(
+                                        `Mở sản phẩm thất bại: ${err instanceof Error ? err.message : String(err)}`
+                                      )
+                                    )
                                 }
                               >
                                 {it.name ?? `#${it.itemId}`}

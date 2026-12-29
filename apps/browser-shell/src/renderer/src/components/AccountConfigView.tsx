@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_PICKUP_PROVINCE,
   DEFAULT_UPDATER_GITHUB_REPO,
   isAllowedPickupProvince,
   PICKUP_PROVINCE_PRESETS,
+  validateOrdersGsheetWebAppUrl,
+  validateOrdersWebhookUrl,
   type AppUpdateConfigDto,
   type AppUpdateStatusDto,
   type BrowserProfileDto,
@@ -17,6 +19,8 @@ import {
   type SaveAppUpdateConfigInput,
   type SidecarPingResultDto
 } from '@new-shopee-tools/shared-contracts';
+import { previewProxyInput } from '../account-info/account-info-utils';
+import { formatOrdersDateTime } from '../orders/types';
 import {
   computeTomorrowDayKey,
   configDtoToDraft,
@@ -75,6 +79,7 @@ interface AccountConfigViewProps {
   onClose: () => void;
   onProfileSaved: (saved: BrowserProfileDto, wasCreate: boolean) => Promise<void> | void;
   onProfileDeleted: (deletedId: number) => Promise<void> | void;
+  ordersConfigVersion?: number;
   onAccountSettingsChanged: (scope?: 'orders' | 'marketing' | 'all') => void;
   onStartMarketingSingleRun?: (
     profileId: number,
@@ -118,6 +123,7 @@ export function AccountConfigView({
   onClose,
   onProfileSaved,
   onProfileDeleted,
+  ordersConfigVersion,
   onAccountSettingsChanged,
   onStartMarketingSingleRun,
   onError
@@ -133,6 +139,14 @@ export function AccountConfigView({
   const saveProfileReqRef = useRef(0);
   const deleteProfileReqRef = useRef(0);
   const justCreatedNoticeRef = useRef<{ id: number; text: string } | null>(null);
+  const selfOrdersVersionBumpRef = useRef(false);
+  const prevOrdersConfigVersionRef = useRef(ordersConfigVersion ?? 0);
+
+  const notifyOrdersSettingsChanged = useCallback(() => {
+    if (!onAccountSettingsChanged) return;
+    selfOrdersVersionBumpRef.current = true;
+    onAccountSettingsChanged('orders');
+  }, [onAccountSettingsChanged]);
 
   const [section, setSection] = useState<AccountConfigSection>(
     mode === 'create' ? 'profile' : initialSection
@@ -187,6 +201,8 @@ export function AccountConfigView({
   useEffect(() => {
     return () => {
       viewEpochRef.current += 1;
+      notifyReqRef.current += 1;
+      gsheetReqRef.current += 1;
     };
   }, []);
 
@@ -301,6 +317,178 @@ export function AccountConfigView({
       });
   }, [api, mode, profile?.id, sidecarConnected]);
 
+  // --- Section 2 (Global): Slack / Notify Webhook & Google Sheet shared configs ---
+  const [notifyLoiApp, setNotifyLoiApp] = useState('');
+  const [notifyDonMoi, setNotifyDonMoi] = useState('');
+  const [notifyDonTra, setNotifyDonTra] = useState('');
+  const [notifyUpdatedAt, setNotifyUpdatedAt] = useState<string | null>(null);
+  const [loadingNotify, setLoadingNotify] = useState(false);
+  const [savingNotify, setSavingNotify] = useState(false);
+  const [testingNotify, setTestingNotify] = useState(false);
+  const [notifyNotice, setNotifyNotice] = useState<{
+    level: 'ok' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+  const notifyReqRef = useRef(0);
+
+  const [gsheetWebAppUrl, setGsheetWebAppUrl] = useState('');
+  const [gsheetTabName, setGsheetTabName] = useState('');
+  const [gsheetSheet2, setGsheetSheet2] = useState('');
+  const [gsheetAutoTab, setGsheetAutoTab] = useState('');
+  const [gsheetUpdatedAt, setGsheetUpdatedAt] = useState<string | null>(null);
+  const [loadingGsheet, setLoadingGsheet] = useState(false);
+  const [savingGsheet, setSavingGsheet] = useState(false);
+  const [pullingGsheet, setPullingGsheet] = useState(false);
+  const [gsheetNotice, setGsheetNotice] = useState<{
+    level: 'ok' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+  const gsheetReqRef = useRef(0);
+
+  const applyNotifyConfigDto = useCallback(
+    (cfg: {
+      webhookLoiApp: string;
+      webhookDonMoi: string;
+      webhookDonTra: string;
+      updatedAt: string | null;
+    }) => {
+      setNotifyLoiApp(cfg.webhookLoiApp ?? '');
+      setNotifyDonMoi(cfg.webhookDonMoi ?? '');
+      setNotifyDonTra(cfg.webhookDonTra ?? '');
+      setNotifyUpdatedAt(cfg.updatedAt ?? null);
+    },
+    []
+  );
+
+  const applyGsheetConfigDto = useCallback(
+    (cfg: {
+      webAppUrl: string;
+      tabName: string;
+      sheet2: string;
+      effectiveAutoTab: string;
+      updatedAt: string | null;
+    }) => {
+      setGsheetWebAppUrl(cfg.webAppUrl ?? '');
+      setGsheetTabName(cfg.tabName ?? '');
+      setGsheetSheet2(cfg.sheet2 ?? '');
+      setGsheetAutoTab(cfg.effectiveAutoTab ?? '');
+      setGsheetUpdatedAt(cfg.updatedAt ?? null);
+    },
+    []
+  );
+
+  const loadGlobalOrdersConfigs = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const nReqId = ++notifyReqRef.current;
+      const gReqId = ++gsheetReqRef.current;
+      const silent = Boolean(opts?.silent);
+      if (!silent) {
+        setLoadingNotify(true);
+        setLoadingGsheet(true);
+      }
+      const [notifyRes, gsheetRes] = await Promise.allSettled([
+        api.orders.getNotifyConfig(),
+        api.orders.getGsheetConfig()
+      ]);
+
+      if (notifyReqRef.current === nReqId) {
+        if (notifyRes.status === 'fulfilled') {
+          applyNotifyConfigDto(notifyRes.value);
+        } else if (!silent) {
+          const err = notifyRes.reason;
+          setNotifyNotice({
+            level: 'warn',
+            text: `Không tải được cấu hình Slack: ${err instanceof Error ? err.message : String(err)}`
+          });
+        }
+        setLoadingNotify(false);
+      }
+
+      if (gsheetReqRef.current === gReqId) {
+        if (gsheetRes.status === 'fulfilled') {
+          applyGsheetConfigDto(gsheetRes.value);
+        } else if (!silent) {
+          const err = gsheetRes.reason;
+          setGsheetNotice({
+            level: 'warn',
+            text: `Không tải được cấu hình GSheet: ${err instanceof Error ? err.message : String(err)}`
+          });
+        }
+        setLoadingGsheet(false);
+      }
+    },
+    [api, applyGsheetConfigDto, applyNotifyConfigDto]
+  );
+
+  useEffect(() => {
+    if (mode !== 'edit' || embeddedSectionOnly || !sidecarConnected) {
+      notifyReqRef.current += 1;
+      gsheetReqRef.current += 1;
+      setLoadingNotify(false);
+      setSavingNotify(false);
+      setTestingNotify(false);
+      setLoadingGsheet(false);
+      setSavingGsheet(false);
+      setPullingGsheet(false);
+      setNotifyNotice(null);
+      setGsheetNotice(null);
+      if (!sidecarConnected) {
+        setNotifyLoiApp('');
+        setNotifyDonMoi('');
+        setNotifyDonTra('');
+        setNotifyUpdatedAt(null);
+        setGsheetWebAppUrl('');
+        setGsheetTabName('');
+        setGsheetSheet2('');
+        setGsheetAutoTab('');
+        setGsheetUpdatedAt(null);
+      }
+      return;
+    }
+    void loadGlobalOrdersConfigs();
+  }, [mode, embeddedSectionOnly, sidecarConnected, loadGlobalOrdersConfigs]);
+
+  useEffect(() => {
+    const isSelfBump = selfOrdersVersionBumpRef.current;
+    selfOrdersVersionBumpRef.current = false;
+    const currentVer = ordersConfigVersion ?? 0;
+    if (currentVer === prevOrdersConfigVersionRef.current) return;
+    prevOrdersConfigVersionRef.current = currentVer;
+    if (!sidecarConnected || !currentVer) return;
+    if (isSelfBump) return;
+    if (mode === 'edit' && !embeddedSectionOnly) {
+      void loadGlobalOrdersConfigs({ silent: true });
+    }
+    if (mode === 'edit' && profile) {
+      const reqProfileId = profile.id;
+      const reqId = ++ordersReqRef.current;
+      void api.orders
+        .getProfileSettings(reqProfileId)
+        .then((s) => {
+          if (ordersReqRef.current !== reqId || latestProfileIdRef.current !== reqProfileId) return;
+          if (isAllowedPickupProvince(s.pickupProvince)) {
+            setPickupProvince(s.pickupProvince.trim());
+            setProvinceUnconfiguredInDb(false);
+          } else {
+            setPickupProvince(DEFAULT_PICKUP_PROVINCE);
+            setProvinceUnconfiguredInDb(true);
+          }
+          setInvoiceDir(s.invoiceDir ?? '');
+          setAutoPrepare(Boolean(s.autoPrepare));
+          setAutoRedownloadMissingSlips(Boolean(s.autoRedownloadMissingSlips));
+        })
+        .catch(() => undefined);
+    }
+  }, [
+    ordersConfigVersion,
+    sidecarConnected,
+    mode,
+    embeddedSectionOnly,
+    profile?.id,
+    api,
+    loadGlobalOrdersConfigs
+  ]);
+
   // --- Section 3: Marketing config ---
   const [mktConfig, setMktConfig] = useState<MktConfigDto | null>(null);
   const [mktDraft, setMktDraft] = useState<MktConfigFormDraft | null>(null);
@@ -376,6 +564,8 @@ export function AccountConfigView({
     if (custom) return custom;
     return parseDateInputLocal(computeTomorrowDayKey()) ?? new Date();
   }, [mktRunFields.customNgayBatDau]);
+
+  const proxyPreview = useMemo(() => previewProxyInput(proxyUrl), [proxyUrl]);
 
   const kmPreview = useMemo(
     () => (mktDraft ? formatKmNamePreview(previewDate, mktDraft.gioBatDau) : ''),
@@ -459,7 +649,7 @@ export function AccountConfigView({
             autoRedownloadMissingSlips: true
           })
           .catch(() => undefined);
-        onAccountSettingsChanged('orders');
+        notifyOrdersSettingsChanged();
       }
       await onProfileSaved(saved, submittedMode === 'create' && stillSameView);
     } catch (err) {
@@ -638,7 +828,7 @@ export function AccountConfigView({
             text: 'Đã lưu cấu hình Check đơn cho tài khoản này.'
           });
         }
-        onAccountSettingsChanged('orders');
+        notifyOrdersSettingsChanged();
       } else if (ordersReqRef.current === reqId && latestProfileIdRef.current === reqProfileId) {
         setOrdersNotice({
           level: 'warn',
@@ -770,10 +960,200 @@ export function AccountConfigView({
     }
   };
 
+  const handleSaveNotifyConfig = async () => {
+    const loi = notifyLoiApp.trim();
+    const moi = notifyDonMoi.trim();
+    const tra = notifyDonTra.trim();
+
+    for (const [label, val] of [
+      ['Cảnh báo lỗi địa chỉ', loi],
+      ['Có đơn mới', moi],
+      ['Có đơn trả hàng', tra]
+    ] as const) {
+      if (!val) continue;
+      const err = validateOrdersWebhookUrl(val);
+      if (err) {
+        setNotifyNotice({ level: 'warn', text: `${label}: ${err}` });
+        return;
+      }
+    }
+
+    const reqId = ++notifyReqRef.current;
+    setSavingNotify(true);
+    setNotifyNotice(null);
+    try {
+      const res = await api.orders.saveNotifyConfig({
+        webhookLoiApp: loi,
+        webhookDonMoi: moi,
+        webhookDonTra: tra
+      });
+      if (notifyReqRef.current === reqId) {
+        applyNotifyConfigDto(res.config);
+        setNotifyNotice({
+          level: res.saved ? 'ok' : 'warn',
+          text: res.saved ? 'Đã lưu cấu hình Slack Webhook.' : 'Không lưu được cấu hình Slack.'
+        });
+      }
+      if (res.saved) {
+        notifyOrdersSettingsChanged();
+      }
+    } catch (err) {
+      if (notifyReqRef.current === reqId) {
+        setNotifyNotice({
+          level: 'warn',
+          text: `Lưu cấu hình Slack thất bại: ${err instanceof Error ? err.message : String(err)}`
+        });
+      }
+    } finally {
+      if (notifyReqRef.current === reqId) {
+        setSavingNotify(false);
+      }
+    }
+  };
+
+  const handleTestNotifyWebhook = async () => {
+    const url = notifyLoiApp.trim();
+    if (!url) {
+      setNotifyNotice({
+        level: 'warn',
+        text: 'Nhập URL Slack Webhook cảnh báo lỗi trước khi gửi thử.'
+      });
+      return;
+    }
+    const err = validateOrdersWebhookUrl(url);
+    if (err) {
+      setNotifyNotice({ level: 'warn', text: err });
+      return;
+    }
+
+    const reqId = ++notifyReqRef.current;
+    setTestingNotify(true);
+    setNotifyNotice(null);
+    try {
+      const res = await api.orders.testNotifyWebhook({
+        webhookUrl: url,
+        channelLabel: 'Cảnh báo lỗi địa chỉ'
+      });
+      if (notifyReqRef.current === reqId) {
+        setNotifyNotice({
+          level: res.ok ? 'ok' : 'warn',
+          text: res.message || (res.ok ? 'Đã gửi tin nhắn thử thành công.' : 'Gửi thử thất bại.')
+        });
+      }
+    } catch (testErr) {
+      if (notifyReqRef.current === reqId) {
+        setNotifyNotice({
+          level: 'warn',
+          text: `Gửi thử Slack thất bại: ${testErr instanceof Error ? testErr.message : String(testErr)}`
+        });
+      }
+    } finally {
+      if (notifyReqRef.current === reqId) {
+        setTestingNotify(false);
+      }
+    }
+  };
+
+  const handleSaveGsheetConfig = async () => {
+    const url = gsheetWebAppUrl.trim();
+    if (url) {
+      const urlErr = validateOrdersGsheetWebAppUrl(url);
+      if (urlErr) {
+        setGsheetNotice({ level: 'warn', text: urlErr });
+        return;
+      }
+    }
+    const reqId = ++gsheetReqRef.current;
+    setSavingGsheet(true);
+    setGsheetNotice(null);
+    try {
+      const res = await api.orders.saveGsheetConfig({
+        webAppUrl: url,
+        tabName: gsheetTabName.trim(),
+        sheet2: gsheetSheet2.trim(),
+        pushToHub: true
+      });
+      if (gsheetReqRef.current === reqId) {
+        applyGsheetConfigDto(res.config);
+        if (!res.saved) {
+          setGsheetNotice({ level: 'warn', text: 'Không lưu được cấu hình Google Sheet.' });
+        } else if (res.hubError) {
+          setGsheetNotice({
+            level: 'warn',
+            text: `Đã lưu GSheet cục bộ, nhưng lỗi đẩy Hub: ${res.hubError}`
+          });
+        } else if (res.hubPushed) {
+          setGsheetNotice({
+            level: 'ok',
+            text: 'Đã lưu cấu hình GSheet và đẩy lên Hub thành công.'
+          });
+        } else {
+          setGsheetNotice({
+            level: 'ok',
+            text: 'Đã lưu cấu hình GSheet cục bộ.'
+          });
+        }
+      }
+      if (res.saved) {
+        notifyOrdersSettingsChanged();
+      }
+    } catch (err) {
+      if (gsheetReqRef.current === reqId) {
+        setGsheetNotice({
+          level: 'warn',
+          text: `Lưu GSheet thất bại: ${err instanceof Error ? err.message : String(err)}`
+        });
+      }
+    } finally {
+      if (gsheetReqRef.current === reqId) {
+        setSavingGsheet(false);
+      }
+    }
+  };
+
+  const handlePullGsheetConfig = async () => {
+    const reqId = ++gsheetReqRef.current;
+    setPullingGsheet(true);
+    setGsheetNotice(null);
+    try {
+      const res = await api.orders.pullGsheetConfigFromHub();
+      if (gsheetReqRef.current === reqId) {
+        applyGsheetConfigDto(res.config);
+        setGsheetNotice({
+          level: res.fetched && res.applied ? 'ok' : res.fetched ? 'info' : 'warn',
+          text:
+            res.message ||
+            (res.applied
+              ? 'Đã kéo và áp dụng cấu hình GSheet từ Hub.'
+              : 'Không có cấu hình mới từ Hub.')
+        });
+      }
+      if (res.applied) {
+        notifyOrdersSettingsChanged();
+      }
+    } catch (err) {
+      if (gsheetReqRef.current === reqId) {
+        setGsheetNotice({
+          level: 'warn',
+          text: `Kéo cấu hình GSheet thất bại: ${err instanceof Error ? err.message : String(err)}`
+        });
+      }
+    } finally {
+      if (gsheetReqRef.current === reqId) {
+        setPullingGsheet(false);
+      }
+    }
+  };
+
+  const notifyBusy = loadingNotify || savingNotify || testingNotify;
+  const gsheetBusy = loadingGsheet || savingGsheet || pullingGsheet;
+
   const showProfile =
     mode === 'create' || (Boolean(profile) && (section === 'all' || section === 'profile'));
   const showOrders =
     mode === 'edit' && Boolean(profile) && (section === 'all' || section === 'orders');
+  const showOrdersGlobal =
+    !embeddedSectionOnly && mode === 'edit' && (section === 'all' || section === 'orders');
   const showMarketing =
     mode === 'edit' && Boolean(profile) && (section === 'all' || section === 'marketing');
   const showHub =
@@ -866,7 +1246,7 @@ export function AccountConfigView({
           <div className="muted">
             Chưa có hoặc chưa chọn tài khoản để cấu hình. Bấm <strong>+ Thêm</strong> ở cột trái để
             tạo tài khoản mới
-            {hubSection ? ', hoặc cấu hình kết nối Hub bên dưới để đồng bộ danh bạ.' : '.'}
+            {showHub ? ', hoặc cấu hình kết nối Hub bên dưới để đồng bộ danh bạ.' : '.'}
           </div>
         </section>
       )}
@@ -999,6 +1379,13 @@ export function AccountConfigView({
                 onChange={(e) => setProxyUrl(e.target.value)}
                 placeholder="Để trống = đi IP trực tiếp"
               />
+              <span
+                className={`acc-proxy-preview ${
+                  proxyPreview.valid ? 'is-valid' : 'is-invalid'
+                }`}
+              >
+                {proxyPreview.summary}
+              </span>
             </div>
 
             <div className="field">
@@ -1160,6 +1547,169 @@ export function AccountConfigView({
             )}
           </div>
         </section>
+      )}
+
+      {/* Section 2 (Global): Slack Webhook & Google Sheet shared configs */}
+      {showOrdersGlobal && (
+        <>
+          <section className="card ord-gsheet-card">
+            <div className="card-title-row" style={{ flexWrap: 'wrap' }}>
+              <span className="card-title">Cấu hình thông báo Slack (Webhook — dùng chung)</span>
+              <span className="shop-sub">
+                {loadingNotify
+                  ? 'Đang tải…'
+                  : notifyUpdatedAt
+                    ? `Cập nhật: ${formatOrdersDateTime(notifyUpdatedAt)}`
+                    : ''}
+              </span>
+            </div>
+
+            <div className="ord-gsheet-grid">
+              <label className="field ord-gsheet-full">
+                <span>URL Slack Webhook — Cảnh báo lỗi địa chỉ (Bắt buộc *)</span>
+                <input
+                  className="input mono"
+                  disabled={!sidecarConnected || notifyBusy}
+                  value={notifyLoiApp}
+                  onChange={(e) => setNotifyLoiApp(e.target.value)}
+                  placeholder="https://hooks.slack.com/services/..."
+                />
+              </label>
+              <label className="field">
+                <span>URL Slack Webhook — Có đơn mới (tuỳ chọn)</span>
+                <input
+                  className="input mono"
+                  disabled={!sidecarConnected || notifyBusy}
+                  value={notifyDonMoi}
+                  onChange={(e) => setNotifyDonMoi(e.target.value)}
+                  placeholder="https://hooks.slack.com/services/..."
+                />
+              </label>
+              <label className="field">
+                <span>URL Slack Webhook — Có đơn trả hàng (tuỳ chọn)</span>
+                <input
+                  className="input mono"
+                  disabled={!sidecarConnected || notifyBusy}
+                  value={notifyDonTra}
+                  onChange={(e) => setNotifyDonTra(e.target.value)}
+                  placeholder="https://hooks.slack.com/services/..."
+                />
+              </label>
+            </div>
+
+            <div className="ord-gsheet-actions">
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={!sidecarConnected || notifyBusy}
+                onClick={() => void handleSaveNotifyConfig()}
+              >
+                {savingNotify ? 'Đang lưu…' : 'Lưu cấu hình Slack'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={!sidecarConnected || notifyBusy}
+                onClick={() => void handleTestNotifyWebhook()}
+              >
+                {testingNotify ? 'Đang gửi thử…' : 'Gửi thử Slack'}
+              </button>
+            </div>
+
+            {notifyNotice && (
+              <div className={`ord-notice ord-notice-${notifyNotice.level}`} role="status">
+                <span style={{ flex: 1, wordBreak: 'break-word' }}>{notifyNotice.text}</span>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => setNotifyNotice(null)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+          </section>
+
+          <section className="card ord-gsheet-card">
+            <div className="card-title-row" style={{ flexWrap: 'wrap' }}>
+              <span className="card-title">Cấu hình Google Sheet dùng chung (Web App)</span>
+              <span className="shop-sub">
+                {loadingGsheet
+                  ? 'Đang tải…'
+                  : gsheetUpdatedAt
+                    ? `Cập nhật: ${formatOrdersDateTime(gsheetUpdatedAt)}`
+                    : gsheetAutoTab
+                      ? `Tab tự động: ${gsheetAutoTab}`
+                      : ''}
+              </span>
+            </div>
+
+            <div className="ord-gsheet-grid">
+              <label className="field ord-gsheet-full">
+                <span>URL Web App Apps Script (Bắt buộc *)</span>
+                <input
+                  className="input mono"
+                  disabled={!sidecarConnected || gsheetBusy}
+                  value={gsheetWebAppUrl}
+                  onChange={(e) => setGsheetWebAppUrl(e.target.value)}
+                  placeholder="https://script.google.com/.../exec"
+                />
+              </label>
+              <label className="field">
+                <span>Tab override</span>
+                <input
+                  className="input"
+                  disabled={!sidecarConnected || gsheetBusy}
+                  value={gsheetTabName}
+                  onChange={(e) => setGsheetTabName(e.target.value)}
+                  placeholder={`Để trống = ${gsheetAutoTab || 'tự động theo tháng'}`}
+                />
+              </label>
+              <label className="field">
+                <span>Google Sheet 2 (File phụ — Link hoặc ID)</span>
+                <input
+                  className="input mono"
+                  disabled={!sidecarConnected || gsheetBusy}
+                  value={gsheetSheet2}
+                  onChange={(e) => setGsheetSheet2(e.target.value)}
+                  placeholder="Link hoặc Spreadsheet ID file phụ…"
+                />
+              </label>
+            </div>
+
+            <div className="ord-gsheet-actions">
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={!sidecarConnected || gsheetBusy}
+                onClick={() => void handleSaveGsheetConfig()}
+              >
+                {savingGsheet ? 'Đang lưu…' : 'Lưu GSheet (+ đẩy Hub)'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={!sidecarConnected || gsheetBusy}
+                onClick={() => void handlePullGsheetConfig()}
+              >
+                {pullingGsheet ? 'Đang kéo…' : 'Kéo từ Hub'}
+              </button>
+            </div>
+
+            {gsheetNotice && (
+              <div className={`ord-notice ord-notice-${gsheetNotice.level}`} role="status">
+                <span style={{ flex: 1, wordBreak: 'break-word' }}>{gsheetNotice.text}</span>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => setGsheetNotice(null)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+          </section>
+        </>
       )}
 
       {/* Section 3: Marketing */}

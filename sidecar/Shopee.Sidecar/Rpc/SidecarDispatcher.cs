@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -15,24 +16,30 @@ namespace Shopee.Sidecar.Rpc;
 /// <summary>
 /// Dispatches newline-delimited JSON-RPC 2.0 requests for the local Shopee sidecar.
 /// </summary>
-public sealed class SidecarDispatcher
+public sealed class SidecarDispatcher : IAsyncDisposable
 {
-    public const string SidecarVersion = "1.1.0";
+    public static readonly string SidecarVersion = ResolveSidecarVersion();
 
     private readonly SidecarDb _db;
     private readonly HubSyncClient _hubClient;
     private readonly GoogleSheetSyncService? _gsheetService;
     private readonly object _exportInitLock = new();
     private ProductManExportManager? _exportManager;
+    private readonly bool _ownsExportManager;
     private readonly object _videoInitLock = new();
     private ProductManVideoManager? _videoManager;
+    private readonly bool _ownsVideoManager;
     private readonly object _ordersInitLock = new();
     private OrdersSidecarManager? _ordersManager;
+    private readonly bool _ownsOrdersManager;
     private readonly object _marketingInitLock = new();
     private MarketingSidecarManager? _marketingManager;
+    private readonly bool _ownsMarketingManager;
     private readonly object _harvestInitLock = new();
     private HarvestSidecarManager? _harvestManager;
+    private readonly bool _ownsHarvestManager;
     private readonly string? _legacyConfigPath;
+    private int _disposed;
 
     public SidecarDispatcher(
         SidecarDb db,
@@ -48,12 +55,67 @@ public sealed class SidecarDispatcher
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _hubClient = hubClient ?? throw new ArgumentNullException(nameof(hubClient));
         _exportManager = exportManager;
+        _ownsExportManager = exportManager is null;
         _legacyConfigPath = legacyConfigPath;
         _videoManager = videoManager;
+        _ownsVideoManager = videoManager is null;
         _ordersManager = ordersManager;
+        _ownsOrdersManager = ordersManager is null;
         _gsheetService = gsheetService;
         _marketingManager = marketingManager;
+        _ownsMarketingManager = marketingManager is null;
         _harvestManager = harvestManager;
+        _ownsHarvestManager = harvestManager is null;
+    }
+
+    private static string ResolveSidecarVersion()
+    {
+        var asm = typeof(SidecarDispatcher).Assembly;
+        var info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(info))
+        {
+            var plusIdx = info.IndexOf('+');
+            var clean = (plusIdx >= 0 ? info[..plusIdx] : info).Trim();
+            if (clean.Length > 0)
+            {
+                return clean;
+            }
+        }
+
+        return asm.GetName().Version?.ToString(3) ?? "1.1.1";
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        if (_ownsVideoManager && _videoManager is not null)
+        {
+            _videoManager.Dispose();
+        }
+
+        if (_ownsOrdersManager && _ordersManager is not null)
+        {
+            _ordersManager.Dispose();
+        }
+
+        if (_ownsMarketingManager && _marketingManager is not null)
+        {
+            _marketingManager.Dispose();
+        }
+
+        if (_ownsExportManager && _exportManager is not null)
+        {
+            await _exportManager.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (_ownsHarvestManager && _harvestManager is not null)
+        {
+            await _harvestManager.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     private ProductManExportManager ExportManager
@@ -333,6 +395,7 @@ public sealed class SidecarDispatcher
             "mkt.listShopResultsByDay" => HandleMktListShopResultsByDay(paramsEl),
             "mkt.resetProgress" => HandleMktResetProgress(paramsEl),
             "mkt.checkDueSchedules" => HandleMktCheckDueSchedules(paramsEl),
+            "mkt.claimAutoAttempt" => HandleMktClaimAutoAttempt(paramsEl),
             "mkt.syncHubProfiles" => await MarketingManager.SyncHubProfilesAsync(ct).ConfigureAwait(false),
             "harvest.getSettings" => HarvestManager.GetSettings(),
             "harvest.saveSettings" => HandleHarvestSaveSettings(paramsEl),
@@ -1639,6 +1702,12 @@ public sealed class SidecarDispatcher
             ? (p.Deserialize<MktCheckDueSchedulesRequest>(SidecarJson.Options) ?? new MktCheckDueSchedulesRequest())
             : new MktCheckDueSchedulesRequest();
         return MarketingManager.CheckDueSchedules(input);
+    }
+
+    private object HandleMktClaimAutoAttempt(JsonElement? paramsEl)
+    {
+        var input = DeserializeRequiredParams<MktClaimAutoAttemptRequest>(paramsEl, "mkt.claimAutoAttempt");
+        return MarketingManager.ClaimAutoAttempt(input);
     }
 
     private object HandleHarvestSaveSettings(JsonElement? paramsEl)

@@ -24,6 +24,7 @@ interface HarvestRunSubTabProps {
   stats: HarvestStatsDto;
   loadingStats: boolean;
   runStatus: HarvestRunStatusDto;
+  isSlotBusy?: boolean;
   logs: FlowLogEntry[];
   onPickWorkbook: () => Promise<void>;
   onScanWorkbook: (workbookPathOverride?: string) => Promise<void>;
@@ -73,6 +74,7 @@ export function HarvestRunSubTab({
   stats,
   loadingStats,
   runStatus,
+  isSlotBusy = false,
   logs,
   onPickWorkbook,
   onScanWorkbook,
@@ -100,13 +102,13 @@ export function HarvestRunSubTab({
   const [accountSelectionMode, setAccountSelectionMode] = useState<'all' | 'subset'>('all');
   const [selectedAccountIds, setSelectedAccountIds] = useState<Set<number>>(() => new Set());
 
+  const [starting, setStarting] = useState(false);
   const [busyAction, setBusyAction] = useState<
     | 'pick'
     | 'scan'
     | 'batch'
     | 'row'
     | 'toggle'
-    | 'start'
     | 'stop'
     | 'switchAcc'
     | 'retry'
@@ -115,6 +117,12 @@ export function HarvestRunSubTab({
     | 'requeue'
     | null
   >(null);
+
+  useEffect(() => {
+    if (runStatus.running) {
+      setStarting(false);
+    }
+  }, [runStatus.running]);
 
   const [logOpen, setLogOpen] = useState(true);
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
@@ -413,7 +421,7 @@ export function HarvestRunSubTab({
     const parsedParallel = parseStrictIntHv(parallelDraft);
     const parallelCount = Math.max(1, Math.min(5, parsedParallel ?? settings.parallelCount ?? 1));
     setParallelDraft(String(parallelCount));
-    setBusyAction('start');
+    setStarting(true);
     try {
       if (parallelCount !== (settings.parallelCount ?? 1)) {
         await onSaveSettings(
@@ -429,7 +437,7 @@ export function HarvestRunSubTab({
         parallelCount
       });
     } finally {
-      setBusyAction(null);
+      setStarting(false);
     }
   };
 
@@ -884,7 +892,7 @@ export function HarvestRunSubTab({
               max={5}
               step={1}
               className="input hv-cell-num"
-              disabled={runStatus.running}
+              disabled={isSlotBusy || runStatus.running || starting}
               value={parallelDraft}
               onChange={(e) => setParallelDraft(e.target.value)}
             />
@@ -894,7 +902,9 @@ export function HarvestRunSubTab({
             className="btn btn-xs btn-shopee"
             disabled={
               !sidecarConnected ||
+              isSlotBusy ||
               runStatus.running ||
+              starting ||
               busyAction !== null ||
               effectiveAccountCount === 0 ||
               checkedSheetKeys.length === 0 ||
@@ -902,7 +912,7 @@ export function HarvestRunSubTab({
             }
             onClick={() => void handleStart()}
           >
-            {busyAction === 'start' ? 'Đang khởi chạy...' : 'Bắt đầu cào'}
+            {starting ? 'Đang khởi chạy...' : 'Bắt đầu cào'}
           </button>
           <button
             type="button"
@@ -917,7 +927,9 @@ export function HarvestRunSubTab({
             className="btn btn-xs"
             disabled={
               !sidecarConnected ||
+              isSlotBusy ||
               runStatus.running ||
+              starting ||
               busyAction !== null ||
               !effectiveWorkbookPath
             }
@@ -930,7 +942,9 @@ export function HarvestRunSubTab({
             className="btn btn-xs btn-danger"
             disabled={
               !sidecarConnected ||
+              isSlotBusy ||
               runStatus.running ||
+              starting ||
               busyAction !== null ||
               checkedSheetKeys.length === 0 ||
               !effectiveWorkbookPath

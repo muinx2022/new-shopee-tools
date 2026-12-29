@@ -96,7 +96,7 @@ public sealed record BatchClearResult(int Deleted, int SharedKept, int SizeChart
 /// <para>Đồng thời theo khuôn <c>HarvestOutbox</c>: WAL + <c>busy_timeout</c>, ghi trong process qua một cổng tuần tự,
 /// BUSY/LOCKED thử lại tới <see cref="BusyBudget"/>. Mốc thời gian lưu dạng Unix ms.</para>
 /// </summary>
-public sealed class UploadStore
+public sealed class UploadStore : IDisposable
 {
     /// <summary>Phiên bản schema (<c>PRAGMA user_version</c>). DB có version LỚN hơn → mở là ném (bản app cũ không ghi bừa).
     /// v1: <c>image_prep</c> + <c>image_ref</c>. Cột <c>content_type</c> / <c>source_path</c>, trạng thái <c>hosted</c> / <c>deleting</c> thêm thẳng
@@ -131,6 +131,7 @@ public sealed class UploadStore
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly object _initLock = new();
     private bool _initialized;
+    private int _disposed;
 
     public TimeSpan BusyBudget { get; }
 
@@ -1381,4 +1382,12 @@ public sealed class UploadStore
     }
 
     private long NowMs() => _clock().ToUnixTimeMilliseconds();
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _writeGate.Dispose();
+        }
+    }
 }

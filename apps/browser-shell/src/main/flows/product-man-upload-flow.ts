@@ -30,7 +30,8 @@ import type { TabManager } from '../tab-manager';
 import { classifyShopeeTabAlert } from '../shopee-url-classifier';
 import { ensureTrustedDebugger, trustedClick } from '../trusted-input';
 import { createWebContentsDraftIo, runDraftUiWithReloadLoop } from './product-man-draft-flow';
-import { syncShopProductsReadOnly } from './seller-sync-runner';
+import { closeOrReturnShopTab } from './flow-common';
+import { readShopInfoOnly, syncShopProductsReadOnly } from './seller-sync-runner';
 import { getSellerReturnUrl } from './subaccount-entry-flow';
 
 export const URL_TAI_BAN_MAU = 'https://banhang.shopee.vn/portal/product-mass/import/download';
@@ -370,6 +371,11 @@ export interface AutoUploadPipelineIo {
     needsHuman?: boolean;
     message: string;
   }>;
+  readShopId?: (ctx: {
+    target: PmAutoUploadShopTargetInput;
+    tabId: string;
+    signal?: AbortSignal;
+  }) => Promise<number | null>;
   closeOrReturnShop: (ctx: {
     target: PmAutoUploadShopTargetInput;
     tabId: string;
@@ -615,11 +621,14 @@ export async function executeAutoUploadPipeline(
 
       const tabId = opened.tabId;
       const sameTab = opened.sameTab === true;
-      const verifiedShopeeShopId = opened.shopId ?? null;
+      let verifiedShopeeShopId = opened.shopId ?? null;
       let keepForHuman = false;
       let shouldRestAfterShop = false;
 
       try {
+        if (verifiedShopeeShopId === null && io.readShopId) {
+          verifiedShopeeShopId = await io.readShopId({ target, tabId, signal }).catch(() => null);
+        }
         // Step 1/4: Tải bản mẫu nâng cao
         shopProg.stepLabel = '1/4 Tải bản mẫu';
         status.phaseText = `[${i + 1}/${resolvedTargets.length}] ${target.label}: 1/4 Đang tải bản mẫu "${categoryName}"...`;
@@ -775,7 +784,7 @@ export async function executeAutoUploadPipeline(
           onLog?.('warn', 'auto-upload', `[${target.label}] ${upRes.message}`);
           return finish(false, upRes.message, { needsHuman: true });
         }
-        if (!upRes.ok) {
+        if (!upRes.ok && upRes.uploadedFiles <= 0) {
           shopProg.status = 'failed';
           shopProg.stepLabel = 'Lỗi (3/4)';
           shopProg.summary = upRes.message;
@@ -785,19 +794,27 @@ export async function executeAutoUploadPipeline(
           continue;
         }
 
-        try {
-          await sidecar.markExported(target.discoveredShopId, true);
-        } catch (err) {
+        if (upRes.ok) {
+          try {
+            await sidecar.markExported(target.discoveredShopId, true);
+          } catch (err) {
+            onLog?.(
+              'warn',
+              'auto-upload',
+              `[${target.label}] Không đánh dấu được "Đã export xlsx": ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        } else {
           onLog?.(
             'warn',
             'auto-upload',
-            `[${target.label}] Không đánh dấu được "Đã export xlsx": ${err instanceof Error ? err.message : String(err)}`
+            `[${target.label}] Upload lỗi một phần nhưng đã lên ${upRes.uploadedFiles} file: ${upRes.message} — vẫn chạy bước 4 cho phần đã lên.`
           );
         }
 
         shouldRestAfterShop = true;
         const summaryParts: string[] = [upRes.message];
-        let step4Ok = true;
+        let step4Ok = upRes.ok;
 
         // Step 4/4: Hiển thị bản nháp và/hoặc đồng bộ lại SP
         if (input.publishDraftsAfterUpload) {
@@ -903,9 +920,15 @@ export async function executeAutoUploadPipeline(
           onLog?.('success', 'auto-upload', `[${target.label}] Hoàn tất: ${shopProg.summary}`);
         } else {
           shopProg.status = 'failed';
-          shopProg.stepLabel = 'Lỗi (4/4)';
+          shopProg.stepLabel = !upRes.ok ? 'Lỗi (3/4, một phần)' : 'Lỗi (4/4)';
           status.failedShops++;
-          onLog?.('warn', 'auto-upload', `[${target.label}] Hoàn tất có lỗi bước 4: ${shopProg.summary}`);
+          onLog?.(
+            'warn',
+            'auto-upload',
+            !upRes.ok
+              ? `[${target.label}] Upload lỗi một phần sau khi chạy bước 4: ${shopProg.summary}`
+              : `[${target.label}] Hoàn tất có lỗi bước 4: ${shopProg.summary}`
+          );
         }
         emit();
       } finally {
@@ -2532,18 +2555,26 @@ export async function runAutoUploadMultiShop(
             message: res.message
           };
         },
+        readShopId: async ({ tabId, signal: s }) => {
+          const wc = tabManager.getWebContents(tabId);
+          if (!wc || wc.isDestroyed()) return null;
+          const info = await readShopInfoOnly(wc, sessionManager, profile.partitionKey, {
+            signal: s,
+            onLog,
+            logPrefix: `[${profile.name}] `
+          });
+          return info.ok && info.shopId ? info.shopId : null;
+        },
         closeOrReturnShop: async ({ tabId, sameTab, keepForHuman, signal: s }) => {
-          const tab = tabManager.getTab(tabId);
-          if (!tab || keepForHuman || tab.state.attentionRequired) return;
-          if (sameTab) {
-            const wc = tabManager.getWebContents(tabId);
-            if (wc && !wc.isDestroyed() && !s?.aborted) {
-              await wc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
-              await tabManager.waitForTabFinishLoad(tabId, 20_000, s).catch(() => undefined);
-            }
-          } else if (tab.state.role !== 'picker') {
-            tabManager.closeTab(tabId);
-          }
+          await closeOrReturnShopTab({
+            tabManager,
+            profile,
+            tabId,
+            sameTab,
+            keepForHuman,
+            signal: s,
+            returnUrl: getSellerReturnUrl(profile.loginType)
+          });
         }
       }
     });

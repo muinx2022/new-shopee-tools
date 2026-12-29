@@ -36,9 +36,11 @@ interface AccountInfoPanelProps {
   isCreating: boolean;
   focusNonce: number;
   sessionRefreshNonce: number;
+  ordersConfigVersion?: number;
   sidecarConnected: boolean;
   isProfileBusy: boolean;
   isLaneBusy: boolean;
+  laneBusyMap?: Record<ProfileLane, boolean>;
   isMarketingRunBlocked: boolean;
   tabs: TabStateDto[];
   logs: FlowLogEntry[];
@@ -132,9 +134,11 @@ export function AccountInfoPanel({
   isCreating,
   focusNonce,
   sessionRefreshNonce,
+  ordersConfigVersion,
   sidecarConnected,
   isProfileBusy,
   isLaneBusy,
+  laneBusyMap,
   isMarketingRunBlocked,
   tabs,
   logs,
@@ -162,6 +166,8 @@ export function AccountInfoPanel({
   const mktDayReqRef = useRef(0);
   const mktCfgReqRef = useRef(0);
   const alertsReqRef = useRef(0);
+  const selfOrdersBumpRef = useRef(false);
+  const prevOrdersConfigVersionRef = useRef(ordersConfigVersion ?? 0);
 
   const [subTab, setSubTab] = useState<AccountSubTab>('info');
   const [notice, setNotice] = useState<{ level: 'ok' | 'warn'; text: string } | null>(null);
@@ -245,6 +251,8 @@ export function AccountInfoPanel({
   const syncedProfileUpdatedAtRef = useRef<{ id: number; updatedAt: string } | null>(null);
   const profileDirtyRef = useRef(false);
   profileDirtyRef.current = profileDirty;
+  const ordersDirtyRef = useRef(false);
+  ordersDirtyRef.current = ordersDirty;
 
   useEffect(() => {
     return () => {
@@ -313,6 +321,14 @@ export function AccountInfoPanel({
   // Reset per-account view state when switching selectedProfile
   useEffect(() => {
     viewEpochRef.current += 1;
+    sessionReqRef.current += 1;
+    ordersSettingsReqRef.current += 1;
+    shopsReqRef.current += 1;
+    preparedReqRef.current += 1;
+    mktDayReqRef.current += 1;
+    mktCfgReqRef.current += 1;
+    alertsReqRef.current += 1;
+
     setNotice(null);
     setShowEditPassword(false);
     setShowEditVerifyEmailPassword(false);
@@ -328,19 +344,23 @@ export function AccountInfoPanel({
     setDismissingAlertLogin(null);
     setDeletingShopId(null);
     setMktSummary(null);
+    setOrdersDirty(false);
+    setEditProvinceUnconfigured(false);
+    setEditPickupProvince(DEFAULT_PICKUP_PROVINCE);
+    setEditInvoiceDir('');
+    setEditAutoPrepare(false);
+    setEditAutoRedownload(true);
+    setSessionInfo(null);
+    setShops([]);
+    setPreparedData(null);
+    setMktDayRows([]);
+    setPickupAlerts([]);
 
     if (selectedProfile) {
       populateProfileDraft(selectedProfile);
     } else {
       syncedProfileUpdatedAtRef.current = null;
       setProfileDirty(false);
-      setOrdersDirty(false);
-      setEditProvinceUnconfigured(false);
-      setSessionInfo(null);
-      setShops([]);
-      setPreparedData(null);
-      setMktDayRows([]);
-      setPickupAlerts([]);
     }
   }, [selectedProfile?.id, populateProfileDraft]);
 
@@ -397,7 +417,7 @@ export function AccountInfoPanel({
         } else {
           setEditPickupProvince(DEFAULT_PICKUP_PROVINCE);
           setEditProvinceUnconfigured(true);
-          setOrdersDirty(true);
+          setOrdersDirty(false);
         }
         setEditInvoiceDir(s.invoiceDir ?? '');
         setEditAutoPrepare(Boolean(s.autoPrepare));
@@ -523,6 +543,18 @@ export function AccountInfoPanel({
     if (!selectedProfile || !sidecarConnected) return;
     void loadShopsData(selectedProfile.id, viewingDayKey);
   }, [selectedProfile?.id, viewingDayKey, sidecarConnected, loadShopsData]);
+
+  // Refresh clean orders settings draft when external saves bump ordersConfigVersion
+  useEffect(() => {
+    const isSelfBump = selfOrdersBumpRef.current;
+    selfOrdersBumpRef.current = false;
+    const currentVer = ordersConfigVersion ?? 0;
+    if (currentVer === prevOrdersConfigVersionRef.current) return;
+    prevOrdersConfigVersionRef.current = currentVer;
+    if (!sidecarConnected || !selectedProfile || !currentVer) return;
+    if (isSelfBump || ordersDirtyRef.current) return;
+    void loadOrdersSettings(selectedProfile.id);
+  }, [ordersConfigVersion, sidecarConnected, selectedProfile?.id, loadOrdersSettings]);
 
   // Listen for shopsChanged events to refresh Shops sub-tab & pinned summary
   useEffect(() => {
@@ -750,6 +782,7 @@ export function AccountInfoPanel({
         if (!ordRes.saved) {
           ordersWarning = 'Không lưu được cấu hình địa chỉ lấy hàng / phiếu PDF.';
         } else {
+          selfOrdersBumpRef.current = true;
           onAccountSettingsChanged('orders');
         }
       }
@@ -1655,7 +1688,7 @@ export function AccountInfoPanel({
                       <button
                         type="button"
                         className="btn btn-xs btn-shopee"
-                        disabled={!sidecarConnected || isLaneBusy}
+                        disabled={!sidecarConnected || Boolean(laneBusyMap ? laneBusyMap[lane] : isLaneBusy)}
                         onClick={() => handleOpenBrowser(lane)}
                       >
                         Mở
@@ -2002,7 +2035,7 @@ export function AccountInfoPanel({
                 <button
                   type="button"
                   className="btn btn-xs btn-primary"
-                  disabled={!sidecarConnected || isLaneBusy || readingShops}
+                  disabled={!sidecarConnected || Boolean(laneBusyMap ? laneBusyMap.xem : isLaneBusy) || readingShops}
                   onClick={() => void handleReadShopList()}
                 >
                   {readingShops ? 'Đang đọc…' : 'Đọc DS Shop'}
@@ -2241,7 +2274,7 @@ export function AccountInfoPanel({
                                 className="btn btn-xs"
                                 disabled={
                                   !sidecarConnected ||
-                                  isLaneBusy ||
+                                  Boolean(laneBusyMap ? laneBusyMap.xem : isLaneBusy) ||
                                   row.discoveredShopId === null
                                 }
                                 title={
@@ -2303,7 +2336,7 @@ export function AccountInfoPanel({
             sidecarConnected={sidecarConnected}
             isProfileBusyAnyModule={isProfileBusy}
             isMarketingRunBlocked={isMarketingRunBlocked}
-            isLaneBusy={isLaneBusy}
+            isLaneBusy={Boolean(laneBusyMap ? laneBusyMap.marketing : isLaneBusy)}
             onClose={() => setSubTab('info')}
             onProfileSaved={onProfileSaved}
             onProfileDeleted={onProfileDeleted}

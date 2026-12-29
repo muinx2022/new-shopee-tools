@@ -183,7 +183,12 @@ describe('harvest-buyer-auth helpers', () => {
     expect(runtime.loginType).toBe('direct');
     expect(runtime.partitionKey).toBe('persist:harvest-buyer-42');
     expect(runtime.proxyUrl).toBe('http://1.2.3.4:8080');
-    expect(sanitizeCheckPartitionKey('My.User@01!')).toBe('persist:harvest-check-my_user_01');
+    const pk1 = sanitizeCheckPartitionKey('My.User@01!');
+    expect(pk1).toMatch(/^persist:harvest-check-my_user_01-[0-9a-f]{10}$/);
+    expect(pk1).toBe(sanitizeCheckPartitionKey('  my.user@01!  '));
+    // Distinct non-Latin / Vietnamese usernames must not collide
+    expect(sanitizeCheckPartitionKey('nguyễn')).not.toBe(sanitizeCheckPartitionKey('trần'));
+    expect(sanitizeCheckPartitionKey('用户甲')).not.toBe(sanitizeCheckPartitionKey('用户乙'));
   });
 
   it('classifyLoginPageState checks chrome-error, /verify/traffic before /verify, wrong creds, locked, and manual', () => {
@@ -783,15 +788,16 @@ describe('runHarvestCheckAccountFlow', () => {
     expect(res.wrongPasswordCount).toBe(1);
     expect(res.needsManualCount).toBe(1);
     expect(res.remainingAccountsText).toBe('acc_cap|pw3');
-    expect(okRecords).toEqual([
-      { username: 'acc_ok', partitionKey: 'persist:harvest-check-acc_ok' }
-    ]);
+    const okPk = sanitizeCheckPartitionKey('acc_ok');
+    const badPk = sanitizeCheckPartitionKey('acc_bad');
+    const capPk = sanitizeCheckPartitionKey('acc_cap');
+    expect(okRecords).toEqual([{ username: 'acc_ok', partitionKey: okPk }]);
     expect(sleeps).toContain(1200);
     expect(maxActiveWorkers).toBe(2);
-    expect(clearedPartitions).toContain('persist:harvest-check-acc_bad');
-    expect(clearedPartitions).toContain('persist:harvest-check-acc_cap');
+    expect(clearedPartitions).toContain(badPk);
+    expect(clearedPartitions).toContain(capPk);
     // acc_ok cleared once BEFORE check, NOT after check (cookie preserved for promotion!)
-    expect(clearedPartitions.filter((p) => p === 'persist:harvest-check-acc_ok')).toHaveLength(1);
+    expect(clearedPartitions.filter((p) => p === okPk)).toHaveLength(1);
     expect(savedSettings[savedSettings.length - 1].accountsText).toBe('acc_cap|pw3');
   });
 
