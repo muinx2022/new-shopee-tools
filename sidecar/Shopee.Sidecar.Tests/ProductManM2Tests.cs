@@ -67,6 +67,48 @@ public sealed class ProductManM2Tests : IDisposable
     }
 
     [Fact]
+    public void BulkExportSheetMatcher_MatchesAcrossUnicodeNfcAndNfd()
+    {
+        const string nfc = "Thời Trang Nữ";
+        var nfd = nfc.Normalize(NormalizationForm.FormD);
+        Assert.NotEqual(nfc, nfd);
+
+        Assert.Equal(nfc, BulkExportSheetMatcher.Normalize($"  {nfd}  "));
+        Assert.Equal(nfd, BulkExportSheetMatcher.MatchSheet([nfd], nfc));
+        Assert.Equal(nfc, BulkExportSheetMatcher.MatchSheet([nfc], nfd));
+    }
+
+    [Fact]
+    public void HarvestWorkbookReader_ResolveWorkbookPath_StripsQuotesAndMatchesUnicodeNormalization()
+    {
+        var subDir = Path.Combine(_tempDir, $"unicode-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(subDir);
+        try
+        {
+            var nfcName = "Báo Cáo Sản Phẩm.xlsx";
+            var nfdName = nfcName.Normalize(NormalizationForm.FormD);
+            var actualPath = Path.Combine(subDir, nfdName);
+            CreateSourceWorkbook(actualPath, "Shop NFC", []);
+
+            var nfcQueryPath = Path.Combine(subDir, nfcName);
+            Assert.Equal(actualPath, HarvestWorkbookReader.ResolveWorkbookPath($"  \"{nfcQueryPath}\"  "));
+            Assert.Equal(actualPath, HarvestWorkbookReader.ResolveWorkbookPath($"  '{actualPath}'  "));
+            Assert.Equal(["Shop NFC"], HarvestWorkbookReader.ListSheetNames($"\"{nfcQueryPath}\""));
+
+            var unmatched = $"  \"{Path.Combine(subDir, "khong-ton-tai.xlsx")}\"  ";
+            Assert.Equal(Path.Combine(subDir, "khong-ton-tai.xlsx"), HarvestWorkbookReader.ResolveWorkbookPath(unmatched));
+            Assert.Equal(string.Empty, HarvestWorkbookReader.ResolveWorkbookPath("   "));
+        }
+        finally
+        {
+            if (Directory.Exists(subDir))
+            {
+                Directory.Delete(subDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public async Task HarvestWorkbookReader_And_ExportSourceReader_HandleDuplicateLinksWithSkuSuffixes()
     {
         var workbookPath = Path.Combine(_tempDir, "source.xlsx");

@@ -30,7 +30,6 @@ interface MarketingConfigSubTabProps {
   runStatus: MktRunStatusDto;
   onSelectProfile: (profileId: number) => void;
   onSaveConfig: (input: MktSaveConfigInput) => Promise<MktConfigDto | null>;
-  onClaimOwner: (profileId: number) => Promise<MktConfigDto | null>;
   onResetProgress: (input: MktResetProgressInput, label: string) => Promise<boolean>;
   onRunSingleProgram: (
     profileId: number,
@@ -57,7 +56,6 @@ export function MarketingConfigSubTab({
   runStatus,
   onSelectProfile,
   onSaveConfig,
-  onClaimOwner,
   onResetProgress,
   onRunSingleProgram
 }: MarketingConfigSubTabProps): React.ReactElement {
@@ -116,8 +114,6 @@ export function MarketingConfigSubTab({
   );
   const comboPreview = useMemo(() => formatComboNamePreview(previewDate), [previewDate]);
 
-  const ownerMachine = (activeProfile?.config.ownerMachine ?? '').trim();
-
   const handleSave = async () => {
     if (!activeProfile || !draft) return;
     const errs = validateMktConfigDraft(draft);
@@ -134,33 +130,6 @@ export function MarketingConfigSubTab({
         setDraft(configDtoToDraft(saved));
         setDirty(false);
         setLocalNotice({ level: 'ok', text: `Đã lưu cấu hình cho "${activeProfile.name}".` });
-      }
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleClaimOwner = async () => {
-    if (!activeProfile) return;
-    if (
-      dirty &&
-      !window.confirm(
-        'Bạn có thay đổi chưa lưu. Nhận máy chủ trì sẽ dùng cấu hình đã lưu hiện tại — tiếp tục?'
-      )
-    ) {
-      return;
-    }
-    setBusyAction('claim');
-    setLocalNotice(null);
-    try {
-      const saved = await onClaimOwner(activeProfile.profileId);
-      if (saved) {
-        setLocalNotice({
-          level: 'ok',
-          text: saved.ownerMachine
-            ? `Đã nhận máy chủ trì: ${saved.ownerMachine}`
-            : 'Đã gửi yêu cầu nhận máy chủ trì (chưa có Machine Code trong Hub).'
-        });
       }
     } finally {
       setBusyAction(null);
@@ -251,22 +220,6 @@ export function MarketingConfigSubTab({
                 </option>
               ))}
             </select>
-          </div>
-          <div className="mkt-owner-box">
-            <span className="field-label">Máy chủ trì</span>
-            <div className="row-wrap" style={{ alignItems: 'center' }}>
-              <span className={`mkt-owner-badge ${ownerMachine ? 'has-owner' : 'no-owner'}`}>
-                {ownerMachine || 'Chưa có máy chủ trì'}
-              </span>
-              <button
-                type="button"
-                className="btn btn-xs"
-                disabled={!sidecarConnected || !activeProfile || busyAction !== null}
-                onClick={() => void handleClaimOwner()}
-              >
-                {busyAction === 'claim' ? 'Đang nhận...' : 'Nhận máy chủ trì'}
-              </button>
-            </div>
           </div>
         </div>
         {activeProfile && (

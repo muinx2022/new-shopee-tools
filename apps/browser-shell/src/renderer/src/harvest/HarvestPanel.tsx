@@ -1,12 +1,21 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { HarvestAccountsSubTab } from './HarvestAccountsSubTab';
+import { HarvestCheckAccountSubTab } from './HarvestCheckAccountSubTab';
 import { HarvestRunSubTab } from './HarvestRunSubTab';
 import { HarvestSettingsSubTab } from './HarvestSettingsSubTab';
 import {
+  DEFAULT_HARVEST_CHECK_SETTINGS,
   DEFAULT_HARVEST_SETTINGS,
+  EMPTY_HARVEST_ACCOUNTS_BUNDLE,
   EMPTY_HARVEST_STATS,
+  IDLE_HARVEST_CHECK_STATUS,
   IDLE_HARVEST_RUN_STATUS,
-  type BrowserProfileDto,
   type FlowLogEntry,
+  type HarvestAccountsBundleDto,
+  type HarvestAccountSessionStatus,
+  type HarvestCheckOkRowDto,
+  type HarvestCheckRunStatusDto,
+  type HarvestCheckSettingsDto,
   type HarvestRunStatusDto,
   type HarvestSettingsDto,
   type HarvestSheetSummaryDto,
@@ -15,18 +24,18 @@ import {
 } from './types';
 
 interface HarvestPanelProps {
-  profiles: BrowserProfileDto[];
   sidecarConnected: boolean;
   onError: (msg: string | null) => void;
 }
 
 const SUB_TABS: Array<{ id: HarvestSubTabKey; label: string }> = [
   { id: 'run', label: 'Chạy cào dữ liệu' },
+  { id: 'accounts', label: 'Tài khoản & KiotProxy' },
+  { id: 'check', label: 'Check Acc' },
   { id: 'settings', label: 'Cài đặt Harvest' }
 ];
 
 export function HarvestPanel({
-  profiles,
   sidecarConnected,
   onError
 }: HarvestPanelProps): React.ReactElement {
@@ -46,13 +55,31 @@ export function HarvestPanel({
   const [stats, setStats] = useState<HarvestStatsDto>(EMPTY_HARVEST_STATS);
   const [loadingStats, setLoadingStats] = useState(false);
 
+  const [accountsBundle, setAccountsBundle] = useState<HarvestAccountsBundleDto>(
+    EMPTY_HARVEST_ACCOUNTS_BUNDLE
+  );
+  const [sessionStatuses, setSessionStatuses] = useState<
+    Record<number, HarvestAccountSessionStatus>
+  >({});
+
+  const [checkSettings, setCheckSettings] = useState<HarvestCheckSettingsDto>(
+    DEFAULT_HARVEST_CHECK_SETTINGS
+  );
+  const [checkOkRows, setCheckOkRows] = useState<HarvestCheckOkRowDto[]>([]);
+  const [checkStatus, setCheckStatus] = useState<HarvestCheckRunStatusDto>(
+    IDLE_HARVEST_CHECK_STATUS
+  );
+  const [checkLogs, setCheckLogs] = useState<FlowLogEntry[]>([]);
+
   const [runStatus, setRunStatus] = useState<HarvestRunStatusDto>(IDLE_HARVEST_RUN_STATUS);
   const [logs, setLogs] = useState<FlowLogEntry[]>([]);
   const [notice, setNotice] = useState<{ level: 'ok' | 'warn' | 'info'; text: string } | null>(null);
 
   const settingsRef = useRef<HarvestSettingsDto>(settings);
   const prevRunningRef = useRef(false);
+  const prevCheckRunningRef = useRef(false);
   const prevCountersRef = useRef('');
+  const prevAccountFlagsRef = useRef('');
   const scanReqRef = useRef(0);
 
   useEffect(() => {
@@ -61,6 +88,9 @@ export function HarvestPanel({
 
   const selectSubTab = useCallback((tab: HarvestSubTabKey) => {
     setActiveSubTab(tab);
+    if (tab === 'accounts') {
+      void reloadAccountsBundle(false);
+    }
     setVisitedSubTabs((prev) => {
       if (prev.has(tab)) return prev;
       const next = new Set(prev);
@@ -68,6 +98,59 @@ export function HarvestPanel({
       return next;
     });
   }, []);
+
+  const showNotice = useCallback((level: 'ok' | 'warn' | 'info', text: string) => {
+    setNotice({ level, text });
+  }, []);
+
+  const refreshSessions = useCallback(
+    async (ids?: number[]) => {
+      try {
+        const statuses = await api.harvest.getAccountSessionStatuses(ids);
+        setSessionStatuses(statuses);
+      } catch {
+        // ignore transient errors
+      }
+    },
+    [api]
+  );
+
+  const reloadAccountsBundle = useCallback(
+    async (shouldRefreshSessions = true) => {
+      try {
+        const nextBundle = await api.harvest.getAccountsBundle();
+        setAccountsBundle(nextBundle);
+        if (shouldRefreshSessions) {
+          void refreshSessions(nextBundle.accounts.map((a) => a.id));
+        }
+      } catch (err) {
+        onError(
+          `Không tải được kho tài khoản Buyer: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    },
+    [api, onError, refreshSessions]
+  );
+
+  const reloadCheckOk = useCallback(async () => {
+    try {
+      const rows = await api.harvest.listCheckOkAccounts();
+      setCheckOkRows(rows);
+    } catch (err) {
+      onError(
+        `Không tải được danh sách TK OK: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }, [api, onError]);
+
+  const loadCheckSettings = useCallback(async () => {
+    try {
+      const cfg = await api.harvest.getCheckSettings();
+      setCheckSettings(cfg);
+    } catch {
+      // ignore startup race
+    }
+  }, [api]);
 
   const loadStats = useCallback(async () => {
     setLoadingStats(true);
@@ -129,6 +212,9 @@ export function HarvestPanel({
       onError(`Không tải được cài đặt Harvest: ${err instanceof Error ? err.message : String(err)}`);
     }
     void loadStats();
+    void reloadAccountsBundle(true);
+    void loadCheckSettings();
+    void reloadCheckOk();
     try {
       const st = await api.harvest.getRunStatus();
       setRunStatus(st);
@@ -136,7 +222,14 @@ export function HarvestPanel({
     } catch {
       // ignore startup race
     }
-  }, [api, loadStats, onError, scanWorkbook]);
+    try {
+      const chkSt = await api.harvest.getCheckAccountsStatus();
+      setCheckStatus(chkSt);
+      prevCheckRunningRef.current = chkSt.running;
+    } catch {
+      // ignore startup race
+    }
+  }, [api, loadCheckSettings, loadStats, onError, reloadAccountsBundle, reloadCheckOk, scanWorkbook]);
 
   useEffect(() => {
     if (!sidecarConnected) return;
@@ -151,15 +244,29 @@ export function HarvestPanel({
       const countersChanged = prevCountersRef.current !== counterToken;
       prevCountersRef.current = counterToken;
 
+      const accountFlagToken = [
+        ...(status.failedAccountIds ?? []),
+        '|',
+        ...(status.quarantinedAccountIds ?? []),
+        '|',
+        ...(status.loginRequiredProfileIds ?? [])
+      ].join(',');
+      const accountFlagsChanged = prevAccountFlagsRef.current !== accountFlagToken;
+      prevAccountFlagsRef.current = accountFlagToken;
+
       setRunStatus(status);
 
       if (wasRunning && !status.running) {
         void loadStats();
+        void reloadAccountsBundle(true);
         if (settingsRef.current.workbookPath.trim()) {
           void scanWorkbook(settingsRef.current.workbookPath, settingsRef.current.maxAgeDays);
         }
-      } else if (status.running && countersChanged) {
-        void loadStats();
+      } else if (status.running) {
+        if (countersChanged) void loadStats();
+        if (accountFlagsChanged) void reloadAccountsBundle(false);
+      } else if (accountFlagsChanged) {
+        void reloadAccountsBundle(false);
       }
     });
 
@@ -167,11 +274,27 @@ export function HarvestPanel({
       setLogs((prev) => [...prev.slice(-499), entry]);
     });
 
+    const offCheckStatus = api.events.onHarvestCheckStatusChanged((status) => {
+      const wasRunning = prevCheckRunningRef.current;
+      prevCheckRunningRef.current = status.running;
+      setCheckStatus(status);
+      if (wasRunning && !status.running) {
+        void reloadCheckOk();
+        void loadCheckSettings();
+      }
+    });
+
+    const offCheckLog = api.events.onHarvestCheckLog((entry) => {
+      setCheckLogs((prev) => [...prev.slice(-499), entry]);
+    });
+
     return () => {
       offStatus();
       offLog();
+      offCheckStatus();
+      offCheckLog();
     };
-  }, [api, loadStats, scanWorkbook]);
+  }, [api, loadCheckSettings, loadStats, reloadAccountsBundle, reloadCheckOk, scanWorkbook]);
 
   const handleSaveSettings = useCallback(
     async (
@@ -227,12 +350,31 @@ export function HarvestPanel({
     [api, onError]
   );
 
+  const handleSwitchErrorAccount = useCallback(
+    async (accountId: number, currentUrl?: string | null) => {
+      onError(null);
+      setNotice(null);
+      try {
+        const res = await api.harvest.switchErrorAccount({
+          accountId,
+          currentUrl: currentUrl ?? null
+        });
+        setNotice({ level: 'info', text: res.message });
+        await reloadAccountsBundle(false);
+      } catch (err) {
+        onError(`Đổi acc thất bại: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [api, onError, reloadAccountsBundle]
+  );
+
   const handleStartRun = useCallback(
     async (input: {
-      profileIds: number[];
+      accountIds?: number[] | null;
       sheetKeys: string[];
       workbookPath: string;
       maxAgeDays: number;
+      parallelCount?: number;
     }) => {
       onError(null);
       setNotice(null);
@@ -325,14 +467,32 @@ export function HarvestPanel({
     }
   }, [api, loadStats, onError]);
 
-  const handleOpenLogin = useCallback(
-    (profileId: number) => {
+  const handleOpenAccountBrowser = useCallback(
+    async (
+      accountId: number,
+      target: 'login' | 'captcha' | 'home' = 'login',
+      autoLogin = false
+    ) => {
       onError(null);
-      void api.browser.openUrl(profileId, 'https://shopee.vn/buyer/login').catch((err) => {
-        onError(`Mở trang đăng nhập thất bại: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      try {
+        const res = await api.harvest.openAccountBrowser({ accountId, target, autoLogin });
+        setNotice({ level: res.ok ? 'ok' : 'warn', text: res.message });
+        void refreshSessions([accountId]);
+      } catch (err) {
+        onError(
+          `Mở trình duyệt Buyer thất bại: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     },
-    [api, onError]
+    [api, onError, refreshSessions]
+  );
+
+  const handleSaveCheckSettings = useCallback(
+    async (next: HarvestCheckSettingsDto) => {
+      const saved = await api.harvest.saveCheckSettings(next);
+      setCheckSettings(saved);
+    },
+    [api]
   );
 
   return (
@@ -367,7 +527,7 @@ export function HarvestPanel({
         <div className={activeSubTab === 'run' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
           <HarvestRunSubTab
             sidecarConnected={sidecarConnected}
-            profiles={profiles}
+            accountsBundle={accountsBundle}
             settings={settings}
             sheets={sheets}
             hubWarning={hubWarning}
@@ -382,14 +542,53 @@ export function HarvestPanel({
             onSaveSettings={handleSaveSettings}
             onStartRun={handleStartRun}
             onStopRun={handleStopRun}
+            onSwitchErrorAccount={handleSwitchErrorAccount}
             onRetrySkipped={handleRetrySkipped}
             onResetSheets={handleResetSheets}
             onFlushOutbox={handleFlushOutbox}
             onRequeueFailed={handleRequeueFailed}
             onRefreshStats={loadStats}
-            onOpenLogin={handleOpenLogin}
+            onOpenAccountBrowser={handleOpenAccountBrowser}
+            onNavigateToAccounts={() => selectSubTab('accounts')}
             onClearLogs={() => setLogs([])}
             onError={onError}
+          />
+        </div>
+      )}
+
+      {visitedSubTabs.has('accounts') && (
+        <div className={activeSubTab === 'accounts' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
+          <HarvestAccountsSubTab
+            sidecarConnected={sidecarConnected}
+            bundle={accountsBundle}
+            sessionStatuses={sessionStatuses}
+            runStatus={runStatus}
+            onReloadBundle={reloadAccountsBundle}
+            onRefreshSessions={() => refreshSessions()}
+            onOpenAccountBrowser={handleOpenAccountBrowser}
+            onError={onError}
+            onNotice={showNotice}
+          />
+        </div>
+      )}
+
+      {visitedSubTabs.has('check') && (
+        <div className={activeSubTab === 'check' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
+          <HarvestCheckAccountSubTab
+            sidecarConnected={sidecarConnected}
+            poolRawText={accountsBundle.proxyPool.rawText}
+            poolRegion={accountsBundle.proxyPool.region}
+            poolProxyType={accountsBundle.proxyPool.proxyType}
+            checkSettings={checkSettings}
+            checkOkRows={checkOkRows}
+            checkStatus={checkStatus}
+            checkLogs={checkLogs}
+            onSaveCheckSettings={handleSaveCheckSettings}
+            onReloadCheckOk={reloadCheckOk}
+            onReloadAccountsBundle={reloadAccountsBundle}
+            onClearCheckLogs={() => setCheckLogs([])}
+            onError={onError}
+            onNotice={showNotice}
           />
         </div>
       )}
@@ -398,10 +597,11 @@ export function HarvestPanel({
         <div className={activeSubTab === 'settings' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
           <HarvestSettingsSubTab
             sidecarConnected={sidecarConnected}
-            profiles={profiles}
+            accountsBundle={accountsBundle}
             settings={settings}
             onSaveSettings={handleSaveSettings}
             onPickDirectory={handlePickDirectory}
+            onNavigateToAccounts={() => selectSubTab('accounts')}
           />
         </div>
       )}

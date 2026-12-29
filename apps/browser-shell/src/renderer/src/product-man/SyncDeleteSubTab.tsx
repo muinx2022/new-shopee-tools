@@ -16,8 +16,11 @@ import type {
   SellerShopSalesEvaluationDto,
   SyncLatestSnapshotResultDto
 } from '@new-shopee-tools/shared-contracts';
+import { resolveProfileScopedXemProgress } from '../flow-status-utils';
 import { analyzeSnapshotProducts } from '../product-man-utils';
 import {
+  buildProfileUnifiedShops,
+  findUnclaimedHubShops,
   formatPriceRange,
   formatShortDate,
   formatShortDateTime,
@@ -37,9 +40,7 @@ const PAGE_SIZE = 50;
 const MAX_DELETE_ITEMS = 1000;
 
 interface SyncDeleteSubTabProps {
-  profiles: BrowserProfileDto[];
   selectedProfile: BrowserProfileDto;
-  onSelectProfileId: (profileId: number | null) => void;
   shops: DiscoveredShopDto[];
   shopSearch: string;
   onShopSearchChange: (val: string) => void;
@@ -52,6 +53,8 @@ interface SyncDeleteSubTabProps {
   inspectedSnapshot: SyncLatestSnapshotResultDto | null;
   progress: FlowProgressState;
   onRefreshShops: (profileId: number) => Promise<void>;
+  onSelectProfileId?: (profileId: number | null) => void;
+  onProfilesMutated?: () => void | Promise<void>;
   onRunUiAction: (label: string, fn: () => Promise<unknown>) => Promise<void>;
   onError: (msg: string | null) => void;
 }
@@ -73,9 +76,7 @@ function deleteStatusBadge(status: DeleteRequestInfoDto['status']): {
 }
 
 export function SyncDeleteSubTab({
-  profiles,
   selectedProfile,
-  onSelectProfileId,
   shops,
   shopSearch,
   onShopSearchChange,
@@ -88,19 +89,27 @@ export function SyncDeleteSubTab({
   inspectedSnapshot,
   progress,
   onRefreshShops,
+  onSelectProfileId,
+  onProfilesMutated,
   onRunUiAction,
   onError
 }: SyncDeleteSubTabProps): React.ReactElement {
   const api = window.shopeeApp;
-  const xemOrProfileBusy =
-    progress.running || Boolean(progress.busyProfileIds?.includes(selectedProfile.id));
+  const xemBusyIds = progress.busyModuleProfiles?.xem ?? progress.busyProfileIds ?? [];
+  const xemOrProfileBusy = progress.running || xemBusyIds.includes(selectedProfile.id);
+  const displayProgress = useMemo(
+    () => resolveProfileScopedXemProgress(progress, selectedProfile.id),
+    [progress, selectedProfile.id]
+  );
 
   // Data source: Local SQLite snapshot vs Hub
   const [dataSource, setDataSource] = useState<PmDataSource>('local');
   const [hubShops, setHubShops] = useState<HubSellerShopInfoDto[]>([]);
+  const [allLocalShops, setAllLocalShops] = useState<DiscoveredShopDto[]>([]);
   const [hubBusy, setHubBusy] = useState(false);
   const [hubError, setHubError] = useState<string | null>(null);
   const [hubLoaded, setHubLoaded] = useState(false);
+  const [creatingDirectShopId, setCreatingDirectShopId] = useState<number | null>(null);
 
   const [ordersShops, setOrdersShops] = useState<OrdersShopDto[]>([]);
   const [ordersLoaded, setOrdersLoaded] = useState(false);
@@ -175,14 +184,16 @@ export function SyncDeleteSubTab({
     setHubBusy(true);
     setHubError(null);
     try {
-      const [hShops, oShops, pReqs] = await Promise.all([
+      const [hShops, oShops, pReqs, allLocal] = await Promise.all([
         api.productMan.listHubShops(),
         api.productMan.listOrdersShops(),
-        api.productMan.listPendingDeleteRequests()
+        api.productMan.listPendingDeleteRequests(),
+        api.shops.list().catch(() => [] as DiscoveredShopDto[])
       ]);
       setHubShops(hShops);
       setOrdersShops(oShops);
       setPendingRequests(pReqs);
+      setAllLocalShops(allLocal);
       setHubLoaded(true);
       setOrdersLoaded(true);
     } catch (err) {
@@ -200,15 +211,17 @@ export function SyncDeleteSubTab({
       setOrdersShops(list);
       setOrdersLoaded(true);
       if (!hubLoaded) {
-        const [hShops, pReqs] = await Promise.all([
+        const [hShops, pReqs, allLocal] = await Promise.all([
           api.productMan.listHubShops().catch(() => [] as HubSellerShopInfoDto[]),
-          api.productMan.listPendingDeleteRequests().catch(() => [] as DeleteRequestInfoDto[])
+          api.productMan.listPendingDeleteRequests().catch(() => [] as DeleteRequestInfoDto[]),
+          api.shops.list().catch(() => [] as DiscoveredShopDto[])
         ]);
         if (hShops.length > 0) {
           setHubShops(hShops);
           setHubLoaded(true);
         }
         setPendingRequests(pReqs);
+        setAllLocalShops(allLocal);
       }
     } catch (err) {
       setHubError(err instanceof Error ? err.message : String(err));
@@ -328,95 +341,74 @@ export function SyncDeleteSubTab({
     }
   }, [dataSource, hubLoaded, hubBusy, loadHubOverview]);
 
+  // Keep cross-profile local shop ownership fresh while Hub data is loaded
+  useEffect(() => {
+    if (!hubLoaded) return;
+    let active = true;
+    const offShops = api.events.onShopsChanged(() => {
+      void api.shops
+        .list()
+        .then((list) => {
+          if (active) setAllLocalShops(list);
+        })
+        .catch(() => undefined);
+    });
+    return () => {
+      active = false;
+      offShops();
+    };
+  }, [api, hubLoaded]);
+
+  const unclaimedHubShops = useMemo(
+    () => (dataSource === 'hub' && hubLoaded ? findUnclaimedHubShops(hubShops, allLocalShops) : []),
+    [dataSource, hubLoaded, hubShops, allLocalShops]
+  );
+
+  const handleCreateDirectProfileFromHubShop = async (shop: HubSellerShopInfoDto) => {
+    const shopName = (shop.name ?? '').trim() || `shop-${shop.shopId}`;
+    setCreatingDirectShopId(shop.shopId);
+    onError(null);
+    try {
+      const saved = await api.profiles.save({
+        id: null,
+        name: shopName,
+        lane: 'xem',
+        loginType: 'direct',
+        subaccountUser: null,
+        notes: 'Tạo từ shop Hub'
+      });
+      await onProfilesMutated?.();
+      onSelectProfileId?.(saved.id);
+    } catch (err) {
+      onError(
+        `Tạo acc Vào thẳng thất bại: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setCreatingDirectShopId(null);
+    }
+  };
+
   const hubByShopId = useMemo(
     () => new Map(hubShops.map((h) => [h.shopId, h])),
     [hubShops]
   );
-  const localByShopId = useMemo(() => {
-    const map = new Map<number, DiscoveredShopDto>();
-    for (const s of shops) {
-      if (s.shopId !== null) map.set(s.shopId, s);
-    }
-    return map;
-  }, [shops]);
   const pendingByShopId = useMemo(
     () => new Set(pendingRequests.filter((r) => r.status === 'pending').map((r) => r.shopId)),
     [pendingRequests]
   );
 
-  const unifiedShops = useMemo<UnifiedShopRow[]>(() => {
-    if (dataSource === 'local') {
-      return shops.map((s) => {
-        const h = s.shopId !== null ? hubByShopId.get(s.shopId) : undefined;
-        return {
-          key: `local:${s.id}`,
-          localId: s.id,
-          rowKey: s.rowKey,
-          shopId: s.shopId,
-          shopName: s.shopName,
-          shopLogin: s.shopLogin,
-          lastSyncAt: s.lastSyncAt,
-          liveCount: s.liveCount,
-          draftCount: s.draftCount,
-          violationCount: s.violationCount,
-          reviewingCount: s.reviewingCount,
-          goneCount: h?.goneCount ?? 0,
-          duplicateSkuCount: h?.duplicateSkuCount ?? 0,
-          ordersShopId: h?.ordersShopId ?? null,
-          hasPendingDelete: s.shopId !== null && pendingByShopId.has(s.shopId),
-          source: h ? 'both' : 'local'
-        };
-      });
-    }
-
-    const rows: UnifiedShopRow[] = [];
-    const seenShopIds = new Set<number>();
-    for (const h of hubShops) {
-      seenShopIds.add(h.shopId);
-      const local = localByShopId.get(h.shopId) ?? null;
-      const counts = h.counts ?? {};
-      rows.push({
-        key: `hub:${h.shopId}`,
-        localId: local?.id ?? null,
-        rowKey: local?.rowKey ?? null,
-        shopId: h.shopId,
-        shopName: h.name ?? local?.shopName ?? null,
-        shopLogin: local?.shopLogin ?? null,
-        lastSyncAt: h.lastSyncAt ?? local?.lastSyncAt ?? null,
-        liveCount: counts.live ?? 0,
-        draftCount: counts.draft ?? 0,
-        violationCount: counts.violation ?? 0,
-        reviewingCount: counts.reviewing ?? 0,
-        goneCount: h.goneCount ?? 0,
-        duplicateSkuCount: h.duplicateSkuCount ?? 0,
-        ordersShopId: h.ordersShopId ?? null,
-        hasPendingDelete: pendingByShopId.has(h.shopId),
-        source: local ? 'both' : 'hub'
-      });
-    }
-    for (const s of shops) {
-      if (s.shopId !== null && seenShopIds.has(s.shopId)) continue;
-      rows.push({
-        key: `local:${s.id}`,
-        localId: s.id,
-        rowKey: s.rowKey,
-        shopId: s.shopId,
-        shopName: s.shopName,
-        shopLogin: s.shopLogin,
-        lastSyncAt: s.lastSyncAt,
-        liveCount: s.liveCount,
-        draftCount: s.draftCount,
-        violationCount: s.violationCount,
-        reviewingCount: s.reviewingCount,
-        goneCount: 0,
-        duplicateSkuCount: 0,
-        ordersShopId: null,
-        hasPendingDelete: s.shopId !== null && pendingByShopId.has(s.shopId),
-        source: 'local'
-      });
-    }
-    return rows;
-  }, [dataSource, shops, hubShops, hubByShopId, localByShopId, pendingByShopId]);
+  const unifiedShops = useMemo<UnifiedShopRow[]>(
+    () =>
+      buildProfileUnifiedShops({
+        dataSource,
+        profileId: selectedProfile.id,
+        profileShops: shops,
+        hubShops,
+        pendingDeleteShopIds: pendingByShopId,
+        allLocalShops
+      }),
+    [dataSource, selectedProfile.id, shops, hubShops, pendingByShopId, allLocalShops]
+  );
 
   const totals = useMemo(() => {
     let live = 0;
@@ -712,6 +704,9 @@ export function SyncDeleteSubTab({
               syncAfter: syncAfterDraft
             });
       setLastDraftResult(res);
+      if (!res.ok) {
+        onError((res.summaryText || res.message).split('\n')[0] || res.message);
+      }
     } catch (err) {
       onError(
         `${action === 'publish' ? 'Hiển thị bản nháp' : 'Xoá bản nháp'}: ${
@@ -1028,7 +1023,7 @@ export function SyncDeleteSubTab({
 
   return (
     <>
-      {/* Header row with source toggle + compact acc switcher */}
+      {/* Header row with source toggle + active account open button */}
       <div className="row-wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <div className="pm-source-toggle" role="group" aria-label="Nguồn dữ liệu Product Man">
           <button
@@ -1046,18 +1041,40 @@ export function SyncDeleteSubTab({
             Dữ liệu Hub
           </button>
         </div>
-        <select
-          className="select pm-profile-select"
-          aria-label="Chọn acc"
-          value={selectedProfile.id}
-          onChange={(e) => onSelectProfileId(e.target.value ? Number(e.target.value) : null)}
-        >
-          {profiles.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name} ({p.shopCount} shop)
-            </option>
-          ))}
-        </select>
+        <div className="row-wrap" style={{ alignItems: 'center', gap: 6 }}>
+          <span className="badge badge-lane" title={`Tài khoản đang xem: ${selectedProfile.name}`}>
+            {selectedProfile.name}
+          </span>
+          {selectedProfile.loginType === 'direct' ? (
+            <button
+              type="button"
+              className="btn btn-xs btn-shopee"
+              title="Mở thẳng Kênh Người Bán (https://banhang.shopee.vn/)"
+              disabled={xemOrProfileBusy}
+              onClick={() =>
+                void onRunUiAction('Mở Kênh Bán Hàng', () =>
+                  api.browser.openPortalShop(selectedProfile.id)
+                )
+              }
+            >
+              Mở Kênh Bán Hàng
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-xs btn-shopee"
+              title="Mở Subaccount, vào thẳng danh sách shop (/portal/shop) và tự động đọc danh sách shop"
+              disabled={xemOrProfileBusy}
+              onClick={() =>
+                void onRunUiAction('Mở Subaccount', () =>
+                  api.browser.openSubaccount(selectedProfile.id)
+                )
+              }
+            >
+              Mở Subaccount
+            </button>
+          )}
+        </div>
       </div>
 
       {hubError && (
@@ -1066,6 +1083,41 @@ export function SyncDeleteSubTab({
           <button type="button" className="btn btn-xs btn-ghost" onClick={() => setHubError(null)}>
             ×
           </button>
+        </div>
+      )}
+
+      {unclaimedHubShops.length > 0 && (
+        <div
+          className="snapshot-box"
+          role="region"
+          aria-label="Shop Hub chưa gắn tài khoản trên máy này"
+        >
+          <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
+            Shop Hub chưa gắn tài khoản ({unclaimedHubShops.length})
+          </div>
+          <div className="row-wrap" style={{ gap: 6 }}>
+            {unclaimedHubShops.map((shop) => {
+              const label = (shop.name ?? '').trim() || `shop-${shop.shopId}`;
+              const isBusy = creatingDirectShopId === shop.shopId;
+              return (
+                <div
+                  key={shop.shopId}
+                  className="row"
+                  style={{ gap: 4, alignItems: 'center', fontSize: 11 }}
+                >
+                  <span>{label}</span>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={creatingDirectShopId !== null}
+                    onClick={() => void handleCreateDirectProfileFromHubShop(shop)}
+                  >
+                    {isBusy ? 'Đang tạo...' : '+ Tạo acc Vào thẳng'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -1152,7 +1204,7 @@ export function SyncDeleteSubTab({
 
       <section className="card">
         <div className="card-title-row">
-          <span className="card-title">Thao tác Bản nháp</span>
+          <span className="card-title">Đồng bộ &amp; Bản nháp</span>
           <span className="muted">Đã chọn {selectedRowKeys.size} shop</span>
         </div>
 
@@ -1178,6 +1230,21 @@ export function SyncDeleteSubTab({
         <div className="row-wrap">
           <button
             type="button"
+            className="btn btn-xs btn-primary"
+            disabled={xemOrProfileBusy || selectedRowKeys.size === 0}
+            onClick={() =>
+              void onRunUiAction('Đồng bộ SP chọn', () =>
+                api.flows.syncSelectedShops(selectedProfile.id, [...selectedRowKeys], {
+                  pushToHub,
+                  includeExtraLists: true
+                })
+              )
+            }
+          >
+            Đồng bộ SP ({selectedRowKeys.size})
+          </button>
+          <button
+            type="button"
             className="btn btn-xs btn-success"
             disabled={xemOrProfileBusy || selectedRowKeys.size === 0}
             onClick={() =>
@@ -1196,15 +1263,6 @@ export function SyncDeleteSubTab({
           >
             Xoá bản nháp ({selectedRowKeys.size})
           </button>
-          {progress.running && (
-            <button
-              type="button"
-              className="btn btn-xs btn-stop-now"
-              onClick={() => void onRunUiAction('Dừng ngay', () => api.flows.stopActiveFlow())}
-            >
-              ⏹ Dừng ngay
-            </button>
-          )}
         </div>
 
         {pendingDraftConfirm && (
@@ -1253,9 +1311,9 @@ export function SyncDeleteSubTab({
           </div>
         )}
 
-        <div className={`progress-banner ${progress.needsHuman ? 'human' : ''}`}>
-          {progress.message}
-          {progress.total ? ` (${progress.currentIndex ?? 0}/${progress.total})` : ''}
+        <div className={`progress-banner ${displayProgress.needsHuman ? 'human' : ''}`}>
+          {displayProgress.message}
+          {displayProgress.total ? ` (${displayProgress.currentIndex ?? 0}/${displayProgress.total})` : ''}
         </div>
 
         {lastDraftResult?.summaryText && (
@@ -1351,7 +1409,11 @@ export function SyncDeleteSubTab({
                   <td colSpan={4} style={{ textAlign: 'center', color: 'var(--text-dim)', padding: 14 }}>
                     {dataSource === 'hub' && hubBusy
                       ? 'Đang tải danh sách shop từ Hub...'
-                      : 'Không có shop phù hợp bộ lọc.'}
+                      : shops.length === 0
+                        ? selectedProfile.loginType === 'direct'
+                          ? 'Acc này chưa có shop nào — hãy bấm Mở Kênh Bán Hàng để đăng nhập và tự động nhận diện shop.'
+                          : 'Acc này chưa có shop nào — hãy bấm Mở Subaccount để tự động đọc danh sách shop.'
+                        : 'Không có shop phù hợp bộ lọc.'}
                   </td>
                 </tr>
               )}
@@ -1964,17 +2026,6 @@ export function SyncDeleteSubTab({
                           >
                             Chạy xoá ngay trên trình duyệt
                           </button>
-                          {progress.running && (
-                            <button
-                              type="button"
-                              className="btn btn-xs btn-stop-now"
-                              onClick={() =>
-                                void onRunUiAction('Dừng ngay', () => api.flows.stopActiveFlow())
-                              }
-                            >
-                              ⏹ Dừng ngay
-                            </button>
-                          )}
                           <button
                             type="button"
                             className="btn btn-xs"

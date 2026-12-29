@@ -112,7 +112,7 @@ public sealed class MarketingTests : IDisposable
     }
 
     [Fact]
-    public void KmLichTuDong_RetryGap_Ownership_And_NextRun()
+    public void KmLichTuDong_RetryGap_And_NextRun()
     {
         var baseTime = new DateTime(2026, 12, 24, 10, 0, 0);
         var cfg = KmConfig.MacDinh(1) with
@@ -133,12 +133,6 @@ public sealed class MarketingTests : IDisposable
         // Flash cutoff at 22:15
         Assert.True(KmLichTuDong.DenGioGoiFlash(cfg, new DateTime(2026, 12, 24, 22, 14, 59)));
         Assert.False(KmLichTuDong.DenGioGoiFlash(cfg, new DateTime(2026, 12, 24, 22, 15, 0)));
-
-        // Ownership rules
-        Assert.True(KmLichTuDong.LaMayChuTri("", "M1"));
-        Assert.False(KmLichTuDong.LaMayChuTri("M1", ""));
-        Assert.True(KmLichTuDong.LaMayChuTri("m1", "M1"));
-        Assert.False(KmLichTuDong.LaMayChuTri("M2", "M1"));
 
         // MocChayKe
         var ranCfg = cfg with { LanChayCuoi = new DateTime(2026, 12, 24, 14, 0, 0), LanThuTuDong = null };
@@ -237,7 +231,6 @@ public sealed class MarketingTests : IDisposable
         var local = KmConfig.MacDinh(1) with
         {
             PhanTram = 5,
-            OwnerMachine = "M1",
             CfgUpdatedAt = null,
             LanChayCuoi = KmMocThoiGian.VeMay(r2),
             FlashLanChayCuoi = KmMocThoiGian.VeMay(r1),
@@ -251,7 +244,6 @@ public sealed class MarketingTests : IDisposable
             PhanTram = 12,
             GioBatDau = "08:00",
             GioKetThuc = "09:00",
-            OwnerMachine = "M2",
             CfgUpdatedAt = t1,
             ComboBat = true,
             ComboLoai = 2,
@@ -268,7 +260,6 @@ public sealed class MarketingTests : IDisposable
         // null CfgUpdatedAt loses to non-null
         var merged1 = KmHoSoGop.Merge(local, remote);
         Assert.Equal(12, merged1.PhanTram);
-        Assert.Equal("M2", merged1.OwnerMachine);
         Assert.Equal(KmMocThoiGian.VeMay(r2), merged1.LanChayCuoi);
         Assert.Equal(KmMocThoiGian.VeMay(r2), merged1.FlashLanChayCuoi);
         Assert.Equal(KmMocThoiGian.VeMay(r1), merged1.ComboLanThuTuDong);
@@ -276,10 +267,9 @@ public sealed class MarketingTests : IDisposable
         Assert.Equal(1, merged1.FlashCheDo);
 
         // Older remote loses to newer local, but still max-merges timestamps
-        var newerLocal = merged1 with { PhanTram = 15, CfgUpdatedAt = KmMocThoiGian.VeMay(t2), OwnerMachine = "M1" };
+        var newerLocal = merged1 with { PhanTram = 15, CfgUpdatedAt = KmMocThoiGian.VeMay(t2) };
         var merged2 = KmHoSoGop.Merge(newerLocal, remote);
         Assert.Equal(15, merged2.PhanTram);
-        Assert.Equal("M1", merged2.OwnerMachine);
         Assert.Equal(KmMocThoiGian.VeMay(r2), merged2.LanChayCuoi);
 
         // Tie keeps local
@@ -287,12 +277,10 @@ public sealed class MarketingTests : IDisposable
         {
             Login = "sub1",
             PhanTram = 99,
-            OwnerMachine = "M3",
             CfgUpdatedAt = t2,
         };
         var mergedTie = KmHoSoGop.Merge(newerLocal, tieRemote);
         Assert.Equal(15, mergedTie.PhanTram);
-        Assert.Equal("M1", mergedTie.OwnerMachine);
 
         // CungCauHinh ignores CfgUpdatedAt and run timestamps
         var sameCfg = newerLocal with
@@ -316,19 +304,22 @@ public sealed class MarketingTests : IDisposable
         _db.UpsertShopsFromPicker(ordersProf.Id, [new PickerShopInput("rk1", "Shop One", "shop_one")], complete: true);
 
         var imported1 = _db.ImportMarketingProfiles();
-        Assert.Equal(1, imported1.ImportedCount);
-        Assert.Equal(1, imported1.SkippedCount);
-        var mktProf = Assert.Single(imported1.Profiles);
-        Assert.Equal("marketing", mktProf.Lane);
+        Assert.Equal(0, imported1.ImportedCount);
+        Assert.Equal(3, imported1.SkippedCount);
+        Assert.Equal(3, imported1.Profiles.Count);
+        var mktProf = imported1.Profiles.Single(p => p.ProfileId == ordersProf.Id);
+        Assert.Equal("orders", mktProf.Lane);
+        Assert.Equal($"persist:profile-{ordersProf.Id}-marketing", mktProf.PartitionKey);
         Assert.Equal(1, mktProf.ShopCount);
 
-        // Source profile untouched
+        // Source profile untouched and no duplicates created
+        Assert.Equal(3, _db.ListProfiles().Count);
         Assert.Contains(_db.ListProfiles(), p => p.Id == ordersProf.Id && p.Lane == "orders");
 
-        // Second import skips existing
+        // Second import remains idempotent
         var imported2 = _db.ImportMarketingProfiles();
         Assert.Equal(0, imported2.ImportedCount);
-        Assert.Equal(2, imported2.SkippedCount);
+        Assert.Equal(3, imported2.SkippedCount);
 
         // Flash progress & pruning < D+1
         _db.AddDoneShopsFlash(mktProf.ProfileId, "2026-12-24", ["old_shop"]);
@@ -390,11 +381,15 @@ public sealed class MarketingTests : IDisposable
         var sGet = await CallRpcAsync(dispatcher, "mkt.getSettings");
         Assert.Equal(4, sGet.GetProperty("parallelCount").GetInt32());
 
-        // 3 & 4. Import & List profiles
+        // 3 & 4. Import (idempotent on unified accounts) & List profiles
         var imported = await CallRpcAsync(dispatcher, "mkt.importProfiles");
-        Assert.Equal(1, imported.GetProperty("importedCount").GetInt32());
+        Assert.Equal(0, imported.GetProperty("importedCount").GetInt32());
+        Assert.Equal(1, imported.GetProperty("skippedCount").GetInt32());
         var listed = await CallRpcAsync(dispatcher, "mkt.listProfiles");
-        var profileId = listed.GetProperty("profiles")[0].GetProperty("profileId").GetInt64();
+        var firstMkt = listed.GetProperty("profiles")[0];
+        var profileId = firstMkt.GetProperty("profileId").GetInt64();
+        Assert.Equal(ordersProf.Id, profileId);
+        Assert.Equal($"persist:profile-{ordersProf.Id}-marketing", firstMkt.GetProperty("partitionKey").GetString());
 
         // 5 & 6. Get & Save config (unchanged doesn't bump cfgUpdatedAt)
         var cfgInitial = await CallRpcAsync(dispatcher, "mkt.getConfig", new { profileId });
@@ -420,7 +415,6 @@ public sealed class MarketingTests : IDisposable
         });
         Assert.True(changed.GetProperty("changed").GetBoolean());
         Assert.True(changed.GetProperty("cfgUpdatedAtBumped").GetBoolean());
-        Assert.Equal("MACHINE-A", changed.GetProperty("config").GetProperty("ownerMachine").GetString());
 
         // 9. Update Flash SKU progress
         var skuRes = await CallRpcAsync(dispatcher, "mkt.updateFlashSkuProgress", new
@@ -505,7 +499,14 @@ public sealed class MarketingTests : IDisposable
         Assert.True(finKm.GetProperty("milestoneRecorded").GetBoolean());
         Assert.True(finKm.GetProperty("progressCleared").GetBoolean());
 
-        // 13. Check due schedules: Flash (2) -> Combo (1) (KM already finished!)
+        // 13. Check due schedules even when MachineCode is empty
+        _db.SaveHubConfig(new HubConfigSaveInput("https://hub.example.test", "tok", false, "", false));
+        var dueNoMachine = await CallRpcAsync(dispatcher, "mkt.checkDueSchedules", new { claimAttempt = false, includePlan = false });
+        Assert.Equal(string.Empty, dueNoMachine.GetProperty("machineCode").GetString());
+        Assert.Equal(2, dueNoMachine.GetProperty("items").GetArrayLength());
+
+        // Restore MachineCode and check due schedules: Flash (2) -> Combo (1) (KM already finished!)
+        _db.SaveHubConfig(new HubConfigSaveInput("https://hub.example.test", "tok", false, "MACHINE-A", false));
         var due = await CallRpcAsync(dispatcher, "mkt.checkDueSchedules", new { claimAttempt = true, includePlan = true });
         var dueItems = due.GetProperty("items");
         Assert.Equal(2, dueItems.GetArrayLength());
@@ -535,7 +536,6 @@ public sealed class MarketingTests : IDisposable
                         Login = "sub1@test",
                         TuDong = true,
                         PhanTram = 14,
-                        OwnerMachine = "MACHINE-B",
                         CfgUpdatedAt = _nowUtc.AddMinutes(5),
                         FlashBat = true,
                         FlashPhanTramGiam = 9,
@@ -567,6 +567,219 @@ public sealed class MarketingTests : IDisposable
         Assert.Equal(1, syncRes.GetProperty("pushed").GetInt32());
         var afterSync = await CallRpcAsync(dispatcher, "mkt.getConfig", new { profileId });
         Assert.Equal(14, afterSync.GetProperty("config").GetProperty("phanTram").GetInt32());
-        Assert.Equal("MACHINE-B", afterSync.GetProperty("config").GetProperty("ownerMachine").GetString());
+    }
+
+    [Fact]
+    public async Task SyncHubProfiles_CreatesMissingMarketingProfiles_And_SaveProfileInitializesMarketingConfig()
+    {
+        var dispatcher = CreateDispatcher();
+        _db.SaveHubConfig(new HubConfigSaveInput("https://hub.example.test", "tok", false, "MACHINE-A", false));
+
+        // 1. SaveProfile with any lane immediately creates a marketing_configs row.
+        var directMkt = _db.SaveProfile(new ProfileSaveInput(null, "Direct Mkt", "marketing", "direct", null));
+        Assert.True(_db.CapNhatMocThuTuDong(directMkt.Id, LoaiChuongTrinh.ChuongTrinhShop, new DateTime(2026, 12, 24, 9, 0, 0)));
+
+        // 2. Seed a profile matching Hub login only_mkt@test and a discovered shop.
+        var ordersProf = _db.SaveProfile(new ProfileSaveInput(null, "Orders Src", "orders", "subaccount", "only_mkt@test"));
+        _db.UpsertShopsFromPicker(ordersProf.Id, [new PickerShopInput("rk_copy", "Copied Shop", "copied_shop")], complete: true);
+
+        var postCalls = 0;
+        var expectedLanChayCuoi = _nowUtc.AddHours(-2);
+        _handler.OnSend = req =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri?.AbsolutePath == HubRoutes.KmProfiles)
+            {
+                var remote = new[]
+                {
+                    new KmProfileItemDto
+                    {
+                        Login = "only_mkt@test",
+                        PhanTram = 12,
+                        CfgUpdatedAt = _nowUtc.AddMinutes(1),
+                        LanChayCuoi = expectedLanChayCuoi,
+                    },
+                    new KmProfileItemDto
+                    {
+                        Login = "brand_new_mkt@test",
+                        PhanTram = 9,
+                        CfgUpdatedAt = _nowUtc.AddMinutes(1),
+                    },
+                };
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(remote, SidecarJson.HubJsonOptions), Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Post && req.RequestUri?.AbsolutePath == HubRoutes.KmProfiles)
+            {
+                postCalls++;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"hoSoDaGop":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        // 3. Call mkt.syncHubProfiles: merges onto existing unified profile and creates only truly new login.
+        var syncRes = await CallRpcAsync(dispatcher, "mkt.syncHubProfiles");
+        Assert.True(syncRes.GetProperty("ok").GetBoolean());
+        Assert.Equal(2, syncRes.GetProperty("pulled").GetInt32());
+        Assert.Equal(1, syncRes.GetProperty("created").GetInt32());
+        Assert.Equal(2, syncRes.GetProperty("merged").GetInt32());
+        Assert.Equal(1, syncRes.GetProperty("pushed").GetInt32());
+        Assert.Equal(1, postCalls);
+
+        // 4. Existing unified profile keeps its id & shop (no duplicate created); new login gets lane="xem".
+        var matchedProfiles = _db.ListProfiles()
+            .Where(p => string.Equals(p.SubaccountUser, "only_mkt@test", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var unifiedExisting = Assert.Single(matchedProfiles);
+        Assert.Equal(ordersProf.Id, unifiedExisting.Id);
+        Assert.Single(_db.ListShops(ordersProf.Id));
+
+        var cfg = _db.GetMarketingConfig(ordersProf.Id);
+        Assert.Equal(12, cfg.PhanTram);
+        Assert.NotNull(cfg.LanChayCuoi);
+
+        var createdUnified = Assert.Single(_db.ListProfiles(), p =>
+            string.Equals(p.SubaccountUser, "brand_new_mkt@test", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("xem", createdUnified.Lane);
+        Assert.Equal("subaccount", createdUnified.LoginType);
+        Assert.Equal(9, _db.GetMarketingConfig(createdUnified.Id).PhanTram);
+    }
+
+    [Fact]
+    public async Task SyncHubProfiles_SyncsDirectProfilesWithConfig_AndPullsDirectLogin()
+    {
+        var dispatcher = CreateDispatcher();
+        _db.SaveHubConfig(new HubConfigSaveInput("https://hub.example.test", "tok", false, "MACHINE-A", false));
+
+        var directWithCfg = _db.SaveProfile(new ProfileSaveInput(null, "direct_with_cfg", "xem", "direct", null));
+        await CallRpcAsync(dispatcher, "mkt.saveConfig", new
+        {
+            profileId = directWithCfg.Id,
+            tuDong = true,
+            phanTram = 7
+        });
+
+        string? pushedBody = null;
+        _handler.OnSend = req =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri?.AbsolutePath == HubRoutes.KmProfiles)
+            {
+                var remote = new[]
+                {
+                    new KmProfileItemDto
+                    {
+                        Login = "ngxuanmui",
+                        PhanTram = 11,
+                        CfgUpdatedAt = _nowUtc.AddMinutes(1),
+                    },
+                };
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(remote, SidecarJson.HubJsonOptions), Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Post && req.RequestUri?.AbsolutePath == HubRoutes.KmProfiles)
+            {
+                pushedBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"hoSoDaGop":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        var syncRes = await CallRpcAsync(dispatcher, "mkt.syncHubProfiles");
+        Assert.True(syncRes.GetProperty("ok").GetBoolean());
+        Assert.Equal(1, syncRes.GetProperty("pulled").GetInt32());
+        Assert.Equal(1, syncRes.GetProperty("created").GetInt32());
+        Assert.Equal(1, syncRes.GetProperty("pushed").GetInt32());
+
+        var pulledDirect = Assert.Single(_db.ListProfiles(), p => p.Name == "ngxuanmui");
+        Assert.Equal("direct", pulledDirect.LoginType);
+        Assert.Null(pulledDirect.SubaccountUser);
+        Assert.Equal(11, _db.GetMarketingConfig(pulledDirect.Id).PhanTram);
+
+        Assert.NotNull(pushedBody);
+        using var doc = JsonDocument.Parse(pushedBody!);
+        var pushedLogins = doc.RootElement.GetProperty("profiles").EnumerateArray()
+            .Select(x => x.GetProperty("login").GetString())
+            .ToList();
+        Assert.Contains("direct_with_cfg", pushedLogins);
+    }
+
+    [Fact]
+    public async Task FinalizeProgramRun_FlashSale_PersistsSkuProgressFallback()
+    {
+        var dispatcher = CreateDispatcher();
+        var prof = _db.SaveProfile(new ProfileSaveInput(null, "Flash SKU Fallback", "orders", "subaccount", "flash_sku_sub"));
+
+        // 1. First run persists ItemIdsDaChay when SkuDaResetChuKy == false
+        await CallRpcAsync(dispatcher, "mkt.finalizeProgramRun", new
+        {
+            profileId = prof.Id,
+            loai = (int)LoaiChuongTrinh.FlashSale,
+            ngayDich = "2026-12-25",
+            shops = new object[]
+            {
+                new
+                {
+                    shopKey = "shop_sku",
+                    daTao = true,
+                    soSanPham = 2,
+                    itemIdsDaChay = new[] { "100", "200" },
+                    skuDaResetChuKy = false,
+                },
+            },
+        });
+        Assert.Equal(["100", "200"], _db.GetFlashSkuProgress(prof.Id, "shop_sku"));
+
+        // 2. Subsequent run merges new IDs with deduplication when SkuDaResetChuKy == false
+        await CallRpcAsync(dispatcher, "mkt.finalizeProgramRun", new
+        {
+            profileId = prof.Id,
+            loai = (int)LoaiChuongTrinh.FlashSale,
+            ngayDich = "2026-12-25",
+            shops = new object[]
+            {
+                new
+                {
+                    shopKey = "shop_sku",
+                    daTao = true,
+                    soSanPham = 2,
+                    itemIdsDaChay = new[] { "200", "300" },
+                    skuDaResetChuKy = false,
+                },
+            },
+        });
+        Assert.Equal(["100", "200", "300"], _db.GetFlashSkuProgress(prof.Id, "shop_sku"));
+
+        // 3. Cycle reset replaces stored IDs when SkuDaResetChuKy == true
+        await CallRpcAsync(dispatcher, "mkt.finalizeProgramRun", new
+        {
+            profileId = prof.Id,
+            loai = (int)LoaiChuongTrinh.FlashSale,
+            ngayDich = "2026-12-25",
+            shops = new object[]
+            {
+                new
+                {
+                    shopKey = "shop_sku",
+                    daTao = true,
+                    soSanPham = 1,
+                    itemIdsDaChay = new[] { "400" },
+                    skuDaResetChuKy = true,
+                },
+            },
+        });
+        Assert.Equal(["400"], _db.GetFlashSkuProgress(prof.Id, "shop_sku"));
     }
 }

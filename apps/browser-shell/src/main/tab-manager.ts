@@ -4,15 +4,18 @@ import { fileURLToPath } from 'node:url';
 import { BrowserWindow, WebContentsView, type Session, type WebContents } from 'electron';
 import type {
   BrowserProfileDto,
+  ProfileLane,
   TabAttention,
   TabRole,
   TabStateDto,
   ViewportBounds
 } from '@new-shopee-tools/shared-contracts';
-import { decidePopupAction, type PopupDecision } from './popup-policy';
+import { decidePopupAction, isBackgroundDownloadPopupUrl, type PopupDecision } from './popup-policy';
 import type { SessionManager } from './session-manager';
+import { sanitizeViewportBounds } from './window-routing';
 import { classifyShopeeTabAlert, isBanhangUrl, isShopPickerUrl, isSubaccountUrl } from './shopee-url-classifier';
 import { TermsModalWatcher, isShopTermsWatchEligibleUrl } from './flows/terms-modal-dismisser';
+import { SELLER_HOME_URL, isBanhang404OrPickerUrl } from './flows/subaccount-entry-flow';
 import { shouldStopWaitingForNewTab, sleepAbortable } from './tab-wait-helpers';
 import { detachTrustedDebugger } from './trusted-input';
 
@@ -25,6 +28,7 @@ export interface ManagedTab {
   state: TabStateDto;
   profile: BrowserProfileDto;
   view: WebContentsView;
+  webContentsId: number;
   openerTabId: string | null;
 }
 
@@ -40,12 +44,13 @@ export class TabManager {
   private activeTabId: string | null = null;
   private attachedTabId: string | null = null;
   private overlayVisible = false;
-  private viewportBounds: ViewportBounds = { x: 400, y: 84, width: 1000, height: 760 };
+  private viewportBounds: ViewportBounds = { x: 0, y: 84, width: 1280, height: 776 };
   private readonly browserTabPreloadPath = join(__dirname, '../preload/browser-tab.cjs');
   private readonly termsModalWatcher: TermsModalWatcher;
+  private readonly lastDirectHomeRedirectAt = new Map<string, number>();
 
   constructor(
-    private readonly mainWindow: BrowserWindow,
+    private readonly hostWindow: BrowserWindow,
     private readonly sessionManager: SessionManager,
     private readonly callbacks: TabManagerCallbacks
   ) {
@@ -76,47 +81,88 @@ export class TabManager {
     return this.tabs.get(tabId);
   }
 
-  getTabIdsForProfile(profileId: number): Set<string> {
+  isWebContentsRelatedToTab(
+    rootTabId: string,
+    candidateWc: WebContents | null | undefined
+  ): boolean {
+    if (!candidateWc) return false;
+    let cur: ManagedTab | undefined;
+    for (const tab of this.tabs.values()) {
+      if (tab.webContentsId === candidateWc.id || tab.view.webContents === candidateWc) {
+        cur = tab;
+        break;
+      }
+    }
+    const visited = new Set<string>();
+    while (cur && !visited.has(cur.state.id)) {
+      if (cur.state.id === rootTabId) return true;
+      visited.add(cur.state.id);
+      cur = cur.openerTabId ? this.tabs.get(cur.openerTabId) : undefined;
+    }
+    return false;
+  }
+
+  getTabIdsForProfile(profileId: number, lane?: ProfileLane): Set<string> {
     const ids = new Set<string>();
     for (const [id, tab] of this.tabs.entries()) {
-      if (tab.profile.id === profileId) ids.add(id);
+      if (tab.profile.id === profileId && (!lane || tab.state.lane === lane)) ids.add(id);
     }
     return ids;
   }
 
-  getActiveTabIdForProfile(profileId: number): string | null {
+  getActiveTabIdForProfile(profileId: number, lane?: ProfileLane): string | null {
     if (this.activeTabId) {
       const active = this.tabs.get(this.activeTabId);
-      if (active && active.profile.id === profileId && !active.view.webContents.isDestroyed()) {
+      if (
+        active &&
+        active.profile.id === profileId &&
+        (!lane || active.state.lane === lane) &&
+        !active.view.webContents.isDestroyed()
+      ) {
         return active.state.id;
       }
     }
     for (const tab of this.tabs.values()) {
-      if (tab.profile.id === profileId && !tab.view.webContents.isDestroyed()) {
+      if (
+        tab.profile.id === profileId &&
+        (!lane || tab.state.lane === lane) &&
+        !tab.view.webContents.isDestroyed()
+      ) {
         return tab.state.id;
       }
     }
     return null;
   }
 
-  findPickerTab(profileId: number): ManagedTab | null {
+  findPickerTab(profileId: number, lane?: ProfileLane): ManagedTab | null {
     for (const tab of this.tabs.values()) {
-      if (tab.profile.id === profileId && !tab.view.webContents.isDestroyed() && isShopPickerUrl(tab.state.url)) {
+      if (
+        tab.profile.id === profileId &&
+        (!lane || tab.state.lane === lane) &&
+        !tab.view.webContents.isDestroyed() &&
+        isShopPickerUrl(tab.state.url)
+      ) {
         return tab;
       }
     }
     for (const tab of this.tabs.values()) {
-      if (tab.profile.id === profileId && !tab.view.webContents.isDestroyed() && tab.state.role === 'picker') {
+      if (
+        tab.profile.id === profileId &&
+        (!lane || tab.state.lane === lane) &&
+        !tab.view.webContents.isDestroyed() &&
+        tab.state.role === 'picker'
+      ) {
         return tab;
       }
     }
     return null;
   }
 
-  findSubaccountTab(profileId: number): ManagedTab | null {
+  findSubaccountTab(profileId: number, lane?: ProfileLane): ManagedTab | null {
     for (const tab of this.tabs.values()) {
       if (
         tab.profile.id === profileId &&
+        (!lane || tab.state.lane === lane) &&
         !tab.view.webContents.isDestroyed() &&
         tab.state.url.toLowerCase().includes('subaccount.shopee.com')
       ) {
@@ -127,17 +173,12 @@ export class TabManager {
   }
 
   setViewportBounds(bounds: ViewportBounds): void {
-    this.viewportBounds = {
-      x: Math.max(0, Math.round(bounds.x)),
-      y: Math.max(0, Math.round(bounds.y)),
-      width: Math.max(0, Math.round(bounds.width)),
-      height: Math.max(0, Math.round(bounds.height))
-    };
-    if (this.viewportBounds.width > 0 && this.viewportBounds.height > 0) {
-      for (const t of this.tabs.values()) {
-        if (!t.view.webContents.isDestroyed()) {
-          t.view.setBounds(this.viewportBounds);
-        }
+    const sanitized = sanitizeViewportBounds(bounds);
+    if (!sanitized) return;
+    this.viewportBounds = sanitized;
+    for (const t of this.tabs.values()) {
+      if (!t.view.webContents.isDestroyed()) {
+        t.view.setBounds(this.viewportBounds);
       }
     }
     this.syncActiveViewAttachment();
@@ -156,8 +197,8 @@ export class TabManager {
   }
 
   private syncActiveViewAttachment(): void {
-    if (this.mainWindow.isDestroyed()) return;
-    const contentView = this.mainWindow.contentView;
+    if (this.hostWindow.isDestroyed()) return;
+    const contentView = this.hostWindow.contentView;
     const targetId = this.overlayVisible ? null : this.activeTabId;
 
     if (this.attachedTabId && this.attachedTabId !== targetId) {
@@ -194,12 +235,12 @@ export class TabManager {
     url: string,
     opts: { activate?: boolean; role?: TabRole; openerTabId?: string | null } = {}
   ): Promise<TabStateDto> {
-    if (this.mainWindow.isDestroyed()) {
-      throw new Error('Cửa sổ chính đã đóng');
+    if (this.hostWindow.isDestroyed()) {
+      throw new Error('Cửa sổ trình duyệt đã đóng');
     }
     const ses = await this.sessionManager.getOrConfigureSession(profile);
-    if (this.mainWindow.isDestroyed()) {
-      throw new Error('Cửa sổ chính đã đóng');
+    if (this.hostWindow.isDestroyed()) {
+      throw new Error('Cửa sổ trình duyệt đã đóng');
     }
     const tabId = randomUUID();
     const view = new WebContentsView({
@@ -241,6 +282,7 @@ export class TabManager {
       state,
       profile,
       view,
+      webContentsId: view.webContents.id,
       openerTabId: opts.openerTabId ?? null
     };
 
@@ -305,7 +347,47 @@ export class TabManager {
       state,
       profile,
       view,
+      webContentsId: wc.id,
       openerTabId
+    };
+
+    const isBgDownload = isBackgroundDownloadPopupUrl(resolvedUrl);
+    let hasCommittedHtmlPage = false;
+    const wcId = wc.id;
+    const cleanupPopupDownloadListener = () => {
+      ses.removeListener('will-download', onPopupWillDownload);
+    };
+    const onPopupDidNavigate = (_e: Electron.Event, navUrl: string) => {
+      if (navUrl && !/^about:blank([?#].*)?$/i.test(navUrl.trim())) {
+        hasCommittedHtmlPage = true;
+        cleanupPopupDownloadListener();
+      }
+    };
+    const onPopupWillDownload = (
+      _e: Electron.Event,
+      item: Electron.DownloadItem,
+      sourceWc: WebContents
+    ) => {
+      if (!sourceWc || sourceWc.id !== wcId) return;
+      cleanupPopupDownloadListener();
+      if (hasCommittedHtmlPage) return;
+      if (this.activeTabId === tabId && openerTabId && this.tabs.has(openerTabId)) {
+        this.activateTab(openerTabId);
+      }
+      item.once('done', () => {
+        if (!hasCommittedHtmlPage && this.tabs.has(tabId)) {
+          this.closeTab(tabId);
+          if (
+            openerTabId &&
+            this.tabs.has(openerTabId) &&
+            (!this.hasActiveHumanAttentionTab() ||
+              !this.activeTabId ||
+              !this.tabs.has(this.activeTabId))
+          ) {
+            this.activateTab(openerTabId);
+          }
+        }
+      });
     };
 
     this.tabs.set(tabId, managed);
@@ -313,7 +395,18 @@ export class TabManager {
       view.setBounds(this.viewportBounds);
     }
     this.wireWebContents(managed, ses);
-    if (!this.activeTabId || !this.hasActiveHumanAttentionTab() || state.attentionRequired !== null) {
+    wc.on('did-navigate', onPopupDidNavigate);
+    ses.on('will-download', onPopupWillDownload);
+    wc.once('destroyed', () => {
+      wc.removeListener('did-navigate', onPopupDidNavigate);
+      cleanupPopupDownloadListener();
+    });
+    const openerIsActive = Boolean(openerTabId && openerTabId === this.activeTabId);
+    if (
+      !this.activeTabId ||
+      state.attentionRequired !== null ||
+      (!isBgDownload && openerIsActive && !this.hasActiveHumanAttentionTab())
+    ) {
       this.activeTabId = tabId;
     }
     this.syncActiveViewAttachment();
@@ -365,6 +458,26 @@ export class TabManager {
       }
     };
 
+    const redirectDirectTabIf404OrPicker = (urlOverride?: string): boolean => {
+      if (wc.isDestroyed() || managed.profile.loginType === 'subaccount') return false;
+      const curUrl = urlOverride ?? wc.getURL();
+      if (classifyShopeeTabAlert(curUrl) !== null || !isBanhang404OrPickerUrl(curUrl)) {
+        return false;
+      }
+      const now = Date.now();
+      if (now - (this.lastDirectHomeRedirectAt.get(managed.state.id) ?? 0) < 3_000) {
+        return false;
+      }
+      this.lastDirectHomeRedirectAt.set(managed.state.id, now);
+      this.callbacks.onLog(
+        'info',
+        'browser',
+        `[${managed.profile.name}] Tài khoản trực tiếp rơi vào trang không hợp lệ (${curUrl}) — tự động chuyển về trang chủ Kênh Người bán (${SELLER_HOME_URL}).`
+      );
+      void wc.loadURL(SELLER_HOME_URL).catch(() => undefined);
+      return true;
+    };
+
     wc.on('did-start-loading', () => {
       managed.state.isLoading = true;
       this.termsModalWatcher.cancelTab(managed.state.id);
@@ -374,6 +487,7 @@ export class TabManager {
     wc.on('did-stop-loading', () => {
       managed.state.isLoading = false;
       refreshStateFromWc(undefined, 'settled');
+      if (redirectDirectTabIf404OrPicker()) return;
       notifySubaccountIfSettled();
       if (!wc.isDestroyed()) {
         this.termsModalWatcher.watchTab(managed.state.id, wc, managed.profile.name, 'load');
@@ -390,15 +504,20 @@ export class TabManager {
       if (!isShopTermsWatchEligibleUrl(url)) {
         this.termsModalWatcher.cancelTab(managed.state.id);
       }
+      if (!wc.isLoading()) {
+        redirectDirectTabIf404OrPicker(url);
+      }
     });
 
     wc.on('did-navigate-in-page', (_event, url) => {
       refreshStateFromWc(url, 'verify-only');
+      if (!isShopTermsWatchEligibleUrl(url)) {
+        this.termsModalWatcher.cancelTab(managed.state.id);
+      }
+      if (redirectDirectTabIf404OrPicker(url)) return;
       notifySubaccountIfSettled(url);
       if (isShopTermsWatchEligibleUrl(url)) {
         this.termsModalWatcher.watchTab(managed.state.id, wc, managed.profile.name, 'navigate-in-page');
-      } else {
-        this.termsModalWatcher.cancelTab(managed.state.id);
       }
     });
 
@@ -409,6 +528,7 @@ export class TabManager {
     wc.on('did-finish-load', () => {
       managed.state.isLoading = false;
       refreshStateFromWc(undefined, 'settled');
+      if (redirectDirectTabIf404OrPicker()) return;
       notifySubaccountIfSettled();
       if (!wc.isDestroyed()) {
         this.termsModalWatcher.watchTab(managed.state.id, wc, managed.profile.name, 'load');
@@ -426,10 +546,11 @@ export class TabManager {
     wc.once('destroyed', () => {
       const id = managed.state.id;
       this.termsModalWatcher.cancelTab(id);
+      this.lastDirectHomeRedirectAt.delete(id);
       if (!this.tabs.has(id)) return;
-      if (this.attachedTabId === id && !this.mainWindow.isDestroyed()) {
+      if (this.attachedTabId === id && !this.hostWindow.isDestroyed()) {
         try {
-          this.mainWindow.contentView.removeChildView(managed.view);
+          this.hostWindow.contentView.removeChildView(managed.view);
         } catch {
           // ignore
         }
@@ -519,11 +640,12 @@ export class TabManager {
     if (!tab) return;
 
     this.termsModalWatcher.cancelTab(tabId);
+    this.lastDirectHomeRedirectAt.delete(tabId);
     detachTrustedDebugger(tab.view.webContents);
 
-    if (this.attachedTabId === tabId && !this.mainWindow.isDestroyed()) {
+    if (this.attachedTabId === tabId && !this.hostWindow.isDestroyed()) {
       try {
-        this.mainWindow.contentView.removeChildView(tab.view);
+        this.hostWindow.contentView.removeChildView(tab.view);
       } catch {
         // ignore
       }
@@ -545,10 +667,21 @@ export class TabManager {
     this.emitTabsChanged();
   }
 
-  closeSubaccountAndLoginTabs(profileId: number, keepTabId: string): number {
+  closeSubaccountAndLoginTabs(
+    profileId: number,
+    keepTabId: string,
+    opts?: { activate?: boolean },
+    lane?: ProfileLane
+  ): number {
     const toClose: string[] = [];
     for (const tab of this.tabs.values()) {
-      if (tab.profile.id !== profileId || tab.state.id === keepTabId) continue;
+      if (
+        tab.profile.id !== profileId ||
+        (lane && tab.state.lane !== lane) ||
+        tab.state.id === keepTabId
+      ) {
+        continue;
+      }
       if (
         isSubaccountUrl(tab.state.url) ||
         tab.state.attentionRequired === 'login' ||
@@ -560,7 +693,7 @@ export class TabManager {
     for (const tabId of toClose) {
       this.closeTab(tabId);
     }
-    if (this.tabs.has(keepTabId)) {
+    if (opts?.activate !== false && this.tabs.has(keepTabId)) {
       this.activateTab(keepTabId);
     }
     return toClose.length;
@@ -622,9 +755,12 @@ export class TabManager {
     let changed = false;
     for (const tab of this.tabs.values()) {
       if (tab.profile.id === profile.id) {
-        tab.profile = profile;
+        tab.profile = {
+          ...profile,
+          lane: tab.state.lane,
+          partitionKey: tab.state.partitionKey
+        };
         tab.state.profileName = profile.name;
-        tab.state.lane = profile.lane;
         changed = true;
       }
     }
@@ -673,7 +809,8 @@ export class TabManager {
     beforeTabIds: Set<string>,
     openerTabId: string | null,
     timeoutMs: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    lane?: ProfileLane
   ): Promise<{ tabId: string; sameTab: boolean } | null> {
     const deadline = Date.now() + timeoutMs;
     const openerStartUrl = openerTabId ? (this.tabs.get(openerTabId)?.state.url ?? '') : '';
@@ -685,7 +822,13 @@ export class TabManager {
       let profileTabCount = 0;
 
       for (const [id, tab] of this.tabs.entries()) {
-        if (tab.profile.id !== profileId || tab.view.webContents.isDestroyed()) continue;
+        if (
+          tab.profile.id !== profileId ||
+          (lane && tab.state.lane !== lane) ||
+          tab.view.webContents.isDestroyed()
+        ) {
+          continue;
+        }
         profileTabCount++;
         if (!beforeTabIds.has(id)) {
           hasLiveNewTab = true;
@@ -736,11 +879,12 @@ export class TabManager {
 
   destroyAll(): void {
     this.termsModalWatcher.cancelAll();
+    this.lastDirectHomeRedirectAt.clear();
     for (const tab of [...this.tabs.values()]) {
       detachTrustedDebugger(tab.view.webContents);
-      if (this.attachedTabId === tab.state.id && !this.mainWindow.isDestroyed()) {
+      if (this.attachedTabId === tab.state.id && !this.hostWindow.isDestroyed()) {
         try {
-          this.mainWindow.contentView.removeChildView(tab.view);
+          this.hostWindow.contentView.removeChildView(tab.view);
         } catch {
           // ignore
         }

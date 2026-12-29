@@ -13,7 +13,8 @@ public sealed record HarvestSettingsDto(
     bool AutoSaveMedia,
     bool PushSourceImagesToHub,
     string LocalImagesDir,
-    string LocalVideosDir);
+    string LocalVideosDir,
+    int ParallelCount = 1);
 
 public sealed record HarvestSheetSummaryDto(
     string SheetKey,

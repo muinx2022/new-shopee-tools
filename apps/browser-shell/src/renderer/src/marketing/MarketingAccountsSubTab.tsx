@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   formatLogTime,
-  formatMaskedProxyMkt,
   formatMktCell,
   MKT_DAILY_CAP,
   MKT_PRIORITY_ORDER,
@@ -25,20 +24,17 @@ interface MarketingAccountsSubTabProps {
   checkedProfileIds: Set<number>;
   globalSettings: MktGlobalSettingsDto;
   runStatus: MktRunStatusDto;
+  busyProfileIds?: number[];
   dayKey: string;
   dayRows: MktShopDayRowDto[];
   loadingDayRows: boolean;
   logs: FlowLogEntry[];
-  onSelectProfile: (profileId: number) => void;
-  onJumpToConfig: (profileId: number) => void;
-  onToggleCheckProfile: (profileId: number) => void;
-  onToggleCheckAll: () => void;
+  onOpenConfig: () => void;
   onChangeDayKey: (dayKey: string) => void;
-  onReloadDayRows: () => void;
   onRefreshAll: () => void;
-  onImportProfiles: () => Promise<void>;
   onSyncHub: () => Promise<void>;
   onSaveSettings: (next: MktGlobalSettingsDto) => Promise<void>;
+  onChangeFlashCheDo: (profileId: number, flashCheDo: number) => Promise<void>;
   onStartRun: (profileIds: number[], programs: MktProgramKind[]) => Promise<void>;
   onStopRun: () => Promise<void>;
   onOpenSubaccount: (profileId: number) => void;
@@ -88,16 +84,12 @@ export function MarketingAccountsSubTab({
   dayRows,
   loadingDayRows,
   logs,
-  onSelectProfile,
-  onJumpToConfig,
-  onToggleCheckProfile,
-  onToggleCheckAll,
+  onOpenConfig,
   onChangeDayKey,
-  onReloadDayRows,
   onRefreshAll,
-  onImportProfiles,
   onSyncHub,
   onSaveSettings,
+  onChangeFlashCheDo,
   onStartRun,
   onStopRun,
   onOpenSubaccount,
@@ -108,7 +100,9 @@ export function MarketingAccountsSubTab({
   const [restMaxDraft, setRestMaxDraft] = useState(String(globalSettings.restMaxSeconds));
   const [autoSchedDraft, setAutoSchedDraft] = useState(globalSettings.autoScheduleEnabled);
   const [settingsErr, setSettingsErr] = useState<string | null>(null);
-  const [busyAction, setBusyAction] = useState<'import' | 'sync' | 'settings' | 'run' | 'stop' | null>(null);
+  const [busyAction, setBusyAction] = useState<
+    'sync' | 'settings' | 'run' | 'stop' | 'flashMode' | null
+  >(null);
 
   const [selectedPrograms, setSelectedPrograms] = useState<Set<MktProgramKind>>(
     () => new Set<MktProgramKind>(MKT_PRIORITY_ORDER)
@@ -141,7 +135,6 @@ export function MarketingAccountsSubTab({
     [profiles, selectedProfileId]
   );
 
-  const allChecked = profiles.length > 0 && profiles.every((p) => checkedProfileIds.has(p.profileId));
   const orderedSelectedPrograms = useMemo(
     () => sortProgramsByPriority(Array.from(selectedPrograms)),
     [selectedPrograms]
@@ -191,15 +184,6 @@ export function MarketingAccountsSubTab({
     }
   };
 
-  const handleImport = async () => {
-    setBusyAction('import');
-    try {
-      await onImportProfiles();
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   const handleSync = async () => {
     setBusyAction('sync');
     try {
@@ -228,6 +212,19 @@ export function MarketingAccountsSubTab({
     }
   };
 
+  const handleChangeFlashMode = async (mode: 0 | 1) => {
+    if (!activeProfile || activeProfile.config.flashCheDo === mode) return;
+    setBusyAction('flashMode');
+    try {
+      await onChangeFlashCheDo(activeProfile.profileId, mode);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const flashModeDisabled = !sidecarConnected || !activeProfile || busyAction !== null;
+  const flashModeName = `mkt-main-flashCheDo-${activeProfile?.profileId ?? 'none'}`;
+
   const showProgressBanner =
     runStatus.running ||
     runStatus.captcha ||
@@ -240,14 +237,6 @@ export function MarketingAccountsSubTab({
       <section className="card">
         <div className="mkt-toolbar">
           <div className="row-wrap">
-            <button
-              type="button"
-              className="btn btn-xs btn-primary"
-              disabled={!sidecarConnected || busyAction !== null}
-              onClick={() => void handleImport()}
-            >
-              {busyAction === 'import' ? 'Đang nhập...' : 'Nhập từ Check đơn / Xem'}
-            </button>
             <button
               type="button"
               className="btn btn-xs"
@@ -265,7 +254,10 @@ export function MarketingAccountsSubTab({
               {loadingProfiles ? 'Đang tải...' : 'Làm mới'}
             </button>
           </div>
-          <span className="muted">{profiles.length} hồ sơ Marketing</span>
+          <span className="muted">{profiles.length} tài khoản</span>
+        </div>
+        <div className="muted" style={{ fontSize: 11 }}>
+          Tick chọn tài khoản ở <strong>cột trái</strong> để chạy hàng loạt — phiên trình duyệt Marketing chạy độc lập.
         </div>
 
         <form className="mkt-settings-bar" onSubmit={(e) => void handleSaveGlobalSettings(e)}>
@@ -333,18 +325,69 @@ export function MarketingAccountsSubTab({
 
         <div className="mkt-run-bar">
           <div className="row-wrap" style={{ gap: 10 }}>
-            {MKT_PRIORITY_ORDER.map((kind) => (
-              <label key={kind} className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={selectedPrograms.has(kind)}
-                  onChange={() => toggleProgram(kind)}
-                />
-                <span>{MKT_PROGRAM_LABELS[kind]}</span>
-              </label>
-            ))}
+            {MKT_PRIORITY_ORDER.map((kind) =>
+              kind === 'flash' ? (
+                <div key={kind} className="mkt-flash-mode-wrap">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={selectedPrograms.has(kind)}
+                      onChange={() => toggleProgram(kind)}
+                    />
+                    <span>Flash Sale:</span>
+                  </label>
+                  <div
+                    className={`mkt-flash-mode-group${flashModeDisabled ? ' is-disabled' : ''}`}
+                    role="radiogroup"
+                    aria-label="Chế độ Flash Sale"
+                    title={
+                      !activeProfile
+                        ? 'Chọn một tài khoản ở cột trái để đổi chế độ Flash Sale'
+                        : undefined
+                    }
+                  >
+                    <label
+                      className="mkt-flash-mode-radio"
+                      title="Mỗi khung tối đa 10 SP không trùng SKU; lần lượt phủ hết SP trong shop trước khi quay vòng mới"
+                    >
+                      <input
+                        type="radio"
+                        name={flashModeName}
+                        checked={activeProfile?.config.flashCheDo === 1}
+                        disabled={flashModeDisabled}
+                        onChange={() => void handleChangeFlashMode(1)}
+                      />
+                      <span>Theo SKU</span>
+                    </label>
+                    <label
+                      className="mkt-flash-mode-radio"
+                      title="Chạy theo thứ tự doanh số trong modal sản phẩm của Shopee"
+                    >
+                      <input
+                        type="radio"
+                        name={flashModeName}
+                        checked={(activeProfile?.config.flashCheDo ?? 0) === 0}
+                        disabled={flashModeDisabled}
+                        onChange={() => void handleChangeFlashMode(0)}
+                      />
+                      <span>Theo Doanh số</span>
+                    </label>
+                  </div>
+                </div>
+              ) : (
+                <label key={kind} className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={selectedPrograms.has(kind)}
+                    onChange={() => toggleProgram(kind)}
+                  />
+                  <span>{MKT_PROGRAM_LABELS[kind]}</span>
+                </label>
+              )
+            )}
           </div>
-          <div className="row">
+          <div className="row" style={{ alignItems: 'center' }}>
+            <span className="shop-sub">Đã tick {checkedIdsList.length}/{profiles.length} acc ở cột trái</span>
             <button
               type="button"
               className="btn btn-xs btn-shopee"
@@ -414,136 +457,61 @@ export function MarketingAccountsSubTab({
         )}
       </section>
 
-      {/* Profile Selector List */}
-      <section className="card">
-        <div className="card-title-row">
-          <div className="row" style={{ gap: 8 }}>
-            <span className="card-title">Danh sách hồ sơ ({profiles.length})</span>
-            {profiles.length > 0 && (
-              <label className="checkbox-row muted">
-                <input
-                  type="checkbox"
-                  checked={allChecked}
-                  onChange={onToggleCheckAll}
-                />
-                <span>Chọn tất cả ({checkedIdsList.length}/{profiles.length})</span>
-              </label>
-            )}
-          </div>
-          <span className="muted">Bấm hồ sơ để xem bảng 4 cột</span>
-        </div>
-
-        {profiles.length === 0 ? (
-          <div className="mkt-empty-box">
-            Chưa có hồ sơ Marketing nào. Bấm <strong>Nhập từ Check đơn / Xem</strong> hoặc{' '}
-            <strong>Đồng bộ Hub</strong> để bắt đầu.
-          </div>
-        ) : (
-          <div className="mkt-profile-list">
-            {profiles.map((p) => {
-              const isSelected = p.profileId === selectedProfileId;
-              const isChecked = checkedProfileIds.has(p.profileId);
-              const owner = (p.config.ownerMachine ?? '').trim();
-              return (
-                <div
-                  key={p.profileId}
-                  className={`mkt-profile-row ${isSelected ? 'is-selected' : ''}`}
-                  onClick={() => onSelectProfile(p.profileId)}
-                >
-                  <div className="mkt-profile-main">
-                    <input
-                      type="checkbox"
-                      checked={isChecked}
-                      onChange={() => onToggleCheckProfile(p.profileId)}
-                      onClick={(e) => e.stopPropagation()}
-                      aria-label={`Chọn hồ sơ ${p.name}`}
-                    />
-                    <div className="mkt-profile-info">
-                      <div className="mkt-profile-head">
-                        <span className="mkt-profile-name">{p.name}</span>
-                        {p.subaccountUser && (
-                          <span className="mono mkt-profile-sub">({p.subaccountUser})</span>
-                        )}
-                        <span className="badge badge-lane">{p.shopCount} shop</span>
-                        <span
-                          className={`mkt-owner-badge ${owner ? 'has-owner' : 'no-owner'}`}
-                          title={owner ? `Máy chủ trì: ${owner}` : 'Chưa gán máy chủ trì'}
-                        >
-                          {owner || 'Chưa có máy chủ trì'}
-                        </span>
-                      </div>
-
-                      <div className="mkt-profile-meta">
-                        <span className="mkt-proxy-badge" title={p.proxyUrl ?? 'IP trực tiếp'}>
-                          {formatMaskedProxyMkt(p.proxyUrl)}
-                        </span>
-                        <span className={`mkt-sched-pill ${p.config.tuDong ? 'is-on' : ''}`}>
-                          KM {p.config.tuDong ? 'Bật' : 'Tắt'} · {p.config.autoAttemptsKm}/{MKT_DAILY_CAP.km}
-                        </span>
-                        <span className={`mkt-sched-pill ${p.config.comboBat ? 'is-on' : ''}`}>
-                          Combo {p.config.comboBat ? 'Bật' : 'Tắt'} · {p.config.autoAttemptsCombo}/{MKT_DAILY_CAP.combo}
-                        </span>
-                        <span className={`mkt-sched-pill ${p.config.flashBat ? 'is-on' : ''}`}>
-                          Flash {p.config.flashBat ? 'Bật' : 'Tắt'} · {p.config.autoAttemptsFlash}/{MKT_DAILY_CAP.flash}
-                        </span>
-                        {p.config.autoAttemptDay && (
-                          <span className="muted" title="Ngày đếm lượt thử tự động gần nhất">
-                            ({p.config.autoAttemptDay})
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="mkt-profile-actions" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => onOpenSubaccount(p.profileId)}
-                    >
-                      Mở Subaccount
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => onJumpToConfig(p.profileId)}
-                    >
-                      Cấu hình
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Date-filtered 4-column shop result table */}
+      {/* Date-filtered 4-column shop result table with active account quick actions */}
       <section className="card">
         <div className="mkt-table-toolbar">
-          <div className="row-wrap" style={{ alignItems: 'center' }}>
+          <div className="row-wrap" style={{ alignItems: 'center', gap: 6 }}>
             <span className="card-title">Bảng kết quả theo ngày</span>
             {activeProfile && (
               <span className="badge badge-lane">{activeProfile.name}</span>
             )}
           </div>
-          <div className="row">
+          <div className="row-wrap" style={{ alignItems: 'center', gap: 6 }}>
+            {activeProfile && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => onOpenSubaccount(activeProfile.profileId)}
+                >
+                  {activeProfile.loginType === 'direct' ? 'Mở Kênh NB' : 'Mở Subaccount'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={onOpenConfig}
+                >
+                  ⚙ Cấu hình chương trình
+                </button>
+              </>
+            )}
             <input
               type="date"
               className="input mkt-date-input"
               value={dayKey}
               onChange={(e) => onChangeDayKey(e.target.value)}
             />
-            <button
-              type="button"
-              className="btn btn-xs"
-              disabled={!sidecarConnected || selectedProfileId === null || loadingDayRows}
-              onClick={onReloadDayRows}
-            >
-              {loadingDayRows ? 'Đang tải...' : 'Tải bảng'}
-            </button>
           </div>
         </div>
+
+        {activeProfile && (
+          <div className="mkt-profile-meta">
+            <span className={`mkt-sched-pill ${activeProfile.config.tuDong ? 'is-on' : ''}`}>
+              KM {activeProfile.config.tuDong ? 'Bật' : 'Tắt'} · {activeProfile.config.autoAttemptsKm}/{MKT_DAILY_CAP.km}
+            </span>
+            <span className={`mkt-sched-pill ${activeProfile.config.comboBat ? 'is-on' : ''}`}>
+              Combo {activeProfile.config.comboBat ? 'Bật' : 'Tắt'} · {activeProfile.config.autoAttemptsCombo}/{MKT_DAILY_CAP.combo}
+            </span>
+            <span className={`mkt-sched-pill ${activeProfile.config.flashBat ? 'is-on' : ''}`}>
+              Flash {activeProfile.config.flashBat ? 'Bật' : 'Tắt'} ({activeProfile.config.flashCheDo === 1 ? 'Theo SKU' : 'Theo doanh số'}) · {activeProfile.config.autoAttemptsFlash}/{MKT_DAILY_CAP.flash}
+            </span>
+            {activeProfile.config.autoAttemptDay && (
+              <span className="muted" title="Ngày đếm lượt thử tự động gần nhất">
+                ({activeProfile.config.autoAttemptDay})
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="mkt-table-wrap">
           <table className="mkt-table">
@@ -559,7 +527,7 @@ export function MarketingAccountsSubTab({
               {selectedProfileId === null && (
                 <tr>
                   <td colSpan={4} className="mkt-empty-cell">
-                    Chọn một hồ sơ ở trên để xem kết quả theo ngày.
+                    Chọn một hồ sơ ở cột tài khoản bên trái để xem kết quả theo ngày.
                   </td>
                 </tr>
               )}

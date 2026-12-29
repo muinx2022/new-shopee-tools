@@ -1,22 +1,54 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AppUpdateConfigDto,
+  AppUpdateStatusDto,
   BrowserProfileDto,
+  BrowserWindowStateDto,
   DiscoveredShopDto,
   FlowLogEntry,
   FlowProgressState,
   HubConfigDto,
   HubTestResultDto,
-  LoginType,
   LogLevel,
+  MktProgramKind,
   ProfileLane,
+  SaveAppUpdateConfigInput,
   SidecarPingResultDto,
   SyncLatestSnapshotResultDto,
   TabStateDto
 } from '@new-shopee-tools/shared-contracts';
-import { HarvestPanel } from './harvest/HarvestPanel';
-import { MarketingPanel } from './marketing/MarketingPanel';
-import { OrdersPanel } from './orders/OrdersPanel';
-import { ProductManPanel } from './product-man/ProductManPanel';
+import {
+  createInitialOrdersSelectionState,
+  getExportProfileCheckMeta,
+  getOrdersProfileCheckMeta,
+  setOrdersProfilesCheckedBulk,
+  syncOrdersSelectionProfiles,
+  toggleExportProfileShops,
+  toggleOrdersProfileChecked,
+  type OrdersAccShopSelectionState
+} from './components/acc-shop-selection';
+import { AccountInfoPanel } from './account-info/AccountInfoPanel';
+import type { AccountConfigSection } from './components/AccountConfigView';
+import { GlobalAccountSidebar, type SidebarCheckMode } from './components/GlobalAccountSidebar';
+import { formatActiveFlowSummary, hasActiveFlows } from './flow-status-utils';
+import type { MktExternalRunRequest } from './marketing/MarketingPanel';
+import type { ProductManSubTab } from './product-man/types';
+
+const ProductManPanel = React.lazy(() =>
+  import('./product-man/ProductManPanel').then((m) => ({ default: m.ProductManPanel }))
+);
+const OrdersPanel = React.lazy(() =>
+  import('./orders/OrdersPanel').then((m) => ({ default: m.OrdersPanel }))
+);
+const MarketingPanel = React.lazy(() =>
+  import('./marketing/MarketingPanel').then((m) => ({ default: m.MarketingPanel }))
+);
+const HarvestPanel = React.lazy(() =>
+  import('./harvest/HarvestPanel').then((m) => ({ default: m.HarvestPanel }))
+);
+const AccountConfigView = React.lazy(() =>
+  import('./components/AccountConfigView').then((m) => ({ default: m.AccountConfigView }))
+);
 import {
   applyUiThemeToDocument,
   DEFAULT_UI_THEME,
@@ -25,73 +57,24 @@ import {
   type UiTheme
 } from './theme';
 
-type ControlTab = 'profiles' | 'productMan' | 'orders' | 'marketing' | 'harvest' | 'roadmap' | 'hub';
-type SplitRatio = 'third' | 'half';
+type ControlTab =
+  | 'accountInfo'
+  | 'productMan'
+  | 'orders'
+  | 'marketing'
+  | 'harvest'
+  | 'settings';
 
-const SPLIT_RATIO_STORAGE_KEY = 'nst.layout.splitRatio.v2';
+type NonSettingsTab = Exclude<ControlTab, 'settings'>;
 
-interface ProfileFormState {
-  mode: 'closed' | 'create' | 'edit';
-  id?: number;
-  name: string;
-  lane: ProfileLane;
-  loginType: LoginType;
-  subaccountUser: string;
-  proxyUrl: string;
-  notes: string;
-}
-
-const EMPTY_FORM: ProfileFormState = {
-  mode: 'closed',
-  name: '',
-  lane: 'xem',
-  loginType: 'subaccount',
-  subaccountUser: '',
-  proxyUrl: '',
-  notes: ''
+const MODULE_META: Record<ControlTab, { label: string; lane: ProfileLane }> = {
+  accountInfo: { label: 'Thông tin tài khoản', lane: 'xem' },
+  productMan: { label: 'Product Man', lane: 'xem' },
+  orders: { label: 'Check đơn', lane: 'orders' },
+  marketing: { label: 'Marketing', lane: 'marketing' },
+  harvest: { label: 'Scrape Data', lane: 'harvest' },
+  settings: { label: 'Cài đặt', lane: 'xem' }
 };
-
-const ROADMAP_MODULES: Array<{
-  stage: string;
-  title: string;
-  lane: string;
-  status?: string;
-  done?: boolean;
-  desc: string;
-}> = [
-  {
-    stage: 'Giai đoạn 2',
-    title: 'Product Man (Quản lý sản phẩm)',
-    lane: 'xem',
-    status: 'Hoàn thành (M1–M4)',
-    done: true,
-    desc: 'Đồng bộ & quản trị vòng đời SP live/draft/vi phạm, xoá theo xác nhận (M1), xuất Excel hàng loạt (M2), auto upload nhiều shop (M3) và gắn video tự động (M4).'
-  },
-  {
-    stage: 'Giai đoạn 3',
-    title: 'Check đơn & Xử lý đơn',
-    lane: 'orders',
-    status: 'Hoàn thành (O1–O4)',
-    done: true,
-    desc: 'Hoàn tất Check đơn chỉ đọc & đơn trả hàng (O1), đổi địa chỉ & chuẩn bị hàng kèm cảnh báo (O2), lưu/xác thực/tải lại phiếu PDF (O3), đồng bộ Google Sheet, merge cảnh báo Hub & khóa đa máy (O4).'
-  },
-  {
-    stage: 'Giai đoạn 4',
-    title: 'Marketing (KM / Combo / Flash Sale)',
-    lane: 'marketing',
-    status: 'Hoàn thành',
-    done: true,
-    desc: 'Điều phối lịch chạy Chương trình của Shop, Combo Khuyến Mãi và Flash Sale trên tab Seller Centre cô lập.'
-  },
-  {
-    stage: 'Giai đoạn 5',
-    title: 'Scrape Data & Harvest',
-    lane: 'harvest',
-    status: 'Hoàn thành',
-    done: true,
-    desc: 'Thu thập dữ liệu sản phẩm/đối thủ theo từng lane proxy riêng biệt, lưu SQLite cục bộ và đẩy báo cáo tập trung.'
-  }
-];
 
 function formatTime(iso: string): string {
   try {
@@ -102,46 +85,20 @@ function formatTime(iso: string): string {
   }
 }
 
-function formatMaskedProxy(raw: string | null | undefined): string {
-  const trimmed = (raw ?? '').trim();
-  if (!trimmed) return 'IP trực tiếp';
-  try {
-    const parsed = new URL(trimmed);
-    const scheme = parsed.protocol.toLowerCase();
-    const hostPort = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
-    if (parsed.username) {
-      let user = parsed.username;
-      try {
-        user = decodeURIComponent(user);
-      } catch {
-        // keep encoded
-      }
-      return `Proxy: ${scheme}//${user}:***@${hostPort}`;
-    }
-    if (parsed.password) {
-      return `Proxy: ${scheme}//:***@${hostPort}`;
-    }
-    return `Proxy: ${scheme}//${hostPort}`;
-  } catch {
-    return 'Proxy: (không hợp lệ)';
-  }
-}
-
 export function App(): React.ReactElement {
   const api = window.shopeeApp;
 
-  const [activeControlTab, setActiveControlTab] = useState<ControlTab>('profiles');
+  const [activeControlTab, setActiveControlTab] = useState<ControlTab>('accountInfo');
+  const [accountTabCreating, setAccountTabCreating] = useState(false);
+  const [accountTabFocusNonce, setAccountTabFocusNonce] = useState(0);
+  const [sessionRefreshNonce, setSessionRefreshNonce] = useState(0);
+  const [pmActiveSubTab, setPmActiveSubTab] = useState<ProductManSubTab>('syncDelete');
+  const [productManVisited, setProductManVisited] = useState(false);
   const [ordersVisited, setOrdersVisited] = useState(false);
   const [marketingVisited, setMarketingVisited] = useState(false);
   const [harvestVisited, setHarvestVisited] = useState(false);
-  const [splitRatio, setSplitRatio] = useState<SplitRatio>(() => {
-    try {
-      const saved = window.localStorage.getItem(SPLIT_RATIO_STORAGE_KEY);
-      return saved === 'half' || saved === 'third' ? saved : 'half';
-    } catch {
-      return 'half';
-    }
-  });
+  const [settingsVisited, setSettingsVisited] = useState(false);
+
   const [uiTheme, setUiTheme] = useState<UiTheme>(() => {
     try {
       return readStoredUiTheme(window.localStorage);
@@ -156,29 +113,75 @@ export function App(): React.ReactElement {
   }>({ connected: false, lastError: null, info: null });
 
   const [profiles, setProfiles] = useState<BrowserProfileDto[]>([]);
+  const [profilesVersion, setProfilesVersion] = useState(0);
+  const [ordersConfigVersion, setOrdersConfigVersion] = useState(0);
+  const [marketingConfigVersion, setMarketingConfigVersion] = useState(0);
   const [selectedProfileId, setSelectedProfileId] = useState<number | null>(null);
   const selectedProfileIdRef = useRef<number | null>(null);
-  const [profileForm, setProfileForm] = useState<ProfileFormState>(EMPTY_FORM);
-  const [profileBusy, setProfileBusy] = useState(false);
+  selectedProfileIdRef.current = selectedProfileId;
+  const loadProfilesReqRef = useRef(0);
+  const userNavEpochRef = useRef(0);
   const [uiError, setUiError] = useState<string | null>(null);
 
+  // Unified Settings / AccountConfigView state
+  const [settingsViewState, setSettingsViewState] = useState<{
+    mode: 'create' | 'edit';
+    section: AccountConfigSection;
+    profileId: number | null;
+    returnTab: NonSettingsTab | null;
+  }>({
+    mode: 'edit',
+    section: 'all',
+    profileId: null,
+    returnTab: null
+  });
+
+  // Independent per-module multi-account tick states
+  const [ordersSelection, setOrdersSelection] = useState<OrdersAccShopSelectionState>(
+    createInitialOrdersSelectionState
+  );
+  const [mktCheckedIds, setMktCheckedIds] = useState<Set<number>>(() => new Set());
+  const [exportCheckedShopIds, setExportCheckedShopIds] = useState<Set<number>>(() => new Set());
+  const [exportShopsByProfile, setExportShopsByProfile] = useState<Map<number, number[]>>(
+    () => new Map()
+  );
+  const exportShopsByProfileRef = useRef<Map<number, number[]>>(exportShopsByProfile);
+  exportShopsByProfileRef.current = exportShopsByProfile;
+
+  // Marketing single-run trigger from AccountConfigView
+  const [mktExternalRunRequest, setMktExternalRunRequest] = useState<MktExternalRunRequest | null>(
+    null
+  );
+  const mktRunNonceRef = useRef(0);
+
+  // Product Man shared local shop state
   const [shops, setShops] = useState<DiscoveredShopDto[]>([]);
+  const selectedProfileShops = useMemo(
+    () => (selectedProfileId === null ? [] : shops.filter((s) => s.profileId === selectedProfileId)),
+    [shops, selectedProfileId]
+  );
   const [shopSearch, setShopSearch] = useState('');
   const [selectedRowKeys, setSelectedRowKeys] = useState<Set<string>>(new Set());
   const [pushToHub, setPushToHub] = useState(false);
 
   const [inspectedShopId, setInspectedShopId] = useState<number | null>(null);
   const inspectedShop = useMemo(
-    () => (inspectedShopId === null ? null : shops.find((s) => s.id === inspectedShopId) ?? null),
-    [shops, inspectedShopId]
+    () =>
+      inspectedShopId === null
+        ? null
+        : selectedProfileShops.find((s) => s.id === inspectedShopId) ?? null,
+    [selectedProfileShops, inspectedShopId]
   );
   const [inspectedSnapshot, setInspectedSnapshot] = useState<SyncLatestSnapshotResultDto | null>(null);
   const loadShopsReqRef = useRef(0);
   const inspectReqRef = useRef(0);
 
   const [tabs, setTabs] = useState<TabStateDto[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [urlInput, setUrlInput] = useState('');
+  const [browserWindowState, setBrowserWindowState] = useState<BrowserWindowStateDto>({
+    visible: false,
+    focused: false,
+    minimized: false
+  });
 
   const [progress, setProgress] = useState<FlowProgressState>({
     running: false,
@@ -196,54 +199,207 @@ export function App(): React.ReactElement {
   const [hubTokenInput, setHubTokenInput] = useState('');
   const [hubTestResult, setHubTestResult] = useState<HubTestResultDto | null>(null);
   const [hubBusy, setHubBusy] = useState(false);
+  const [hubNotice, setHubNotice] = useState<{ level: 'ok' | 'warn'; text: string } | null>(null);
+
+  const [updaterStatus, setUpdaterStatus] = useState<AppUpdateStatusDto | null>(null);
+  const [updaterConfig, setUpdaterConfig] = useState<AppUpdateConfigDto | null>(null);
+  const [updaterBusy, setUpdaterBusy] = useState(false);
+  const [updaterNotice, setUpdaterNotice] = useState<{ level: 'ok' | 'warn'; text: string } | null>(
+    null
+  );
 
   const [logs, setLogs] = useState<FlowLogEntry[]>([]);
   const [logOpen, setLogOpen] = useState(true);
   const [logFilter, setLogFilter] = useState<'all' | LogLevel>('all');
   const logEndRef = useRef<HTMLDivElement | null>(null);
-  const viewportRef = useRef<HTMLDivElement | null>(null);
 
-  const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) ?? null, [tabs, activeTabId]);
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) ?? null,
     [profiles, selectedProfileId]
   );
+  const activeConfigProfile = useMemo(() => {
+    if (activeControlTab !== 'settings' || settingsViewState.mode !== 'edit') return null;
+    if (settingsViewState.profileId !== null) {
+      return profiles.find((p) => p.id === settingsViewState.profileId) ?? selectedProfile;
+    }
+    return selectedProfile;
+  }, [
+    activeControlTab,
+    settingsViewState.mode,
+    settingsViewState.profileId,
+    profiles,
+    selectedProfile
+  ]);
   const busyProfileIdSet = useMemo(
     () => new Set(progress.busyProfileIds ?? []),
     [progress.busyProfileIds]
   );
-  const selectedProfileBusy = Boolean(selectedProfile && busyProfileIdSet.has(selectedProfile.id));
-  const xemUiBusy = progress.running || selectedProfileBusy;
+  const xemBusyIds = progress.busyModuleProfiles?.xem ?? progress.busyProfileIds ?? [];
+  const ordersBusyIds = progress.busyModuleProfiles?.orders ?? [];
+  const marketingBusyIds = progress.busyModuleProfiles?.marketing ?? [];
+  const xemBusyProfileIdSet = useMemo(() => new Set(xemBusyIds), [xemBusyIds]);
+  const ordersBusyProfileIdSet = useMemo(() => new Set(ordersBusyIds), [ordersBusyIds]);
+  const marketingBusyProfileIdSet = useMemo(() => new Set(marketingBusyIds), [marketingBusyIds]);
 
-  const filteredShops = useMemo(() => {
-    const q = shopSearch.trim().toLowerCase();
-    if (!q) return shops;
-    return shops.filter(
-      (s) =>
-        (s.shopName ?? '').toLowerCase().includes(q) ||
-        (s.shopLogin ?? '').toLowerCase().includes(q) ||
-        s.rowKey.toLowerCase().includes(q) ||
-        String(s.shopId ?? '').includes(q)
+  const attentionByProfile = useMemo(() => {
+    const map = new Map<number, 'verify' | 'login'>();
+    for (const tab of tabs) {
+      if (tab.profileId < 0 || !tab.attentionRequired) continue;
+      const existing = map.get(tab.profileId);
+      if (tab.attentionRequired === 'verify' || !existing) {
+        map.set(tab.profileId, tab.attentionRequired);
+      }
+    }
+    return map;
+  }, [tabs]);
+
+  const attentionTabCount = useMemo(
+    () => tabs.filter((t) => t.attentionRequired !== null).length,
+    [tabs]
+  );
+  const anyFlowRunning = useMemo(() => hasActiveFlows(progress), [progress]);
+  const activeFlowSummary = useMemo(() => formatActiveFlowSummary(progress), [progress]);
+  const canCloseBrowserProcess =
+    anyFlowRunning || tabs.length > 0 || browserWindowState.visible;
+
+  const tabsCookieRefreshSignature = useMemo(
+    () =>
+      tabs
+        .map((t) => `${t.id}|${t.url}|${t.isLoading ? 1 : 0}|${t.title}|${t.attentionRequired ?? ''}`)
+        .join('\n'),
+    [tabs]
+  );
+  const lastTabsSigRef = useRef<string>('');
+  useEffect(() => {
+    if (lastTabsSigRef.current === tabsCookieRefreshSignature) return;
+    lastTabsSigRef.current = tabsCookieRefreshSignature;
+    const timer = window.setTimeout(() => {
+      setSessionRefreshNonce((n) => n + 1);
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [tabsCookieRefreshSignature]);
+
+  const selectedProfileBusyAnyModule = Boolean(
+    selectedProfile && busyProfileIdSet.has(selectedProfile.id)
+  );
+  const selectedSub = selectedProfile?.subaccountUser?.trim().toLowerCase() || null;
+  const isMarketingRunBlocked =
+    Boolean(progress.activeSlots?.includes('marketing')) ||
+    marketingBusyProfileIdSet.size > 0 ||
+    Boolean(selectedProfile && xemBusyProfileIdSet.has(selectedProfile.id)) ||
+    Boolean(
+      selectedSub &&
+        profiles.some(
+          (p) =>
+            xemBusyProfileIdSet.has(p.id) &&
+            (p.subaccountUser ?? '').trim().toLowerCase() === selectedSub
+        )
     );
-  }, [shops, shopSearch]);
+
+  const effectiveSettingsLane = useMemo<ProfileLane>(() => {
+    if (activeControlTab !== 'settings') return MODULE_META[activeControlTab].lane;
+    if (settingsViewState.section === 'orders') return 'orders';
+    if (settingsViewState.section === 'marketing') return 'marketing';
+    if (settingsViewState.returnTab) return MODULE_META[settingsViewState.returnTab].lane;
+    return 'xem';
+  }, [activeControlTab, settingsViewState.section, settingsViewState.returnTab]);
+
+  const isLaneBusyForConfig = useMemo(() => {
+    if (!selectedProfile) return false;
+    switch (effectiveSettingsLane) {
+      case 'orders':
+        return ordersBusyProfileIdSet.has(selectedProfile.id);
+      case 'marketing':
+        return marketingBusyProfileIdSet.has(selectedProfile.id);
+      case 'harvest':
+        return busyProfileIdSet.has(selectedProfile.id);
+      case 'xem':
+      default:
+        return progress.running || xemBusyProfileIdSet.has(selectedProfile.id);
+    }
+  }, [
+    selectedProfile,
+    effectiveSettingsLane,
+    ordersBusyProfileIdSet,
+    marketingBusyProfileIdSet,
+    busyProfileIdSet,
+    progress.running,
+    xemBusyProfileIdSet
+  ]);
 
   const filteredLogs = useMemo(() => {
     if (logFilter === 'all') return logs;
     return logs.filter((l) => l.level === logFilter);
   }, [logs, logFilter]);
 
-  const loadProfiles = useCallback(async () => {
+  const loadProfiles = useCallback(async (): Promise<boolean> => {
+    const reqId = ++loadProfilesReqRef.current;
     try {
       const list = await api.profiles.list();
+      if (loadProfilesReqRef.current !== reqId) return false;
       setProfiles(list);
       setSelectedProfileId((prev) => {
         if (prev !== null && list.some((p) => p.id === prev)) return prev;
-        return null;
+        if (list.length === 0) return null;
+        const firstSorted = [...list].sort((a, b) => a.name.localeCompare(b.name, 'vi'))[0];
+        return firstSorted.id;
       });
+      return true;
     } catch {
       // sidecar may still be booting
+      return false;
     }
   }, [api]);
+
+  // Sync per-module tick sets when profiles list changes
+  useEffect(() => {
+    const profileIds = profiles.map((p) => p.id);
+    const validSet = new Set(profileIds);
+
+    setOrdersSelection((prev) => syncOrdersSelectionProfiles(prev, profileIds));
+
+    setMktCheckedIds((prev) => {
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (validSet.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+
+    // Prune deleted profiles and their shop IDs from Export Excel lifted state
+    const removedShopIds = new Set<number>();
+    let exportMapChanged = false;
+    for (const [pid, shopIds] of exportShopsByProfileRef.current.entries()) {
+      if (!validSet.has(pid)) {
+        exportMapChanged = true;
+        for (const sid of shopIds) removedShopIds.add(sid);
+      }
+    }
+    if (exportMapChanged) {
+      setExportShopsByProfile((prev) => {
+        let changed = false;
+        const next = new Map<number, number[]>();
+        for (const [pid, shopIds] of prev.entries()) {
+          if (validSet.has(pid)) next.set(pid, shopIds);
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }
+    if (removedShopIds.size > 0) {
+      setExportCheckedShopIds((prev) => {
+        let changed = false;
+        const next = new Set<number>();
+        for (const sid of prev) {
+          if (removedShopIds.has(sid)) changed = true;
+          else next.add(sid);
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [profiles]);
 
   const loadShops = useCallback(
     async (profileId: number) => {
@@ -292,14 +448,16 @@ export function App(): React.ReactElement {
     });
     void api.browser.listTabs().then((res) => {
       setTabs(res.tabs);
-      setActiveTabId(res.activeTabId);
     });
+    void api.browser.getWindowState().then(setBrowserWindowState);
     void api.flows.getProgress().then(setProgress);
+    void api.updater.getStatus().then(setUpdaterStatus).catch(() => undefined);
+    void api.updater.getConfig().then(setUpdaterConfig).catch(() => undefined);
 
     const offTabs = api.events.onTabsChanged((payload) => {
       setTabs(payload.tabs);
-      setActiveTabId(payload.activeTabId);
     });
+    const offBrowserWindow = api.events.onBrowserWindowState(setBrowserWindowState);
     const offLog = api.events.onLog((entry) => {
       setLogs((prev) => [...prev.slice(-499), entry]);
     });
@@ -317,26 +475,35 @@ export function App(): React.ReactElement {
         void loadHubConfig();
       }
     });
+    const offUpdater = api.events.onUpdaterStatus((st) => {
+      setUpdaterStatus(st);
+      setUpdaterConfig({
+        githubRepo: st.githubRepo,
+        autoCheck: st.autoCheck,
+        autoDownload: st.autoDownload
+      });
+    });
 
     return () => {
       offTabs();
+      offBrowserWindow();
       offLog();
       offProgress();
       offShops();
       offSidecar();
+      offUpdater();
     };
   }, [api, loadProfiles, loadShops, loadHubConfig]);
 
   useEffect(() => {
-    selectedProfileIdRef.current = selectedProfileId;
     setSelectedRowKeys(new Set());
     setInspectedShopId(null);
     setInspectedSnapshot(null);
+    setShops([]);
     if (selectedProfileId !== null) {
       void loadShops(selectedProfileId);
     } else {
       loadShopsReqRef.current += 1;
-      setShops([]);
     }
   }, [selectedProfileId, loadShops]);
 
@@ -362,26 +529,10 @@ export function App(): React.ReactElement {
   }, [api, activeControlTab, inspectedShop?.id, inspectedShop?.shopId, inspectedShop?.lastSyncAt]);
 
   useEffect(() => {
-    if (activeTab) {
-      setUrlInput(activeTab.url);
-    } else {
-      setUrlInput('');
-    }
-  }, [activeTab?.id, activeTab?.url]);
-
-  useEffect(() => {
     if (logOpen) {
       logEndRef.current?.scrollIntoView({ block: 'end' });
     }
   }, [logs.length, logOpen]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(SPLIT_RATIO_STORAGE_KEY, splitRatio);
-    } catch {
-      // ignore storage errors
-    }
-  }, [splitRatio]);
 
   useEffect(() => {
     applyUiThemeToDocument(uiTheme, document);
@@ -392,34 +543,6 @@ export function App(): React.ReactElement {
     }
   }, [uiTheme]);
 
-  // Track viewport placeholder bounds and sync to Electron Main WebContentsView
-  useEffect(() => {
-    const el = viewportRef.current;
-    if (!el) return;
-
-    const sendBounds = () => {
-      const r = el.getBoundingClientRect();
-      void api.browser.setViewportBounds({
-        x: Math.round(r.left),
-        y: Math.round(r.top),
-        width: Math.round(r.width),
-        height: Math.round(r.height)
-      });
-    };
-
-    sendBounds();
-    const rafId = window.requestAnimationFrame(sendBounds);
-    const ro = new ResizeObserver(sendBounds);
-    ro.observe(el);
-    window.addEventListener('resize', sendBounds);
-
-    return () => {
-      window.cancelAnimationFrame(rafId);
-      ro.disconnect();
-      window.removeEventListener('resize', sendBounds);
-    };
-  }, [api, activeTabId, splitRatio]);
-
   const runUiAction = useCallback(async (label: string, fn: () => Promise<unknown>) => {
     setUiError(null);
     try {
@@ -429,102 +552,221 @@ export function App(): React.ReactElement {
     }
   }, []);
 
-  const handleSaveProfile = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const name = profileForm.name.trim();
-    if (!name) return;
-
-    setProfileBusy(true);
-    setUiError(null);
-    try {
-      const saved = await api.profiles.save({
-        id: profileForm.mode === 'edit' ? profileForm.id ?? null : null,
-        name,
-        lane: profileForm.lane,
-        loginType: profileForm.loginType,
-        subaccountUser: profileForm.subaccountUser.trim() || null,
-        proxyUrl: profileForm.proxyUrl.trim() || null,
-        notes: profileForm.notes.trim() || null
-      });
-      await loadProfiles();
-      if (profileForm.mode === 'create') {
-        setSelectedProfileId(saved.id);
-      }
-      setProfileForm(EMPTY_FORM);
-    } catch (err) {
-      setUiError(`Lưu hồ sơ thất bại: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setProfileBusy(false);
+  const switchToModuleTab = useCallback((tab: ControlTab) => {
+    userNavEpochRef.current += 1;
+    if (tab === 'productMan') setProductManVisited(true);
+    else if (tab === 'orders') setOrdersVisited(true);
+    else if (tab === 'marketing') setMarketingVisited(true);
+    else if (tab === 'harvest') setHarvestVisited(true);
+    else if (tab === 'settings') setSettingsVisited(true);
+    setActiveControlTab(tab);
+    setAccountTabCreating(false);
+    if (tab === 'settings') {
+      setSettingsViewState((prev) => ({
+        mode: 'edit',
+        section: prev.mode === 'create' ? 'all' : prev.section,
+        profileId: selectedProfileIdRef.current,
+        returnTab: null
+      }));
+    } else {
+      setSettingsViewState((prev) =>
+        prev.mode === 'create' || prev.returnTab !== null
+          ? {
+              ...prev,
+              mode: 'edit',
+              section: prev.mode === 'create' ? 'all' : prev.section,
+              returnTab: null
+            }
+          : prev
+      );
     }
-  };
+  }, []);
 
-  const handleEditSelectedProfile = () => {
-    if (!selectedProfile) return;
+  const openAccountConfig = useCallback(
+    (section: AccountConfigSection = 'all') => {
+      if (section !== 'hub' && !selectedProfileId) return;
+      userNavEpochRef.current += 1;
+      setUiError(null);
+      setSettingsVisited(true);
+      setSettingsViewState((prev) => ({
+        mode: 'edit',
+        section,
+        profileId: selectedProfileId,
+        returnTab: activeControlTab !== 'settings' ? activeControlTab : prev.returnTab
+      }));
+      setActiveControlTab('settings');
+    },
+    [selectedProfileId, activeControlTab]
+  );
+
+  const handleOpenCreateProfile = useCallback(() => {
+    userNavEpochRef.current += 1;
     setUiError(null);
-    setProfileForm({
-      mode: 'edit',
-      id: selectedProfile.id,
-      name: selectedProfile.name,
-      lane: selectedProfile.lane,
-      loginType: selectedProfile.loginType,
-      subaccountUser: selectedProfile.subaccountUser ?? '',
-      proxyUrl: selectedProfile.proxyUrl ?? '',
-      notes: selectedProfile.notes ?? ''
-    });
-  };
-
-  const handleDeleteSelectedProfile = async () => {
-    if (!selectedProfile) return;
-    if (!window.confirm(`Xoá hồ sơ "${selectedProfile.name}" và toàn bộ shop liên quan trong SQLite?`)) {
+    if (activeControlTab === 'accountInfo') {
+      setAccountTabCreating(true);
       return;
     }
-    setProfileBusy(true);
-    setUiError(null);
-    try {
-      await api.profiles.delete(selectedProfile.id);
-      await loadProfiles();
-    } catch (err) {
-      setUiError(`Xoá hồ sơ thất bại: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setProfileBusy(false);
-    }
-  };
+    setSettingsVisited(true);
+    setSettingsViewState((prev) => ({
+      mode: 'create',
+      section: 'profile',
+      profileId: null,
+      returnTab: activeControlTab !== 'settings' ? activeControlTab : prev.returnTab
+    }));
+    setActiveControlTab('settings');
+  }, [activeControlTab]);
 
-  const handleInspectShop = (shop: DiscoveredShopDto) => {
-    setInspectedShopId(shop.id);
-    if (!shop.shopId) {
-      setInspectedSnapshot(null);
-    }
-  };
+  const handleOpenEditProfileFromSidebar = useCallback(
+    (profileId: number) => {
+      userNavEpochRef.current += 1;
+      setUiError(null);
+      setSelectedProfileId(profileId);
+      setAccountTabCreating(false);
+      setSettingsVisited(true);
+      setSettingsViewState((prev) => ({
+        mode: 'edit',
+        section: prev.mode === 'create' || prev.section === 'hub' ? 'all' : prev.section,
+        profileId,
+        returnTab: activeControlTab !== 'settings' ? activeControlTab : prev.returnTab
+      }));
+      setActiveControlTab('settings');
+    },
+    [activeControlTab]
+  );
 
-  const toggleShopCheck = (rowKey: string) => {
-    setSelectedRowKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(rowKey)) next.delete(rowKey);
-      else next.add(rowKey);
-      return next;
+  const handleSelectProfileFromSidebar = useCallback(
+    (profileId: number) => {
+      userNavEpochRef.current += 1;
+      setSelectedProfileId(profileId);
+      if (activeControlTab === 'accountInfo') {
+        setAccountTabCreating(false);
+        return;
+      }
+      if (activeControlTab === 'settings') {
+        setSettingsViewState((prev) => ({
+          ...prev,
+          mode: 'edit',
+          section: prev.mode === 'create' ? 'all' : prev.section,
+          profileId
+        }));
+      }
+    },
+    [activeControlTab]
+  );
+
+  const handleCloseAccountConfig = useCallback(() => {
+    userNavEpochRef.current += 1;
+    if (settingsViewState.returnTab !== null) {
+      const target = settingsViewState.returnTab;
+      if (target === 'productMan') setProductManVisited(true);
+      else if (target === 'orders') setOrdersVisited(true);
+      else if (target === 'marketing') setMarketingVisited(true);
+      else if (target === 'harvest') setHarvestVisited(true);
+      setSettingsViewState((prev) => ({
+        mode: 'edit',
+        section: prev.mode === 'create' ? 'all' : prev.section,
+        profileId: null,
+        returnTab: null
+      }));
+      setActiveControlTab(target);
+      return;
+    }
+    setSettingsViewState({
+      mode: 'edit',
+      section: 'all',
+      profileId: selectedProfileIdRef.current,
+      returnTab: null
     });
-  };
+  }, [settingsViewState.returnTab]);
 
-  const toggleAllVisibleShops = () => {
-    if (filteredShops.length === 0) return;
-    const allSelected = filteredShops.every((s) => selectedRowKeys.has(s.rowKey));
-    if (allSelected) {
-      setSelectedRowKeys(new Set());
-    } else {
-      setSelectedRowKeys(new Set(filteredShops.map((s) => s.rowKey)));
-    }
-  };
+  const handleProfileSaved = useCallback(
+    async (saved: BrowserProfileDto, wasCreate: boolean) => {
+      const startNavEpoch = userNavEpochRef.current;
+      const committed = await loadProfiles();
+      if (committed) setProfilesVersion((v) => v + 1);
+      if (wasCreate && userNavEpochRef.current === startNavEpoch) {
+        setSelectedProfileId(saved.id);
+        if (activeControlTab === 'accountInfo') {
+          setAccountTabCreating(false);
+          setAccountTabFocusNonce((n) => n + 1);
+        } else {
+          setSettingsVisited(true);
+          setSettingsViewState((prev) => ({
+            ...prev,
+            mode: 'edit',
+            section: 'all',
+            profileId: saved.id
+          }));
+          setActiveControlTab('settings');
+        }
+      }
+    },
+    [loadProfiles, activeControlTab]
+  );
 
-  const handleNavigateSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeTabId || !urlInput.trim()) return;
-    void api.browser.navigate(activeTabId, urlInput.trim());
-  };
+  const handleProfileDeleted = useCallback(
+    async (deletedId: number) => {
+      const committed = await loadProfiles();
+      if (committed) setProfilesVersion((v) => v + 1);
+      setSettingsViewState((prev) =>
+        prev.profileId === deletedId ? { ...prev, profileId: null } : prev
+      );
+    },
+    [loadProfiles]
+  );
+
+  const handleAccountSettingsChanged = useCallback(
+    (scope: 'orders' | 'marketing' | 'all' = 'all') => {
+      if (scope === 'orders' || scope === 'all') {
+        setOrdersConfigVersion((v) => v + 1);
+      }
+      if (scope === 'marketing' || scope === 'all') {
+        setMarketingConfigVersion((v) => v + 1);
+      }
+    },
+    []
+  );
+
+  const handleStartMarketingSingleRun = useCallback(
+    async (
+      profileId: number,
+      program: MktProgramKind,
+      opts?: {
+        diagnosticMode?: MktProgramKind | null;
+        customTenKm?: string | null;
+        customTenCombo?: string | null;
+        customNgayBatDau?: string | null;
+      }
+    ) => {
+      userNavEpochRef.current += 1;
+      setSelectedProfileId(profileId);
+      setMarketingVisited(true);
+      setActiveControlTab('marketing');
+      setSettingsViewState((prev) => ({
+        ...prev,
+        mode: 'edit',
+        profileId: null,
+        returnTab: null
+      }));
+      mktRunNonceRef.current += 1;
+      setMktExternalRunRequest({
+        nonce: mktRunNonceRef.current,
+        profileId,
+        program,
+        opts
+      });
+    },
+    []
+  );
+
+  const handleExternalMktRunHandled = useCallback(() => {
+    setMktExternalRunRequest(null);
+  }, []);
 
   const handleSaveHub = async (e: React.FormEvent) => {
     e.preventDefault();
     setHubBusy(true);
+    setHubNotice(null);
     setUiError(null);
     try {
       const hasNewToken = hubTokenInput.trim().length > 0;
@@ -537,6 +779,7 @@ export function App(): React.ReactElement {
       });
       setHubConfig(res.config);
       setHubTokenInput('');
+      setHubNotice({ level: 'ok', text: 'Đã lưu cấu hình kết nối Hub.' });
     } catch (err) {
       setUiError(`Lưu cấu hình Hub thất bại: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -546,6 +789,7 @@ export function App(): React.ReactElement {
 
   const handleTestHub = async () => {
     setHubBusy(true);
+    setHubNotice(null);
     setUiError(null);
     try {
       const res = await api.hub.testConnection();
@@ -557,13 +801,214 @@ export function App(): React.ReactElement {
     }
   };
 
-  const sampleItems = useMemo(() => {
-    return inspectedSnapshot?.sampleItems?.slice(0, 15) ?? [];
-  }, [inspectedSnapshot]);
+  const handleCheckUpdates = useCallback(async () => {
+    setUpdaterBusy(true);
+    setUpdaterNotice(null);
+    setUiError(null);
+    try {
+      const st = await api.updater.checkForUpdates({ manual: true });
+      setUpdaterStatus(st);
+      if (st.stage === 'up-to-date') {
+        setUpdaterNotice({ level: 'ok', text: `Đang dùng phiên bản mới nhất (v${st.currentVersion}).` });
+      } else if (st.stage === 'available' && !st.isPackaged) {
+        setUpdaterNotice({
+          level: 'warn',
+          text: `Có bản mới v${st.latestVersion}, nhưng chế độ Dev không tự tải đè.`
+        });
+      }
+    } catch (err) {
+      setUiError(`Kiểm tra cập nhật thất bại: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setUpdaterBusy(false);
+    }
+  }, [api]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    setUpdaterBusy(true);
+    setUpdaterNotice(null);
+    setUiError(null);
+    try {
+      const st = await api.updater.downloadUpdate();
+      setUpdaterStatus(st);
+      if (st.stage === 'error' && st.error) {
+        setUiError(st.error);
+      }
+    } catch (err) {
+      setUiError(`Tải bản cập nhật thất bại: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setUpdaterBusy(false);
+    }
+  }, [api]);
+
+  const handleInstallAndRestart = useCallback(async () => {
+    const targetVer = updaterStatus?.latestVersion ?? '';
+    if (anyFlowRunning) {
+      const confirmed = window.confirm(
+        `Đang có tác vụ tự động chạy (${activeFlowSummary}). Dừng tác vụ để cài đè bản v${targetVer} và tự khởi động lại ngay?`
+      );
+      if (!confirmed) return;
+    }
+    setUpdaterBusy(true);
+    setUiError(null);
+    try {
+      const res = await api.updater.installAndRestart();
+      if (!res.ok) {
+        setUiError(res.error ?? 'Không thể khởi chạy cài đặt bản cập nhật.');
+      }
+    } catch (err) {
+      setUiError(`Cài đặt bản cập nhật thất bại: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setUpdaterBusy(false);
+    }
+  }, [api, anyFlowRunning, activeFlowSummary, updaterStatus?.latestVersion]);
+
+  const handleSaveUpdaterConfig = useCallback(
+    async (input: SaveAppUpdateConfigInput) => {
+      setUpdaterBusy(true);
+      setUpdaterNotice(null);
+      setUiError(null);
+      try {
+        const saved = await api.updater.saveConfig(input);
+        setUpdaterConfig(saved);
+        setUpdaterNotice({ level: 'ok', text: 'Đã lưu cấu hình cập nhật tự động.' });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setUpdaterNotice({ level: 'warn', text: msg });
+        setUiError(`Lưu cấu hình cập nhật thất bại: ${msg}`);
+      } finally {
+        setUpdaterBusy(false);
+      }
+    },
+    [api]
+  );
+
+  // Compute global sidebar check mode & status pills per active module
+  const sidebarCheckMode = useMemo<SidebarCheckMode>(() => {
+    if (activeControlTab === 'orders') {
+      return {
+        enabled: true,
+        moduleLabel: 'Check đơn',
+        getMeta: (p) => {
+          const m = getOrdersProfileCheckMeta(ordersSelection, p.id, p.shopCount);
+          const badgeText = m.isCustomSubset
+            ? `${m.selectedCount}/${m.totalCount} shop`
+            : `${m.totalCount} shop`;
+          return {
+            checked: m.checked,
+            indeterminate: m.indeterminate,
+            badgeText,
+            isCustomSubset: m.isCustomSubset
+          };
+        },
+        onToggle: (pid) => setOrdersSelection((prev) => toggleOrdersProfileChecked(prev, pid)),
+        onBulkSet: (visibleIds, checked) =>
+          setOrdersSelection((prev) => setOrdersProfilesCheckedBulk(prev, visibleIds, checked))
+      };
+    }
+
+    if (activeControlTab === 'marketing') {
+      return {
+        enabled: true,
+        moduleLabel: 'Marketing',
+        getMeta: (p) => ({
+          checked: mktCheckedIds.has(p.id),
+          badgeText: `${p.shopCount} shop`
+        }),
+        onToggle: (pid) =>
+          setMktCheckedIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(pid)) next.delete(pid);
+            else next.add(pid);
+            return next;
+          }),
+        onBulkSet: (visibleIds, checked) =>
+          setMktCheckedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of visibleIds) {
+              if (checked) next.add(id);
+              else next.delete(id);
+            }
+            return next;
+          })
+      };
+    }
+
+    if (activeControlTab === 'productMan' && pmActiveSubTab === 'exportExcel') {
+      return {
+        enabled: true,
+        moduleLabel: 'Xuất Excel',
+        getMeta: (p) => {
+          const m = getExportProfileCheckMeta(
+            p.id,
+            exportShopsByProfile,
+            exportCheckedShopIds,
+            p.shopCount
+          );
+          const badgeText =
+            m.totalCount > 0 && m.selectedCount > 0
+              ? `${m.selectedCount}/${m.totalCount} shop`
+              : `${m.totalCount} shop`;
+          return {
+            checked: m.checked,
+            indeterminate: m.indeterminate,
+            badgeText,
+            isCustomSubset: m.indeterminate
+          };
+        },
+        isCheckboxDisabled: (p) => (exportShopsByProfile.get(p.id)?.length ?? 0) === 0,
+        onToggle: (pid) =>
+          setExportCheckedShopIds((prev) =>
+            toggleExportProfileShops(pid, exportShopsByProfile, prev)
+          ),
+        onBulkSet: (visibleIds, checked) =>
+          setExportCheckedShopIds((prev) => {
+            const next = new Set(prev);
+            for (const pid of visibleIds) {
+              const shopIds = exportShopsByProfile.get(pid) ?? [];
+              for (const sid of shopIds) {
+                if (checked) next.add(sid);
+                else next.delete(sid);
+              }
+            }
+            return next;
+          })
+      };
+    }
+
+    return { enabled: false };
+  }, [
+    activeControlTab,
+    pmActiveSubTab,
+    ordersSelection,
+    mktCheckedIds,
+    exportShopsByProfile,
+    exportCheckedShopIds
+  ]);
+
+  const sidebarBusyIds = useMemo<ReadonlySet<number>>(() => {
+    if (activeControlTab === 'orders') return ordersBusyProfileIdSet;
+    if (activeControlTab === 'marketing') return marketingBusyProfileIdSet;
+    if (activeControlTab === 'productMan') return xemBusyProfileIdSet;
+    return busyProfileIdSet;
+  }, [
+    activeControlTab,
+    ordersBusyProfileIdSet,
+    marketingBusyProfileIdSet,
+    xemBusyProfileIdSet,
+    busyProfileIdSet
+  ]);
+
+  const sidebarDisabled = activeControlTab === 'orders' && ordersBusyProfileIdSet.size > 0;
+  const activeConfigProfileId =
+    activeControlTab === 'settings' &&
+    settingsViewState.mode === 'edit' &&
+    settingsViewState.section !== 'hub'
+      ? (activeConfigProfile?.id ?? null)
+      : null;
 
   return (
-    <div className="app-shell" data-split={splitRatio}>
-      {/* Left Control Panel */}
+    <div className="app-shell">
+      {/* Control Window Panel (100% width) */}
       <aside className="control-panel">
         <header className="panel-header">
           <div className="brand-group">
@@ -574,25 +1019,43 @@ export function App(): React.ReactElement {
             </div>
           </div>
           <div className="header-actions">
-            <div className="split-toggle" role="group" aria-label="Tỷ lệ bố cục">
+            <div className="split-toggle" role="group" aria-label="Cửa sổ Trình duyệt">
               <button
                 type="button"
-                className={`split-btn ${splitRatio === 'half' ? 'active' : ''}`}
-                title="Chia đôi 1/2 điều khiển · 1/2 trình duyệt"
-                aria-pressed={splitRatio === 'half'}
-                onClick={() => setSplitRatio('half')}
+                className={`split-btn ${browserWindowState.visible && !browserWindowState.minimized ? 'active' : ''}${attentionTabCount > 0 ? ' has-attention' : ''}`}
+                title={
+                  attentionTabCount > 0
+                    ? `Có ${attentionTabCount} tab cần xác minh/đăng nhập — bấm để mở cửa sổ trình duyệt`
+                    : 'Mở hoặc đưa cửa sổ Trình duyệt đa hồ sơ lên trước'
+                }
+                onClick={() => void api.browser.showWindow()}
               >
-                1/2
+                {attentionTabCount > 0 ? '⚠️' : '🌐'} Trình duyệt ({tabs.length})
               </button>
-              <button
-                type="button"
-                className={`split-btn ${splitRatio === 'third' ? 'active' : ''}`}
-                title="Bố cục 1/3 điều khiển · 2/3 trình duyệt"
-                aria-pressed={splitRatio === 'third'}
-                onClick={() => setSplitRatio('third')}
-              >
-                1/3
-              </button>
+              {browserWindowState.visible && (
+                <button
+                  type="button"
+                  className="split-btn"
+                  title="Chỉ ẩn cửa sổ trình duyệt (các tab và tác vụ vẫn tiếp tục chạy ngầm)"
+                  onClick={() => void api.browser.hideWindow()}
+                >
+                  Ẩn
+                </button>
+              )}
+              {canCloseBrowserProcess && (
+                <button
+                  type="button"
+                  className="split-btn split-btn-danger"
+                  title="Dừng toàn bộ tác vụ đang chạy, đóng hết tab và đóng cửa sổ trình duyệt"
+                  onClick={() =>
+                    void runUiAction('Đóng tiến trình trình duyệt', () =>
+                      api.browser.stopAndClose()
+                    )
+                  }
+                >
+                  ✕ Đóng tiến trình
+                </button>
+              )}
             </div>
             <div className="split-toggle" role="group" aria-label="Giao diện Sáng / Tối">
               <button
@@ -618,663 +1081,453 @@ export function App(): React.ReactElement {
               <span className={`status-dot ${sidecarStatus.connected ? 'ok' : 'err'}`} />
               <span>{sidecarStatus.connected ? 'Sidecar OK' : 'Mất kết nối'}</span>
             </div>
+            {updaterStatus && updaterStatus.stage === 'downloaded' && (
+              <button
+                type="button"
+                className="updater-btn updater-btn-ready"
+                disabled={updaterBusy}
+                title={`Đã tải sẵn bản v${updaterStatus.latestVersion}. Bấm để cài đè và tự khởi động lại.`}
+                onClick={() => void handleInstallAndRestart()}
+              >
+                🔄 Cập nhật &amp; Khởi động lại (v{updaterStatus.latestVersion})
+              </button>
+            )}
+            {updaterStatus && updaterStatus.stage === 'installing' && (
+              <button
+                type="button"
+                className="updater-btn updater-btn-ready"
+                disabled
+              >
+                ⏳ Đang cài đè &amp; mở lại...
+              </button>
+            )}
+            {updaterStatus && updaterStatus.stage === 'downloading' && (
+              <button
+                type="button"
+                className="updater-btn updater-btn-downloading"
+                style={{ '--dl-pct': `${updaterStatus.downloadPercent ?? 0}%` } as React.CSSProperties}
+                title={`Đang tải v${updaterStatus.latestVersion}: ${(updaterStatus.transferredBytes / 1048576).toFixed(1)} MB${updaterStatus.totalBytes > 0 ? ` / ${(updaterStatus.totalBytes / 1048576).toFixed(1)} MB` : ''}`}
+                onClick={() => openAccountConfig('hub')}
+              >
+                <span>
+                  ⬇ Đang tải v{updaterStatus.latestVersion} ({updaterStatus.downloadPercent ?? 0}%)
+                </span>
+              </button>
+            )}
+            {updaterStatus && updaterStatus.stage === 'available' && (
+              <button
+                type="button"
+                className="updater-btn updater-btn-available"
+                disabled={updaterBusy}
+                title={
+                  updaterStatus.isPackaged
+                    ? `Có bản mới v${updaterStatus.latestVersion}. Bấm để tải bộ cài.`
+                    : `Có bản mới v${updaterStatus.latestVersion} (đang chạy Dev — không tự tải đè).`
+                }
+                onClick={() => void handleDownloadUpdate()}
+              >
+                ⬇ Tải bản mới v{updaterStatus.latestVersion}
+              </button>
+            )}
+            {updaterStatus && updaterStatus.stage === 'checking' && (
+              <span className="status-pill" title="Đang kiểm tra bản cập nhật mới từ GitHub...">
+                ↻ Đang kiểm tra...
+              </span>
+            )}
+            {updaterStatus &&
+              (updaterStatus.stage === 'idle' ||
+                updaterStatus.stage === 'up-to-date' ||
+                updaterStatus.stage === 'unsupported' ||
+                updaterStatus.stage === 'error') && (
+                <button
+                  type="button"
+                  className="updater-btn updater-btn-version"
+                  disabled={updaterBusy}
+                  title={
+                    updaterStatus.stage === 'error'
+                      ? updaterStatus.error ?? 'Kiểm tra cập nhật gặp lỗi — bấm để thử lại'
+                      : updaterStatus.stage === 'up-to-date'
+                        ? `Đang ở phiên bản mới nhất (v${updaterStatus.currentVersion}) — bấm để kiểm tra lại`
+                        : updaterStatus.stage === 'unsupported'
+                          ? `Chế độ Dev (v${updaterStatus.currentVersion}) — bấm để kiểm tra bản mới trên GitHub`
+                          : `Phiên bản v${updaterStatus.currentVersion} — bấm để kiểm tra cập nhật`
+                  }
+                  onClick={() => void handleCheckUpdates()}
+                >
+                  {updaterStatus.stage === 'error' && (
+                    <span className="updater-dot-err" aria-hidden="true" />
+                  )}
+                  <span>v{updaterStatus.currentVersion}</span>
+                </button>
+              )}
           </div>
         </header>
 
-        <nav className="panel-tabs">
-          <button
-            type="button"
-            className={`panel-tab ${activeControlTab === 'profiles' ? 'active' : ''}`}
-            onClick={() => setActiveControlTab('profiles')}
-          >
-            Hồ sơ & Shop
-          </button>
-          <button
-            type="button"
-            className={`panel-tab ${activeControlTab === 'productMan' ? 'active' : ''}`}
-            onClick={() => setActiveControlTab('productMan')}
-          >
-            Product Man
-          </button>
-          <button
-            type="button"
-            className={`panel-tab ${activeControlTab === 'orders' ? 'active' : ''}`}
-            onClick={() => {
-              setOrdersVisited(true);
-              setActiveControlTab('orders');
-            }}
-          >
-            Check đơn
-          </button>
-          <button
-            type="button"
-            className={`panel-tab ${activeControlTab === 'marketing' ? 'active' : ''}`}
-            onClick={() => {
-              setMarketingVisited(true);
-              setActiveControlTab('marketing');
-            }}
-          >
-            Marketing
-          </button>
-          <button
-            type="button"
-            className={`panel-tab ${activeControlTab === 'harvest' ? 'active' : ''}`}
-            onClick={() => {
-              setHarvestVisited(true);
-              setActiveControlTab('harvest');
-            }}
-          >
-            Scrape Data
-          </button>
-          <button
-            type="button"
-            className={`panel-tab ${activeControlTab === 'roadmap' ? 'active' : ''}`}
-            onClick={() => setActiveControlTab('roadmap')}
-          >
-            Lộ trình
-          </button>
-          <button
-            type="button"
-            className={`panel-tab ${activeControlTab === 'hub' ? 'active' : ''}`}
-            onClick={() => setActiveControlTab('hub')}
-          >
-            Hub
-          </button>
-        </nav>
+        <div className="control-workspace">
+          <GlobalAccountSidebar
+            profiles={profiles}
+            selectedProfileId={selectedProfileId}
+            activeConfigProfileId={activeConfigProfileId}
+            isCreatingProfile={
+              (activeControlTab === 'settings' && settingsViewState.mode === 'create') ||
+              (activeControlTab === 'accountInfo' && accountTabCreating)
+            }
+            sidecarConnected={sidecarStatus.connected}
+            disabled={sidebarDisabled}
+            busyProfileIds={sidebarBusyIds}
+            attentionByProfile={attentionByProfile}
+            checkMode={sidebarCheckMode}
+            onSelectProfile={handleSelectProfileFromSidebar}
+            onOpenCreateProfile={handleOpenCreateProfile}
+            onOpenEditProfile={handleOpenEditProfileFromSidebar}
+          />
 
-        {progress.running && (
-          <div className="global-flow-bar" role="status" aria-live="polite">
-            <span className="global-flow-bar-msg" title={progress.message}>
-              ⏳ {progress.message}
-              {progress.total ? ` (${progress.currentIndex ?? 0}/${progress.total})` : ''}
-            </span>
-            <button
-              type="button"
-              className="btn btn-xs btn-stop-now"
-              onClick={() => void runUiAction('Dừng ngay', () => api.flows.stopActiveFlow())}
-            >
-              ⏹ Dừng ngay
-            </button>
-          </div>
-        )}
-
-        <div className="panel-body">
-          {uiError && (
-            <div className="error-banner" role="alert">
-              <span style={{ flex: 1 }}>{uiError}</span>
-              <button type="button" className="btn btn-xs btn-ghost" onClick={() => setUiError(null)}>
-                ×
+          <div className="module-workspace">
+            <nav className="panel-tabs" aria-label="Module chức năng">
+              <button
+                type="button"
+                className={`panel-tab ${activeControlTab === 'accountInfo' ? 'active' : ''}`}
+                aria-current={activeControlTab === 'accountInfo' ? 'page' : undefined}
+                onClick={() => switchToModuleTab('accountInfo')}
+              >
+                <svg className="panel-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+                  <circle cx="12" cy="7" r="4" />
+                </svg>
+                <span>Thông tin tài khoản</span>
               </button>
-            </div>
-          )}
+              <button
+                type="button"
+                className={`panel-tab ${activeControlTab === 'productMan' ? 'active' : ''}`}
+                aria-current={activeControlTab === 'productMan' ? 'page' : undefined}
+                onClick={() => switchToModuleTab('productMan')}
+              >
+                <svg className="panel-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M16.5 9.4 7.55 4.24" />
+                  <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+                  <polyline points="3.29 7 12 12 20.71 7" />
+                  <line x1="12" y1="22" x2="12" y2="12" />
+                </svg>
+                <span>Product Man</span>
+              </button>
+              <button
+                type="button"
+                className={`panel-tab ${activeControlTab === 'orders' ? 'active' : ''}`}
+                aria-current={activeControlTab === 'orders' ? 'page' : undefined}
+                onClick={() => switchToModuleTab('orders')}
+              >
+                <svg className="panel-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+                  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+                  <path d="m9 14 2 2 4-4" />
+                </svg>
+                <span>Check đơn</span>
+              </button>
+              <button
+                type="button"
+                className={`panel-tab ${activeControlTab === 'marketing' ? 'active' : ''}`}
+                aria-current={activeControlTab === 'marketing' ? 'page' : undefined}
+                onClick={() => switchToModuleTab('marketing')}
+              >
+                <svg className="panel-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="m3 11 18-5v12L3 14v-3z" />
+                  <path d="M11.6 16.8a3 3 0 1 1-5.8-1.6" />
+                </svg>
+                <span>Marketing</span>
+              </button>
+              <button
+                type="button"
+                className={`panel-tab ${activeControlTab === 'harvest' ? 'active' : ''}`}
+                aria-current={activeControlTab === 'harvest' ? 'page' : undefined}
+                onClick={() => switchToModuleTab('harvest')}
+              >
+                <svg className="panel-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <ellipse cx="12" cy="5" rx="9" ry="3" />
+                  <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
+                  <path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3" />
+                </svg>
+                <span>Scrape Data</span>
+              </button>
+              <button
+                type="button"
+                className={`panel-tab ${activeControlTab === 'settings' ? 'active' : ''}`}
+                aria-current={activeControlTab === 'settings' ? 'page' : undefined}
+                onClick={() => switchToModuleTab('settings')}
+              >
+                <svg className="panel-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                </svg>
+                <span>Cài đặt</span>
+              </button>
+            </nav>
 
-          {activeControlTab === 'profiles' && (
-            <>
-              {/* Profile Selector */}
-              <section className="card">
-                <div className="card-title-row">
-                  <span className="card-title">Hồ sơ trình duyệt</span>
-                  <div className="row">
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-primary"
-                      onClick={() => {
-                        setUiError(null);
-                        setProfileForm({ ...EMPTY_FORM, mode: 'create' });
-                      }}
-                      disabled={!sidecarStatus.connected || profileBusy}
-                    >
-                      + Thêm
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={handleEditSelectedProfile}
-                      disabled={!selectedProfile || profileBusy}
-                    >
-                      Sửa
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-danger"
-                      onClick={() => void handleDeleteSelectedProfile()}
-                      disabled={!selectedProfile || profileBusy}
-                    >
-                      Xoá
-                    </button>
-                  </div>
-                </div>
-
-                <select
-                  className="select"
-                  value={selectedProfileId ?? ''}
-                  onChange={(e) => setSelectedProfileId(e.target.value ? Number(e.target.value) : null)}
-                >
-                  <option value="">
-                    {profiles.length === 0 ? '(Chưa có hồ sơ)' : '-- Vui lòng chọn acc --'}
-                  </option>
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} [{p.lane}] ({p.shopCount} shop)
-                    </option>
-                  ))}
-                </select>
-
-                {!selectedProfile && (
-                  <div className="empty-profile-notice">Vui lòng chọn acc trước.</div>
-                )}
-
-                {selectedProfile && (
-                  <div className="row-wrap muted">
-                    <span className="badge badge-lane">{selectedProfile.lane}</span>
-                    <span>{selectedProfile.loginType === 'subaccount' ? 'Subaccount' : 'Đăng nhập thẳng'}</span>
-                    <span>•</span>
-                    <span>{formatMaskedProxy(selectedProfile.proxyUrl)}</span>
-                  </div>
-                )}
-
-                {profileForm.mode !== 'closed' && (
-                  <form className="card" style={{ marginTop: 4 }} onSubmit={(e) => void handleSaveProfile(e)}>
-                    <div className="card-title">{profileForm.mode === 'create' ? 'Tạo hồ sơ mới' : 'Sửa hồ sơ'}</div>
-                    <div className="field">
-                      <label>Tên hồ sơ</label>
-                      <input
-                        className="input"
-                        required
-                        value={profileForm.name}
-                        onChange={(e) => setProfileForm((f) => ({ ...f, name: e.target.value }))}
-                        placeholder="Ví dụ: Subaccount Team A"
-                      />
-                    </div>
-                    <div className="grid-2">
-                      <div className="field">
-                        <label>Lane</label>
-                        <select
-                          className="select"
-                          value={profileForm.lane}
-                          onChange={(e) => setProfileForm((f) => ({ ...f, lane: e.target.value as ProfileLane }))}
-                        >
-                          <option value="xem">xem (Product Man)</option>
-                          <option value="orders">orders (Check đơn)</option>
-                          <option value="marketing">marketing</option>
-                          <option value="harvest">harvest</option>
-                        </select>
-                      </div>
-                      <div className="field">
-                        <label>Kiểu đăng nhập</label>
-                        <select
-                          className="select"
-                          value={profileForm.loginType}
-                          onChange={(e) => setProfileForm((f) => ({ ...f, loginType: e.target.value as LoginType }))}
-                        >
-                          <option value="subaccount">Subaccount</option>
-                          <option value="direct">Vào thẳng banhang</option>
-                        </select>
-                      </div>
-                    </div>
-                    <div className="field">
-                      <label>Proxy URL (tuỳ chọn, vd: http://user:pass@ip:port)</label>
-                      <input
-                        className="input mono"
-                        value={profileForm.proxyUrl}
-                        onChange={(e) => setProfileForm((f) => ({ ...f, proxyUrl: e.target.value }))}
-                        placeholder="Để trống = đi IP trực tiếp"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>Ghi chú</label>
-                      <textarea
-                        className="textarea"
-                        value={profileForm.notes}
-                        onChange={(e) => setProfileForm((f) => ({ ...f, notes: e.target.value }))}
-                      />
-                    </div>
-                    <div className="row" style={{ justifyContent: 'flex-end' }}>
-                      <button type="button" className="btn btn-xs" disabled={profileBusy} onClick={() => setProfileForm(EMPTY_FORM)}>
-                        Huỷ
-                      </button>
-                      <button type="submit" className="btn btn-xs btn-primary" disabled={profileBusy}>
-                        {profileBusy ? 'Đang lưu...' : 'Lưu hồ sơ'}
-                      </button>
-                    </div>
-                  </form>
-                )}
-
-                <div className="grid-2">
+            {anyFlowRunning && (
+              <div className="global-flow-bar" role="status" aria-live="polite">
+                <span className="global-flow-bar-msg" title={activeFlowSummary}>
+                  ⏳ {activeFlowSummary}
+                </span>
+                <div className="row" style={{ gap: 6, flexShrink: 0 }}>
                   <button
                     type="button"
-                    className="btn btn-shopee"
-                    title="Mở Subaccount, vào thẳng danh sách shop (/portal/shop) và tự động đọc danh sách shop"
-                    disabled={!selectedProfile || xemUiBusy}
+                    className="btn btn-xs btn-stop-now"
+                    title="Dừng toàn bộ tác vụ tự động đang chạy (giữ nguyên các tab đang mở)"
                     onClick={() =>
-                      selectedProfile &&
-                      void runUiAction('Mở Subaccount', () => api.browser.openSubaccount(selectedProfile.id))
+                      void runUiAction('Dừng việc đang làm', () => api.flows.stopActiveFlow('all'))
                     }
                   >
-                    Mở Subaccount
+                    ⏹ Dừng việc đang làm
                   </button>
                   <button
                     type="button"
-                    className="btn"
-                    title="Mở thẳng danh sách shop (/portal/shop)"
-                    disabled={!selectedProfile || xemUiBusy}
+                    className="btn btn-xs btn-danger"
+                    title="Dừng toàn bộ tác vụ, đóng hết tab và đóng cửa sổ trình duyệt"
                     onClick={() =>
-                      selectedProfile &&
-                      void runUiAction('Mở Kênh Bán Hàng', () => api.browser.openPortalShop(selectedProfile.id))
-                    }
-                  >
-                    Mở Kênh Bán Hàng
-                  </button>
-                </div>
-              </section>
-
-              {/* Pilot Workflow Bar */}
-              <section className="card">
-                <div className="card-title">Luồng PoC (chỉ đọc GET)</div>
-                <div className="row-wrap">
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-primary"
-                    disabled={!selectedProfile || xemUiBusy}
-                    onClick={() =>
-                      selectedProfile &&
-                      void runUiAction('Đọc DS Shop', () => api.flows.readShopList(selectedProfile.id))
-                    }
-                  >
-                    1. Đọc DS Shop
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-shopee"
-                    disabled={!selectedProfile || xemUiBusy || selectedRowKeys.size === 0}
-                    onClick={() =>
-                      selectedProfile &&
-                      void runUiAction('Đồng bộ SP chọn', () =>
-                        api.flows.syncSelectedShops(selectedProfile.id, [...selectedRowKeys], {
-                          pushToHub,
-                          includeExtraLists: true
-                        })
+                      void runUiAction('Đóng tiến trình trình duyệt', () =>
+                        api.browser.stopAndClose()
                       )
                     }
                   >
-                    2. Đồng bộ SP chọn ({selectedRowKeys.size})
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    title="Chạy lại bước SSO từ Subaccount sang Kênh Bán Hàng nếu cần"
-                    disabled={!selectedProfile || xemUiBusy}
-                    onClick={() =>
-                      selectedProfile &&
-                      void runUiAction('SSO thủ công', () => api.flows.gotoSellerCentre(selectedProfile.id))
-                    }
-                  >
-                    SSO thủ công
-                  </button>
-                  {progress.running && (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-stop-now"
-                      onClick={() => void runUiAction('Dừng ngay', () => api.flows.stopActiveFlow())}
-                    >
-                      ⏹ Dừng ngay
-                    </button>
-                  )}
-                </div>
-
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={pushToHub}
-                    onChange={(e) => setPushToHub(e.target.checked)}
-                  />
-                  <span>Đẩy lên Hub sau khi đọc (mặc định TẮT)</span>
-                </label>
-
-                <div className={`progress-banner ${progress.needsHuman ? 'human' : ''}`}>
-                  {progress.message}
-                  {progress.total ? ` (${progress.currentIndex ?? 0}/${progress.total})` : ''}
-                </div>
-              </section>
-
-              {/* Discovered Shops Table */}
-              <section className="card">
-                <div className="card-title-row">
-                  <span className="card-title">Danh sách Shop ({filteredShops.length})</span>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    onClick={() => selectedProfileId !== null && void loadShops(selectedProfileId)}
-                  >
-                    Làm mới
+                    ✕ Đóng tiến trình
                   </button>
                 </div>
-
-                <input
-                  className="input"
-                  placeholder="Tìm theo tên shop, login hoặc shopId..."
-                  value={shopSearch}
-                  onChange={(e) => setShopSearch(e.target.value)}
-                />
-
-                <div className="shop-list-wrap">
-                  <table className="shop-table">
-                    <thead>
-                      <tr>
-                        <th style={{ width: 24 }}>
-                          <input
-                            type="checkbox"
-                            checked={
-                              filteredShops.length > 0 && filteredShops.every((s) => selectedRowKeys.has(s.rowKey))
-                            }
-                            onChange={toggleAllVisibleShops}
-                          />
-                        </th>
-                        <th>Shop / Login</th>
-                        <th>Live / Nháp / VP</th>
-                        <th style={{ width: 78 }}>Thao tác</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {filteredShops.length === 0 && (
-                        <tr>
-                          <td colSpan={4} style={{ textAlign: 'center', color: 'var(--text-dim)', padding: 14 }}>
-                            {!selectedProfile
-                              ? 'Vui lòng chọn acc trước.'
-                              : 'Chưa có shop nào. Bấm "Mở Subaccount" để tự động đồng bộ danh sách shop (hoặc "1. Đọc DS Shop" để làm mới).'}
-                          </td>
-                        </tr>
-                      )}
-                      {filteredShops.map((shop) => (
-                        <tr
-                          key={shop.id}
-                          className={`shop-row ${inspectedShop?.id === shop.id ? 'selected' : ''}`}
-                          onClick={() => handleInspectShop(shop)}
-                        >
-                          <td onClick={(e) => e.stopPropagation()}>
-                            <input
-                              type="checkbox"
-                              checked={selectedRowKeys.has(shop.rowKey)}
-                              onChange={() => toggleShopCheck(shop.rowKey)}
-                            />
-                          </td>
-                          <td>
-                            <div className="shop-name" title={shop.shopName ?? shop.rowKey}>
-                              {shop.shopName || shop.rowKey}
-                            </div>
-                            <div className="shop-sub">
-                              {shop.shopLogin || '-'} {shop.shopId ? `· #${shop.shopId}` : ''}
-                            </div>
-                          </td>
-                          <td>
-                            <div className="row" style={{ gap: 3, flexWrap: 'wrap' }}>
-                              <span className="badge badge-live">{shop.lastSyncAt ? shop.liveCount : '-'}</span>
-                              <span className="badge badge-draft">{shop.lastSyncAt ? shop.draftCount : '-'}</span>
-                              <span className="badge badge-vp">{shop.lastSyncAt ? shop.violationCount : '-'}</span>
-                            </div>
-                          </td>
-                          <td onClick={(e) => e.stopPropagation()}>
-                            <div className="row" style={{ gap: 3 }}>
-                              <button
-                                type="button"
-                                className="btn btn-xs"
-                                title="Mở shop"
-                                disabled={!selectedProfile || xemUiBusy}
-                                onClick={() =>
-                                  selectedProfile &&
-                                  void runUiAction('Mở shop', () => api.flows.openShop(selectedProfile.id, shop.rowKey))
-                                }
-                              >
-                                Mở
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-xs btn-primary"
-                                title="Đồng bộ SP chỉ-đọc"
-                                disabled={!selectedProfile || xemUiBusy}
-                                onClick={() =>
-                                  selectedProfile &&
-                                  void runUiAction('Đồng bộ SP', () =>
-                                    api.flows.syncSingleShop(selectedProfile.id, shop.rowKey, {
-                                      pushToHub,
-                                      includeExtraLists: true
-                                    })
-                                  )
-                                }
-                              >
-                                SP
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-
-                {/* Snapshot Inspector Drawer */}
-                {inspectedShop && (
-                  <div className="snapshot-box">
-                    <div className="card-title-row">
-                      <strong style={{ fontSize: 12 }}>
-                        Ảnh chụp mới nhất: {inspectedShop.shopName || inspectedShop.rowKey}
-                      </strong>
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-ghost"
-                        onClick={() => setInspectedShopId(null)}
-                      >
-                        Đóng
-                      </button>
-                    </div>
-                    {!inspectedSnapshot?.found || !inspectedSnapshot.summary ? (
-                      <div className="muted">Chưa có bản đồng bộ SP nào cho shop này.</div>
-                    ) : (
-                      <>
-                        <div className="row-wrap muted">
-                          <span className="badge badge-live">Live: {inspectedSnapshot.summary.liveCount}</span>
-                          <span className="badge badge-draft">Nháp: {inspectedSnapshot.summary.draftCount}</span>
-                          <span className="badge badge-vp">VP: {inspectedSnapshot.summary.violationCount}</span>
-                          <span>Chờ duyệt: {inspectedSnapshot.summary.reviewingCount}</span>
-                          <span>• {inspectedSnapshot.summary.pushedToHub ? 'Đã đẩy Hub' : 'Local SQLite'}</span>
-                        </div>
-                        {sampleItems.length > 0 && (
-                          <div style={{ maxHeight: 150, overflowY: 'auto' }}>
-                            <table className="sku-mini-table">
-                              <thead>
-                                <tr>
-                                  <th>SKU</th>
-                                  <th>Tên SP</th>
-                                  <th>TT</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {sampleItems.map((it) => (
-                                  <tr key={`${it.itemId}-${it.status ?? ''}`}>
-                                    <td className="mono">{it.parentSku ?? '-'}</td>
-                                    <td className="sku-mini-name" title={it.name ?? ''}>
-                                      {it.name ?? `#${it.itemId}`}
-                                    </td>
-                                    <td>{it.status ?? '-'}</td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
-              </section>
-            </>
-          )}
-
-          <div className={activeControlTab === 'productMan' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
-            <ProductManPanel
-              profiles={profiles}
-              selectedProfile={selectedProfile}
-              onSelectProfileId={setSelectedProfileId}
-              shops={shops}
-              shopSearch={shopSearch}
-              onShopSearchChange={setShopSearch}
-              selectedRowKeys={selectedRowKeys}
-              onSelectedRowKeysChange={setSelectedRowKeys}
-              pushToHub={pushToHub}
-              onPushToHubChange={setPushToHub}
-              inspectedShop={inspectedShop}
-              onInspectLocalShop={(shop) => {
-                setInspectedShopId(shop ? shop.id : null);
-                if (!shop?.shopId) {
-                  setInspectedSnapshot(null);
-                }
-              }}
-              inspectedSnapshot={inspectedSnapshot}
-              progress={progress}
-              onRefreshShops={loadShops}
-              onRunUiAction={runUiAction}
-              onError={setUiError}
-            />
-          </div>
-
-          {ordersVisited && (
-            <div className={activeControlTab === 'orders' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
-              <OrdersPanel
-                profiles={profiles}
-                selectedProfile={selectedProfile}
-                flowRunning={progress.running}
-                busyProfileIds={progress.busyProfileIds ?? []}
-                sidecarConnected={sidecarStatus.connected}
-                onError={setUiError}
-              />
-            </div>
-          )}
-
-          {marketingVisited && (
-            <div className={activeControlTab === 'marketing' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
-              <MarketingPanel
-                sidecarConnected={sidecarStatus.connected}
-                onError={setUiError}
-                onProfilesMutated={() => void loadProfiles()}
-              />
-            </div>
-          )}
-
-          {harvestVisited && (
-            <div className={activeControlTab === 'harvest' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
-              <HarvestPanel
-                profiles={profiles}
-                sidecarConnected={sidecarStatus.connected}
-                onError={setUiError}
-              />
-            </div>
-          )}
-
-          {activeControlTab === 'roadmap' && (
-            <>
-              <div className="muted">
-                Các module tiếp theo tái sử dụng hoàn toàn hạ tầng Đa hồ sơ (`WebContentsView` + `session.fromPartition` + Sidecar SQLite).
               </div>
-              {ROADMAP_MODULES.map((m) => (
-                <div key={m.stage} className={`card ${m.done ? 'roadmap-card-done' : ''}`}>
-                  <div className="card-title-row">
-                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                      <span className={`badge ${m.done ? 'badge-live' : 'badge-stage'}`}>{m.stage}</span>
-                      {m.status && (
-                        <span className={`badge ${m.done ? 'badge-live' : 'badge-lane'}`}>{m.status}</span>
-                      )}
-                    </div>
-                    <span className="badge badge-lane">lane: {m.lane}</span>
-                  </div>
-                  <div style={{ fontWeight: 700, fontSize: 13 }}>{m.title}</div>
-                  <div className="muted">{m.desc}</div>
-                </div>
-              ))}
-            </>
-          )}
+            )}
 
-          {activeControlTab === 'hub' && (
-            <>
-              <form className="card" onSubmit={(e) => void handleSaveHub(e)}>
-                <div className="card-title">Cấu hình kết nối Hub</div>
-                <div className="field">
-                  <label>Hub Base URL</label>
-                  <input
-                    className="input mono"
-                    value={hubConfig.baseUrl}
-                    onChange={(e) => setHubConfig((c) => ({ ...c, baseUrl: e.target.value }))}
-                    placeholder="https://api.schedra.net"
-                  />
-                </div>
-                <div className="field">
-                  <label>
-                    API Token {hubConfig.hasToken ? `(đang lưu: ${hubConfig.tokenMasked})` : '(chưa cấu hình)'}
-                  </label>
-                  <input
-                    type="password"
-                    className="input mono"
-                    value={hubTokenInput}
-                    onChange={(e) => setHubTokenInput(e.target.value)}
-                    placeholder="Để trống để giữ nguyên token hiện tại"
-                  />
-                </div>
-                <div className="field">
-                  <label>Machine Code</label>
-                  <input
-                    className="input mono"
-                    value={hubConfig.machineCode}
-                    onChange={(e) => setHubConfig((c) => ({ ...c, machineCode: e.target.value }))}
-                    placeholder="VD: PC-VAN-PHONG-01"
-                  />
-                </div>
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={hubConfig.autoPushSync}
-                    onChange={(e) => setHubConfig((c) => ({ ...c, autoPushSync: e.target.checked }))}
-                  />
-                  <span>Tự động đẩy đồng bộ lên Hub (khuyến nghị tắt ở PoC)</span>
-                </label>
-                <div className="grid-2">
-                  <button type="submit" className="btn btn-primary" disabled={hubBusy || !sidecarStatus.connected}>
-                    Lưu cấu hình
+            <div className="panel-body">
+              {uiError && (
+                <div className="error-banner" role="alert">
+                  <span style={{ flex: 1 }}>{uiError}</span>
+                  <button type="button" className="btn btn-xs btn-ghost" onClick={() => setUiError(null)}>
+                    ×
                   </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={hubBusy || !sidecarStatus.connected}
-                    onClick={() => void handleTestHub()}
+                </div>
+              )}
+
+              <div
+                className={
+                  activeControlTab === 'accountInfo' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'
+                }
+              >
+                <AccountInfoPanel
+                  profiles={profiles}
+                  selectedProfile={selectedProfile}
+                  isCreating={accountTabCreating}
+                  focusNonce={accountTabFocusNonce}
+                  sessionRefreshNonce={sessionRefreshNonce}
+                  sidecarConnected={sidecarStatus.connected}
+                  isProfileBusy={selectedProfileBusyAnyModule}
+                  isLaneBusy={isLaneBusyForConfig}
+                  isMarketingRunBlocked={isMarketingRunBlocked}
+                  tabs={tabs}
+                  logs={logs}
+                  attentionByProfile={attentionByProfile}
+                  onClearLogs={() => setLogs([])}
+                  onRequestCreate={() => setAccountTabCreating(true)}
+                  onCancelCreate={() => setAccountTabCreating(false)}
+                  onProfileSaved={handleProfileSaved}
+                  onProfileDeleted={handleProfileDeleted}
+                  onProfilesMutated={async () => {
+                    const committed = await loadProfiles();
+                    if (committed) setProfilesVersion((v) => v + 1);
+                  }}
+                  onAccountSettingsChanged={handleAccountSettingsChanged}
+                  onRefreshGlobalShops={loadShops}
+                  onStartMarketingSingleRun={handleStartMarketingSingleRun}
+                  onError={setUiError}
+                />
+              </div>
+
+              {productManVisited && (
+                <div
+                  className={
+                    activeControlTab === 'productMan' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'
+                  }
+                >
+                  <React.Suspense
+                    fallback={<div className="muted" style={{ padding: 16 }}>Đang tải...</div>}
                   >
-                    Kiểm tra kết nối Hub
-                  </button>
+                    <ProductManPanel
+                      profiles={profiles}
+                      profilesVersion={profilesVersion}
+                      selectedProfile={selectedProfile}
+                      onSelectProfileId={setSelectedProfileId}
+                      shops={selectedProfileShops}
+                      shopSearch={shopSearch}
+                      onShopSearchChange={setShopSearch}
+                      selectedRowKeys={selectedRowKeys}
+                      onSelectedRowKeysChange={setSelectedRowKeys}
+                      pushToHub={pushToHub}
+                      onPushToHubChange={setPushToHub}
+                      inspectedShop={inspectedShop}
+                      onInspectLocalShop={(shop) => {
+                        setInspectedShopId(shop ? shop.id : null);
+                        if (!shop?.shopId) {
+                          setInspectedSnapshot(null);
+                        }
+                      }}
+                      inspectedSnapshot={inspectedSnapshot}
+                      progress={progress}
+                      onRefreshShops={loadShops}
+                      onProfilesMutated={async () => {
+                        const committed = await loadProfiles();
+                        if (committed) setProfilesVersion((v) => v + 1);
+                      }}
+                      onRunUiAction={runUiAction}
+                      onError={setUiError}
+                      onSubTabChange={setPmActiveSubTab}
+                      exportCheckedShopIds={exportCheckedShopIds}
+                      onExportCheckedShopIdsChange={setExportCheckedShopIds}
+                      onExportShopsByProfileChange={setExportShopsByProfile}
+                    />
+                  </React.Suspense>
                 </div>
-                {hubTestResult && (
-                  <div className={`progress-banner ${hubTestResult.ok ? '' : 'human'}`}>
-                    {hubTestResult.ok ? '✓' : '⚠'} {hubTestResult.message}
-                    {hubTestResult.status ? ` (HTTP ${hubTestResult.status})` : ''}
-                    {hubTestResult.shopCount !== undefined && hubTestResult.shopCount !== null
-                      ? ` · ${hubTestResult.shopCount} shop`
-                      : ''}
-                  </div>
-                )}
-              </form>
+              )}
 
-              <section className="card">
-                <div className="card-title">Thông tin Sidecar (.NET 8)</div>
-                {sidecarStatus.info ? (
-                  <div className="field mono" style={{ gap: 4, color: 'var(--text-secondary)' }}>
-                    <div>Version: {sidecarStatus.info.version}</div>
-                    <div>DataDir: {sidecarStatus.info.dataDir}</div>
-                    <div>DB: {sidecarStatus.info.dbPath}</div>
-                  </div>
-                ) : (
-                  <div className="muted">
-                    {sidecarStatus.lastError ?? 'Sidecar chưa sẵn sàng.'}
-                  </div>
-                )}
-              </section>
-            </>
-          )}
+              {ordersVisited && (
+                <div
+                  className={
+                    activeControlTab === 'orders' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'
+                  }
+                >
+                  <React.Suspense
+                    fallback={<div className="muted" style={{ padding: 16 }}>Đang tải...</div>}
+                  >
+                    <OrdersPanel
+                      profiles={profiles}
+                      selectedProfile={selectedProfile}
+                      ordersSelection={ordersSelection}
+                      onOrdersSelectionChange={setOrdersSelection}
+                      accountConfigVersion={ordersConfigVersion}
+                      onOpenAccountConfig={openAccountConfig}
+                      flowRunning={progress.running}
+                      busyProfileIds={ordersBusyIds}
+                      sidecarConnected={sidecarStatus.connected}
+                      onError={setUiError}
+                      onProfilesMutated={async () => {
+                        const committed = await loadProfiles();
+                        if (committed) setProfilesVersion((v) => v + 1);
+                      }}
+                    />
+                  </React.Suspense>
+                </div>
+              )}
+
+              {marketingVisited && (
+                <div
+                  className={
+                    activeControlTab === 'marketing' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'
+                  }
+                >
+                  <React.Suspense
+                    fallback={<div className="muted" style={{ padding: 16 }}>Đang tải...</div>}
+                  >
+                    <MarketingPanel
+                      selectedProfile={selectedProfile}
+                      checkedProfileIds={mktCheckedIds}
+                      onCheckedProfileIdsChange={setMktCheckedIds}
+                      sidecarConnected={sidecarStatus.connected}
+                      profilesVersion={profilesVersion}
+                      accountConfigVersion={marketingConfigVersion}
+                      busyProfileIds={marketingBusyIds}
+                      externalRunRequest={mktExternalRunRequest}
+                      onExternalRunHandled={handleExternalMktRunHandled}
+                      onOpenAccountConfig={openAccountConfig}
+                      onError={setUiError}
+                      onProfilesMutated={() => {
+                        void loadProfiles().then((committed) => {
+                          if (committed) setProfilesVersion((v) => v + 1);
+                        });
+                      }}
+                    />
+                  </React.Suspense>
+                </div>
+              )}
+
+              {harvestVisited && (
+                <div
+                  className={
+                    activeControlTab === 'harvest' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'
+                  }
+                >
+                  <React.Suspense
+                    fallback={<div className="muted" style={{ padding: 16 }}>Đang tải...</div>}
+                  >
+                    <HarvestPanel
+                      sidecarConnected={sidecarStatus.connected}
+                      onError={setUiError}
+                    />
+                  </React.Suspense>
+                </div>
+              )}
+
+              {settingsVisited && (
+                <div
+                  className={
+                    activeControlTab === 'settings' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'
+                  }
+                >
+                  <React.Suspense
+                    fallback={<div className="muted" style={{ padding: 16 }}>Đang tải...</div>}
+                  >
+                    <AccountConfigView
+                      mode={settingsViewState.mode}
+                      profile={settingsViewState.mode === 'edit' ? activeConfigProfile : null}
+                      initialSection={settingsViewState.section}
+                      onSectionChange={(sec) =>
+                        setSettingsViewState((prev) => ({ ...prev, section: sec }))
+                      }
+                      returnModuleLabel={
+                        settingsViewState.returnTab
+                          ? MODULE_META[settingsViewState.returnTab].label
+                          : settingsViewState.mode === 'create'
+                            ? 'Cài đặt'
+                            : null
+                      }
+                      activeLane={effectiveSettingsLane}
+                      sidecarConnected={sidecarStatus.connected}
+                      isProfileBusyAnyModule={selectedProfileBusyAnyModule}
+                      isMarketingRunBlocked={isMarketingRunBlocked}
+                      isLaneBusy={isLaneBusyForConfig}
+                      onClose={handleCloseAccountConfig}
+                      onProfileSaved={handleProfileSaved}
+                      onProfileDeleted={handleProfileDeleted}
+                      onAccountSettingsChanged={handleAccountSettingsChanged}
+                      onStartMarketingSingleRun={handleStartMarketingSingleRun}
+                      onError={setUiError}
+                      hubSection={{
+                        hubConfig,
+                        hubTokenInput,
+                        hubTestResult,
+                        hubBusy,
+                        hubNotice,
+                        sidecarInfo: sidecarStatus.info,
+                        sidecarLastError: sidecarStatus.lastError,
+                        onHubConfigChange: (updater) => {
+                          setHubNotice(null);
+                          setHubConfig(updater);
+                        },
+                        onHubTokenInputChange: (val) => {
+                          setHubNotice(null);
+                          setHubTokenInput(val);
+                        },
+                        onSaveHub: handleSaveHub,
+                        onTestHub: handleTestHub,
+                        updaterStatus,
+                        updaterConfig,
+                        updaterBusy,
+                        updaterNotice,
+                        onCheckUpdates: handleCheckUpdates,
+                        onDownloadUpdate: handleDownloadUpdate,
+                        onInstallAndRestart: handleInstallAndRestart,
+                        onSaveUpdaterConfig: handleSaveUpdaterConfig
+                      }}
+                    />
+                  </React.Suspense>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* Real-time Logs Panel */}
@@ -1319,129 +1572,6 @@ export function App(): React.ReactElement {
           )}
         </section>
       </aside>
-
-      {/* Right Browser Pane */}
-      <main className="browser-pane">
-        {/* Top Tab Strip */}
-        <div className="tab-strip">
-          {tabs.length === 0 && <span className="muted">Chưa có tab trình duyệt nào mở</span>}
-          {tabs.map((tab) => (
-            <div
-              key={tab.id}
-              className={`browser-tab ${tab.id === activeTabId ? 'active' : ''} ${tab.attentionRequired ? 'attention' : ''}`}
-              onClick={() => void api.browser.activateTab(tab.id)}
-              title={`${tab.profileName} — ${tab.url}`}
-            >
-              <span className="badge badge-lane">{tab.profileName.slice(0, 8)}</span>
-              {tab.isLoading && <span>⏳</span>}
-              <span className="tab-title">{tab.title || tab.url}</span>
-              {tab.attentionRequired && (
-                <span className="attention-badge">
-                  ⚠️ {tab.attentionRequired === 'verify' ? 'Xác minh' : 'Đăng nhập'}
-                </span>
-              )}
-              <button
-                type="button"
-                className="tab-close"
-                title="Đóng tab"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void api.browser.closeTab(tab.id);
-                }}
-              >
-                ×
-              </button>
-            </div>
-          ))}
-        </div>
-
-        {/* Navigation Bar */}
-        <form className="nav-bar" onSubmit={handleNavigateSubmit}>
-          <button
-            type="button"
-            className="btn btn-xs"
-            disabled={!activeTab?.canGoBack}
-            onClick={() => activeTabId && void api.browser.goBack(activeTabId)}
-            title="Quay lại"
-          >
-            ←
-          </button>
-          <button
-            type="button"
-            className="btn btn-xs"
-            disabled={!activeTab?.canGoForward}
-            onClick={() => activeTabId && void api.browser.goForward(activeTabId)}
-            title="Tiến tới"
-          >
-            →
-          </button>
-          <button
-            type="button"
-            className="btn btn-xs"
-            disabled={!activeTabId}
-            onClick={() => activeTabId && void api.browser.reload(activeTabId)}
-            title="Tải lại"
-          >
-            ↻
-          </button>
-          <input
-            className="url-input"
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="Nhập URL và nhấn Enter..."
-            disabled={!activeTabId}
-          />
-          <button
-            type="button"
-            className="btn btn-xs"
-            disabled={!activeTabId}
-            onClick={() => activeTabId && void api.browser.toggleDevTools(activeTabId)}
-          >
-            DevTools
-          </button>
-        </form>
-
-        {/* WebContentsView Placeholder Slot */}
-        <div ref={viewportRef} className="viewport-slot">
-          {!activeTab && (
-            <div className="empty-state">
-              <div className="empty-icon">S</div>
-              <div className="empty-title">Trình duyệt Đa Hồ Sơ Sẵn Sàng</div>
-              <div className="empty-desc">
-                Chọn hoặc tạo một hồ sơ ở bảng điều khiển bên trái, sau đó bấm{' '}
-                <strong>Mở Subaccount</strong> hoặc <strong>Mở Kênh Bán Hàng</strong>.
-                Mỗi hồ sơ chạy trên một <code>session.fromPartition</code> cô lập cookie, cache và proxy riêng.
-              </div>
-              {selectedProfile && (
-                <div className="row" style={{ marginTop: 6 }}>
-                  <button
-                    type="button"
-                    className="btn btn-shopee"
-                    title="Mở Subaccount, vào thẳng danh sách shop (/portal/shop) và tự động đọc danh sách shop"
-                    disabled={xemUiBusy}
-                    onClick={() =>
-                      void runUiAction('Mở Subaccount', () => api.browser.openSubaccount(selectedProfile.id))
-                    }
-                  >
-                    Mở Subaccount
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    title="Mở thẳng danh sách shop (/portal/shop)"
-                    disabled={xemUiBusy}
-                    onClick={() =>
-                      void runUiAction('Mở Kênh Bán Hàng', () => api.browser.openPortalShop(selectedProfile.id))
-                    }
-                  >
-                    Mở Kênh Bán Hàng
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      </main>
     </div>
   );
 }

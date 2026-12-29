@@ -4,6 +4,33 @@ export interface PopupDecision {
 }
 
 const ABOUT_BLANK_RE = /^about:blank([?#].*)?$/i;
+const BG_DOWNLOAD_PATH_RE = /\/download[_-]template\/?$/i;
+const BG_MASS_DOWNLOAD_PATH_RE = /\/mass_product\/download_template\b/i;
+
+/**
+ * Nhận diện URL popup tải bản mẫu chạy nền (ví dụ Shopee download_template)
+ * để không giật tab active của người dùng và tự đóng popup trắng khi tải xong.
+ */
+export function isBackgroundDownloadPopupUrl(rawUrl: string): boolean {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    return (
+      BG_DOWNLOAD_PATH_RE.test(parsed.pathname) ||
+      BG_MASS_DOWNLOAD_PATH_RE.test(parsed.pathname)
+    );
+  } catch {
+    return (
+      /^https?:\/\//i.test(trimmed) &&
+      (/\/download[_-]template(?:[/?#]|$)/i.test(trimmed) ||
+        /\/mass_product\/download_template\b/i.test(trimmed))
+    );
+  }
+}
 
 /**
  * Quyết định định tuyến cho window.open / target=_blank:

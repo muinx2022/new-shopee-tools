@@ -1,3 +1,8 @@
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import type { WebContents } from 'electron';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   PmAutoUploadRunInput,
@@ -6,7 +11,9 @@ import type {
 import {
   chuanHoaChu,
   chupMocFileTrongBang,
+  downloadAdvancedTemplateOnTab,
   executeAutoUploadPipeline,
+  isMatchingTemplateDownloadCandidate,
   khopDongMoiChoFile,
   laLoiDaySlot,
   laTrangThaiXong,
@@ -458,5 +465,219 @@ describe('executeAutoUploadPipeline', () => {
     expect(elapsedMs).toBeLessThan(300);
     expect(sidecar.cancelSession).toHaveBeenCalledWith('sess-1');
     expect(io.uploadFiles).not.toHaveBeenCalled();
+  });
+});
+
+describe('isMatchingTemplateDownloadCandidate', () => {
+  it('matches direct tab, adopted popup, frame opener, and null sourceWc Shopee mass template downloads', () => {
+    expect(
+      isMatchingTemplateDownloadCandidate({
+        targetWcId: 101,
+        sourceWcId: 101,
+        filename: 'template.xlsx'
+      })
+    ).toBe(true);
+
+    expect(
+      isMatchingTemplateDownloadCandidate({
+        targetWcId: 101,
+        sourceWcId: 202,
+        isPopupFromTarget: true,
+        filename: 'custom.xlsx'
+      })
+    ).toBe(true);
+
+    expect(
+      isMatchingTemplateDownloadCandidate({
+        targetWcId: 101,
+        sourceWcId: 303,
+        hasFrameOpenerMatch: true,
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      })
+    ).toBe(true);
+
+    expect(
+      isMatchingTemplateDownloadCandidate({
+        targetWcId: 101,
+        sourceWcId: null,
+        url: 'https://banhang.shopee.vn/api/tool/mass_product/download_template/?category_id=100017'
+      })
+    ).toBe(true);
+
+    expect(
+      isMatchingTemplateDownloadCandidate({
+        targetWcId: 101,
+        sourceWcId: null,
+        filename: 'Shopee_mass_upload_2026-12-28_100017.xlsx'
+      })
+    ).toBe(true);
+  });
+
+  it('rejects unrelated tab regular xlsx downloads and non-excel files', () => {
+    expect(
+      isMatchingTemplateDownloadCandidate({
+        targetWcId: 101,
+        sourceWcId: 999,
+        filename: 'report.xlsx',
+        url: 'https://example.com/report.xlsx'
+      })
+    ).toBe(false);
+
+    expect(
+      isMatchingTemplateDownloadCandidate({
+        targetWcId: 101,
+        sourceWcId: 101,
+        filename: 'invoice.pdf',
+        mimeType: 'application/pdf',
+        url: 'https://banhang.shopee.vn/api/invoice.pdf'
+      })
+    ).toBe(false);
+
+    expect(
+      isMatchingTemplateDownloadCandidate({
+        targetWcId: 101,
+        sourceWcId: 101,
+        isPopupFromTarget: true,
+        filename: 'banner.png',
+        mimeType: 'image/png',
+        url: 'https://cdn.example.com/banner.png'
+      })
+    ).toBe(false);
+  });
+});
+
+describe('downloadAdvancedTemplateOnTab popup & null-sourceWc handling', () => {
+  function createMockDownloadHarness(params: {
+    filename: string;
+    url: string;
+    sourceWc: { id: number } | null;
+  }) {
+    const ses = new EventEmitter();
+    const sessionManagerSetSavePath = vi.fn();
+
+    // Simulate SessionManager listener registered BEFORE downloadAdvancedTemplateOnTab
+    ses.on('will-download', (_event: unknown, item: { getSavePath: () => string; setSavePath: (p: string) => void; getFilename: () => string }) => {
+      if (!item.getSavePath()) {
+        const fallbackPath = join(tmpdir(), `session-mgr-fallback-${item.getFilename()}`);
+        sessionManagerSetSavePath(fallbackPath);
+        item.setSavePath(fallbackPath);
+      }
+    });
+
+    let scriptStep = 0;
+    let triggerCount = 0;
+    const wc = Object.assign(new EventEmitter(), {
+      id: 101,
+      session: ses,
+      isDestroyed: () => false,
+      getURL: () => 'https://banhang.shopee.vn/portal/product-mass/import/download',
+      loadURL: vi.fn(async () => undefined),
+      executeJavaScript: vi.fn(async () => {
+        scriptStep += 1;
+        if (scriptStep === 1) {
+          return { found: true, checked: true, rect: null };
+        }
+        if (scriptStep === 2) {
+          return { listReady: true, found: true, selected: true, prohibited: false, count: 1, rect: null };
+        }
+        if (scriptStep === 3) {
+          return undefined;
+        }
+        if (scriptStep === 4) {
+          triggerCount += 1;
+          let savePath = '';
+          const item = Object.assign(new EventEmitter(), {
+            getFilename: () => params.filename,
+            getMimeType: () => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            getURL: () => params.url,
+            getURLChain: () => [params.url],
+            getSavePath: () => savePath,
+            setSavePath: (p: string) => {
+              savePath = p;
+            },
+            cancel: vi.fn()
+          });
+          setTimeout(() => {
+            ses.emit('will-download', {}, item, params.sourceWc);
+            if (savePath) {
+              writeFileSync(savePath, Buffer.from('mock-xlsx-bytes'));
+            }
+            item.emit('done', {}, 'completed');
+          }, 0);
+          return { found: true, clicked: true, rect: null };
+        }
+        return null;
+      })
+    });
+
+    return {
+      wc: wc as unknown as WebContents,
+      sessionManagerSetSavePath,
+      getTriggerCount: () => triggerCount
+    };
+  }
+
+  it('captures download from adopted popup WebContents without retrying click or letting SessionManager override savePath', async () => {
+    const destDir = mkdtempSync(join(tmpdir(), 'pm-dl-popup-'));
+    try {
+      const popupWc = { id: 202 } as unknown as WebContents;
+      const harness = createMockDownloadHarness({
+        filename: 'custom_template.xlsx',
+        url: 'https://example.com/download/custom_template.xlsx',
+        sourceWc: popupWc
+      });
+      const isRelatedWebContents = vi.fn((cand: WebContents) => cand === popupWc);
+
+      const res = await downloadAdvancedTemplateOnTab(
+        harness.wc,
+        'Thời Trang Nữ',
+        destDir,
+        undefined,
+        undefined,
+        {
+          isRelatedWebContents,
+          sleep: async () => new Promise((r) => setTimeout(r, 5))
+        }
+      );
+
+      expect(res.ok).toBe(true);
+      expect(res.filePath).toBeDefined();
+      expect(dirname(res.filePath!)).toBe(destDir);
+      expect(isRelatedWebContents).toHaveBeenCalledWith(popupWc);
+      expect(harness.getTriggerCount()).toBe(1);
+      expect(harness.sessionManagerSetSavePath).not.toHaveBeenCalled();
+    } finally {
+      rmSync(destDir, { recursive: true, force: true });
+    }
+  });
+
+  it('captures Shopee download_template download when sourceWc is null', async () => {
+    const destDir = mkdtempSync(join(tmpdir(), 'pm-dl-null-wc-'));
+    try {
+      const harness = createMockDownloadHarness({
+        filename: 'Shopee_mass_upload_2026-12-28_100017.xlsx',
+        url: 'https://banhang.shopee.vn/api/tool/mass_product/download_template/?category_id=100017',
+        sourceWc: null
+      });
+
+      const res = await downloadAdvancedTemplateOnTab(
+        harness.wc,
+        'Thời Trang Nữ',
+        destDir,
+        undefined,
+        undefined,
+        {
+          sleep: async () => new Promise((r) => setTimeout(r, 5))
+        }
+      );
+
+      expect(res.ok).toBe(true);
+      expect(res.filePath).toBeDefined();
+      expect(dirname(res.filePath!)).toBe(destDir);
+      expect(harness.getTriggerCount()).toBe(1);
+      expect(harness.sessionManagerSetSavePath).not.toHaveBeenCalled();
+    } finally {
+      rmSync(destDir, { recursive: true, force: true });
+    }
   });
 });

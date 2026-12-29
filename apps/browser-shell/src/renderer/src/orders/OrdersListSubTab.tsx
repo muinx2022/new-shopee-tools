@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BrowserProfileDto,
+  DiscoveredShopDto,
   OrdersPickupAlertDto,
   OrdersReturnCodeRowDto,
   OrdersRowDto,
@@ -21,6 +22,7 @@ import {
 
 interface OrdersListSubTabProps {
   profiles: BrowserProfileDto[];
+  selectedProfile: BrowserProfileDto | null;
   sidecarConnected: boolean;
   refreshToken: number;
   onError: (msg: string | null) => void;
@@ -42,6 +44,7 @@ const EMPTY_STATS: OrdersStatsDto = {
 
 export function OrdersListSubTab({
   profiles,
+  selectedProfile,
   sidecarConnected,
   refreshToken,
   onError
@@ -49,7 +52,8 @@ export function OrdersListSubTab({
   const api = window.shopeeApp;
 
   const [viewMode, setViewMode] = useState<OrdersListViewMode>('orders');
-  const [profileFilter, setProfileFilter] = useState<number | null>(null);
+  const [profileFilter, setProfileFilter] = useState<number | null>(() => selectedProfile?.id ?? null);
+  const [shopsVersion, setShopsVersion] = useState(0);
   const [shopOptions, setShopOptions] = useState<OrdersShopStateDto[]>([]);
   const [shopFilterKey, setShopFilterKey] = useState('');
   const [statusFilter, setStatusFilter] = useState<OrdersStatusFilter>('all');
@@ -80,6 +84,39 @@ export function OrdersListSubTab({
   const shopsReqRef = useRef(0);
   const alertsReqRef = useRef(0);
   const settingsReqRef = useRef(0);
+  const prevSelectedProfileIdRef = useRef<number | null>(selectedProfile?.id ?? null);
+
+  // Sync profileFilter when user switches selected account in global sidebar
+  useEffect(() => {
+    const nextId = selectedProfile?.id ?? null;
+    if (nextId !== prevSelectedProfileIdRef.current) {
+      prevSelectedProfileIdRef.current = nextId;
+      setProfileFilter(nextId);
+      setShopFilterKey('');
+      setOffset(0);
+    }
+  }, [selectedProfile?.id]);
+
+  // Fall back if currently filtered profile was deleted
+  useEffect(() => {
+    if (profileFilter !== null && !profiles.some((p) => p.id === profileFilter)) {
+      setProfileFilter(selectedProfile?.id ?? null);
+      setShopFilterKey('');
+      setOffset(0);
+    }
+  }, [profiles, profileFilter, selectedProfile?.id]);
+
+  // Track discovered shop updates for active profileFilter (or all profiles)
+  useEffect(() => {
+    const offShops = api.events.onShopsChanged((changedProfileId) => {
+      if (profileFilter === null || changedProfileId === profileFilter) {
+        setShopsVersion((v) => v + 1);
+      }
+    });
+    return () => {
+      offShops();
+    };
+  }, [api, profileFilter]);
 
   const profileNameMap = useMemo(() => {
     const map = new Map<number, string>();
@@ -117,12 +154,66 @@ export function OrdersListSubTab({
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
-  // Load shop filter options from orders shop states
+  // Load shop filter options from orders shop states (plus discovered shops when filtered to a profile)
   useEffect(() => {
     if (!sidecarConnected) return;
     const reqId = ++shopsReqRef.current;
+    if (profileFilter !== null) {
+      void Promise.all([
+        api.orders.listShopStates(profileFilter),
+        api.shops.list(profileFilter).catch(() => [] as DiscoveredShopDto[])
+      ])
+        .then(([res, discovered]) => {
+          if (shopsReqRef.current !== reqId) return;
+          const states = (res.states ?? []).filter(
+            (st) => st.profileId === null || st.profileId === profileFilter
+          );
+          const nextOptions: OrdersShopStateDto[] = [...states];
+          for (const s of discovered) {
+            const normLogin = (s.shopLogin ?? '').trim().toLowerCase();
+            const candidateKey =
+              s.rowKey || (s.shopId !== null ? String(s.shopId) : s.shopLogin || `shop:${s.id}`);
+            const exists = nextOptions.some(
+              (st) =>
+                st.shopKey === candidateKey ||
+                (st.shopRowKey !== null && st.shopRowKey === s.rowKey) ||
+                (s.shopId !== null && st.shopId !== null && st.shopId === s.shopId) ||
+                (normLogin.length > 0 && (st.shopLogin ?? '').trim().toLowerCase() === normLogin)
+            );
+            if (!exists) {
+              nextOptions.push({
+                shopKey: candidateKey,
+                profileId: s.profileId,
+                shopId: s.shopId,
+                shopRowKey: s.rowKey,
+                shopName: s.shopName,
+                shopLogin: s.shopLogin,
+                lastOrderCheckAt: null,
+                lastReturnCheckAt: null,
+                lastReturnCount: null,
+                conSot: false,
+                sotLyDo: null,
+                orderCount: 0,
+                prepareCount: 0,
+                missingFinalCount: 0,
+                returnCodeCount: 0
+              });
+            }
+          }
+          setShopOptions(nextOptions);
+          setShopFilterKey((prev) =>
+            prev && nextOptions.some((s) => s.shopKey === prev) ? prev : ''
+          );
+        })
+        .catch(() => {
+          if (shopsReqRef.current !== reqId) return;
+          setShopOptions([]);
+        });
+      return;
+    }
+
     void api.orders
-      .listShopStates(profileFilter)
+      .listShopStates(null)
       .then((res) => {
         if (shopsReqRef.current !== reqId) return;
         const list = res.states ?? [];
@@ -133,7 +224,7 @@ export function OrdersListSubTab({
         if (shopsReqRef.current !== reqId) return;
         setShopOptions([]);
       });
-  }, [api, profileFilter, refreshToken, sidecarConnected]);
+  }, [api, profileFilter, refreshToken, shopsVersion, sidecarConnected]);
 
   const selectedShopFilter = useMemo(
     () => (shopFilterKey ? shopOptions.find((s) => s.shopKey === shopFilterKey) ?? null : null),
@@ -177,6 +268,7 @@ export function OrdersListSubTab({
         setOrdersTotal(res.total ?? 0);
       } else {
         const res = await api.orders.listReturnCodes({
+          profileId: profileFilter,
           shopId: selectedShopFilter?.shopId ?? null,
           shopRowKey: selectedShopFilter?.shopRowKey ?? null,
           search: appliedSearch || null,
@@ -722,7 +814,7 @@ export function OrdersListSubTab({
             <option value="">Tất cả hồ sơ</option>
             {profiles.map((p) => (
               <option key={p.id} value={String(p.id)}>
-                {p.name} [{p.lane}]
+                {p.name}
               </option>
             ))}
           </select>

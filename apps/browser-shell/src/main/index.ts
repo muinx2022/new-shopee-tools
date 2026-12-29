@@ -4,21 +4,36 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Notification, screen, session, shell } from 'electron';
 import type {
+  AddManualShopInput,
+  AppUpdateStatusDto,
   BrowserProfileDto,
+  BrowserStopAndCloseResultDto,
+  BrowserWindowStateDto,
+  ClearProfileCookiesResultDto,
   CreateDeleteRequestInput,
   DeleteLiveRunResultDto,
   ExportGridXlsxRequestDto,
   FlowActionResult,
   FlowLogEntry,
   FlowProgressState,
+  HarvestBulkImportAccountsInput,
+  HarvestCheckRunInput,
+  HarvestCheckRunStatusDto,
+  HarvestCheckSettingsDto,
   HarvestGetStatsInput,
   HarvestResetSheetsInput,
   HarvestRunInput,
   HarvestRunStatusDto,
+  HarvestSaveBuyerAccountInput,
+  HarvestSwitchErrorAccountInput,
+  HarvestSwitchErrorAccountResultDto,
+  HarvestSaveCheckedOkResultDto,
+  HarvestSaveProxyPoolInput,
   HarvestScanWorkbookInput,
   HarvestSettingsDto,
+  HarvestTestProxiesInput,
   LogLevel,
   MktGlobalSettingsDto,
   MktListShopResultsByDayInput,
@@ -30,7 +45,9 @@ import type {
   OrdersAutoLoopStatusDto,
   OrdersCheckRunInput,
   OrdersCheckRunStatusDto,
+  OrdersMultiCheckRunInput,
   OrdersDashboardStatsInput,
+  OrdersPreparedByDayInput,
   OrdersExportCsvRequestDto,
   OrdersListPickupAlertsInput,
   OrdersListReturnCodesInput,
@@ -41,9 +58,11 @@ import type {
   OrdersRedownloadSlipResultDto,
   OrdersResetGsheetFlagsInput,
   OrdersSaveGsheetConfigInput,
+  OrdersSaveNotifyConfigInput,
   OrdersSaveProfileSettingsInput,
   OrdersStatsInput,
   OrdersSyncDirectoryInput,
+  OrdersTestNotifyWebhookInput,
   PmAttachVideoRunInput,
   PmAttachVideoRunStatusDto,
   PmAutoDeleteWorkerStatusDto,
@@ -52,15 +71,26 @@ import type {
   PmExportSettingsDto,
   PmSaveShopExportConfigInput,
   PmStartExportInput,
+  ProfileLaneSessionDto,
+  ProfileSessionInfoDto,
+  SaveAppUpdateConfigInput,
   SaveHubConfigInput,
   SaveProfileInput,
   FlowSlot,
+  ProfileLane,
+  TabAttention,
   ViewportBounds
 } from '@new-shopee-tools/shared-contracts';
+import { AppUpdaterService } from './app-updater';
 import { applyShopeeChromiumFlags, buildCleanChromeUserAgent } from './chromium-flags';
-import { FlowCoordinator, normalizeSubaccountUser } from './flow-coordinator';
+import {
+  FlowCoordinator,
+  normalizeSubaccountUser,
+  slotToModuleLane,
+  type FlowRunHandle
+} from './flow-coordinator';
 import { parseProxyUrl } from './proxy-utils';
-import { SessionManager } from './session-manager';
+import { SessionManager, toRuntimeProfile } from './session-manager';
 import { SidecarClient } from './sidecar-client';
 import { TabManager } from './tab-manager';
 import { gotoSellerCentreFromSubaccount, openShopFromPicker, readShopListFromPicker } from './flows/shop-picker-flow';
@@ -76,7 +106,10 @@ import {
 } from './flows/product-man-video-flow';
 import {
   createIdleOrdersCheckStatus,
-  runOrdersCheckElectron
+  resolveTargetShopRowKeysForProfile,
+  runCheckOrdersParallelProfiles,
+  runOrdersCheckElectron,
+  validateOrdersCheckPreRunConfig
 } from './flows/orders-check-flow';
 import {
   createIdleMktRunStatus,
@@ -89,6 +122,23 @@ import {
   IMAGE_LIMITS
 } from './flows/harvest-pdp-core';
 import {
+  copyShopeeCookiesBetweenPartitions,
+  ensureBuyerLoggedIn,
+  getBuyerSessionStatus,
+  hasBuyerSessionCookie,
+  injectBuyerSpcFCookie,
+  injectLegacyShopeeCookies,
+  pageProbeBuyerLoginForm,
+  SHOPEE_BUYER_HOME_URL,
+  SHOPEE_BUYER_LOGIN_URL,
+  toHarvestBuyerRuntimeProfile,
+  type EnsureBuyerLoggedInDeps
+} from './flows/harvest-buyer-auth';
+import {
+  createIdleHarvestCheckStatus,
+  runHarvestCheckAccountFlow
+} from './flows/harvest-check-account-flow';
+import {
   attachCdpPdpCapture,
   createIdleHarvestRunStatus,
   runHarvestScrapeFlow,
@@ -97,7 +147,10 @@ import {
 import {
   detachTrustedDebugger,
   ensureTrustedDebugger,
-  trustedClick
+  trustedClearFocusedInput,
+  trustedClick,
+  trustedPressKey,
+  trustedTypeText
 } from './trusted-input';
 import {
   createWebContentsPrepareTabOps,
@@ -110,13 +163,23 @@ import {
 import { execPageFn, pageIsLoginForm } from './flows/page-scripts';
 import {
   ensureShopListTab,
+  getSellerReturnUrl,
   openAndOptionallyReadShopList,
-  PORTAL_SHOP_URL,
   SUBACCOUNT_URL,
   SubaccountAutoSsoCoordinator,
   type ShopListEntryIo
 } from './flows/subaccount-entry-flow';
-import { isBanhangUrl, isShopPickerUrl } from './shopee-url-classifier';
+import { readShopInfoOnly } from './flows/seller-sync-runner';
+import { classifyShopeeTabAlert, isBanhangUrl, isShopPickerUrl } from './shopee-url-classifier';
+import {
+  buildRendererLoadTarget,
+  MIN_MAIN_WINDOW_HEIGHT,
+  MIN_MAIN_WINDOW_WIDTH,
+  resolveInitialMainWindowSize,
+  shouldAutoRevealBrowserOnAttention,
+  shouldInterceptBrowserWindowClose,
+  type AppWindowKind
+} from './window-routing';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -129,6 +192,7 @@ if (process.platform === 'win32') {
 
 function resolveAppIconPath(): string | undefined {
   const candidates = [
+    ...(process.resourcesPath ? [resolve(process.resourcesPath, 'new-shopee-tools.ico')] : []),
     resolve(__dirname, '../../../../assets/new-shopee-tools.ico'),
     resolve(__dirname, '../../../assets/new-shopee-tools.ico'),
     resolve(process.cwd(), 'assets/new-shopee-tools.ico')
@@ -144,24 +208,56 @@ if (isSmokeTest) {
   app.setPath('userData', smokeUserDataDir);
 }
 
+const shouldAbortAsSecondInstance = (() => {
+  if (isSmokeTest) return false;
+  const gotLock = app.requestSingleInstanceLock();
+  if (!gotLock) {
+    app.exit(0);
+    return true;
+  }
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      if (!mainWindow.isVisible()) mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+  return false;
+})();
+
 let mainWindow: BrowserWindow | null = null;
+let browserWindow: BrowserWindow | null = null;
+let splashWindow: BrowserWindow | null = null;
+let isAppQuitting = false;
 let sidecarClient: SidecarClient | null = null;
+let appUpdater: AppUpdaterService | null = null;
 let sessionManager: SessionManager | null = null;
 let tabManager: TabManager | null = null;
 const flowCoordinator = new FlowCoordinator();
 let suppressLoginAttentionCount = 0;
 const autoSsoCoordinator = new SubaccountAutoSsoCoordinator();
 let loginHandlerRegistered = false;
-let xemProgressBase: Omit<FlowProgressState, 'activeSlots' | 'busyProfileIds'> = {
+const IDLE_XEM_PROGRESS_BASE: Omit<
+  FlowProgressState,
+  'activeSlots' | 'busyProfileIds' | 'busyModuleProfiles'
+> = {
   running: false,
   action: null,
+  profileId: null,
   message: 'Sẵn sàng'
 };
+let activeXemProfileId: number | null = null;
+let pendingXemResetAfterStop = false;
+let xemProgressBase: Omit<
+  FlowProgressState,
+  'activeSlots' | 'busyProfileIds' | 'busyModuleProfiles'
+> = { ...IDLE_XEM_PROGRESS_BASE };
 function buildFullProgress(): FlowProgressState {
   return {
     ...xemProgressBase,
     activeSlots: flowCoordinator.getActiveSlots(),
-    busyProfileIds: flowCoordinator.getActiveProfileIds()
+    busyProfileIds: flowCoordinator.getActiveProfileIds(),
+    busyModuleProfiles: flowCoordinator.getBusyProfileIdsByModule()
   };
 }
 let currentProgress: FlowProgressState = buildFullProgress();
@@ -171,9 +267,13 @@ let ordersCheckStatus: OrdersCheckRunStatusDto = createIdleOrdersCheckStatus();
 let mktRunStatus: MktRunStatusDto = createIdleMktRunStatus();
 let mktSchedulerTimer: NodeJS.Timeout | null = null;
 let mktSchedulerTickRunning = false;
+let mktSchedulerEpoch = 0;
 let harvestRunStatus: HarvestRunStatusDto = createIdleHarvestRunStatus();
+let activeHarvestEvictAccount: ((accountId: number, reason: string) => boolean) | null = null;
+let harvestCheckStatus: HarvestCheckRunStatusDto = createIdleHarvestCheckStatus();
 let ordersAutoLoopTimer: NodeJS.Timeout | null = null;
 let ordersAutoLoopTickRunning = false;
+let ordersAutoLoopEpoch = 0;
 let lastOrdersAutoLoopRunMs = 0;
 let ordersAutoLoopStatus: OrdersAutoLoopStatusDto = {
   enabled: false,
@@ -185,6 +285,7 @@ let ordersAutoLoopStatus: OrdersAutoLoopStatusDto = {
 };
 let pmAutoDeleteTimer: NodeJS.Timeout | null = null;
 let pmAutoDeleteTickRunning = false;
+let pmAutoDeleteEpoch = 0;
 let pmAutoDeleteStatus: PmAutoDeleteWorkerStatusDto = {
   enabled: false,
   running: false,
@@ -262,10 +363,68 @@ async function execMarketingFnInWebContents(
 }
 
 function sendToRenderer(channel: string, payload: unknown): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  const wc = mainWindow.webContents;
-  if (!wc.isDestroyed()) {
-    wc.send(channel, payload);
+  for (const win of [mainWindow, browserWindow]) {
+    if (!win || win.isDestroyed()) continue;
+    const wc = win.webContents;
+    if (!wc.isDestroyed()) {
+      wc.send(channel, payload);
+    }
+  }
+}
+
+function getBrowserWindowState(): BrowserWindowStateDto {
+  if (!browserWindow || browserWindow.isDestroyed()) {
+    return { visible: false, focused: false, minimized: false };
+  }
+  return {
+    visible: browserWindow.isVisible(),
+    focused: browserWindow.isFocused(),
+    minimized: browserWindow.isMinimized()
+  };
+}
+
+function broadcastBrowserWindowState(): BrowserWindowStateDto {
+  const state = getBrowserWindowState();
+  sendToRenderer('event:browserWindowState', state);
+  return state;
+}
+
+function revealBrowserWindow(opts?: { focus?: boolean }): BrowserWindowStateDto {
+  if (!browserWindow || browserWindow.isDestroyed()) {
+    return broadcastBrowserWindowState();
+  }
+  if (browserWindow.isMinimized()) {
+    browserWindow.restore();
+  }
+  if (!browserWindow.isVisible()) {
+    if (opts?.focus === false) {
+      browserWindow.showInactive();
+    } else {
+      browserWindow.show();
+    }
+  }
+  if (opts?.focus !== false) {
+    browserWindow.focus();
+  }
+  return broadcastBrowserWindowState();
+}
+
+function hideBrowserWindow(): BrowserWindowStateDto {
+  if (browserWindow && !browserWindow.isDestroyed() && browserWindow.isVisible()) {
+    browserWindow.hide();
+  }
+  return broadcastBrowserWindowState();
+}
+
+async function loadAppWindowContent(win: BrowserWindow, kind: AppWindowKind): Promise<void> {
+  const target = buildRendererLoadTarget(process.env.ELECTRON_RENDERER_URL, kind);
+  if (target.mode === 'url') {
+    await win.loadURL(target.url);
+  } else {
+    await win.loadFile(
+      join(__dirname, '../renderer/index.html'),
+      target.query ? { query: target.query } : undefined
+    );
   }
 }
 
@@ -290,9 +449,37 @@ function broadcastCoordinatorSnapshot(): void {
 }
 
 function setProgress(state: FlowProgressState): void {
-  const { activeSlots: _activeSlots, busyProfileIds: _busyProfileIds, ...base } = state;
-  xemProgressBase = base;
+  const {
+    activeSlots: _activeSlots,
+    busyProfileIds: _busyProfileIds,
+    busyModuleProfiles: _busyModuleProfiles,
+    ...base
+  } = state;
+  xemProgressBase = {
+    ...base,
+    profileId: base.profileId !== undefined ? base.profileId : activeXemProfileId
+  };
   broadcastCoordinatorSnapshot();
+}
+
+function resetIdleXemProgress(
+  profileId?: number | null,
+  opts?: { force?: boolean }
+): void {
+  if (flowCoordinator.isLaneBusy('xem') || xemProgressBase.running) return;
+  if (
+    profileId !== undefined &&
+    profileId !== null &&
+    xemProgressBase.profileId !== undefined &&
+    xemProgressBase.profileId !== null &&
+    xemProgressBase.profileId !== profileId
+  ) {
+    return;
+  }
+  if (opts?.force || xemProgressBase.needsHuman) {
+    xemProgressBase = { ...IDLE_XEM_PROGRESS_BASE };
+    broadcastCoordinatorSnapshot();
+  }
 }
 
 function emitMktLog(level: LogLevel, source: string, message: string): void {
@@ -335,6 +522,143 @@ function emitHarvestLog(level: LogLevel, source: string, message: string): void 
 function setHarvestRunStatus(next: HarvestRunStatusDto): void {
   harvestRunStatus = next;
   sendToRenderer('event:harvestStatusChanged', next);
+}
+
+function emitHarvestCheckLog(level: LogLevel, source: string, message: string): void {
+  const entry: FlowLogEntry = {
+    id: randomUUID(),
+    ts: new Date().toISOString(),
+    level,
+    source,
+    message
+  };
+  if (isSmokeTest) {
+    console.log(`[${level.toUpperCase()}][${source}] ${message}`);
+    return;
+  }
+  sendToRenderer('event:log', entry);
+  sendToRenderer('event:harvestCheckLog', entry);
+}
+
+function setHarvestCheckStatus(next: HarvestCheckRunStatusDto): void {
+  harvestCheckStatus = next;
+  sendToRenderer('event:harvestCheckStatusChanged', next);
+}
+
+function createBuyerLoginDeps(tabId: string): EnsureBuyerLoggedInDeps {
+  return {
+    hasSessionCookie: hasBuyerSessionCookie,
+    injectSpcF: injectBuyerSpcFCookie,
+    navigate: async (url) => {
+      const wc = tabManager!.getWebContents(tabId);
+      if (!wc || wc.isDestroyed()) throw new Error('Tab đã đóng');
+      try {
+        await wc.loadURL(url);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes('ERR_ABORTED')) throw err;
+      }
+    },
+    getUrl: async () =>
+      tabManager!.getWebContents(tabId)?.getURL() ?? tabManager!.getTab(tabId)?.state.url ?? '',
+    probePage: async () => {
+      const wc = tabManager!.getWebContents(tabId);
+      if (!wc || wc.isDestroyed()) {
+        return { hasForm: false, userRect: null, passRect: null, submitRect: null, alertText: '' };
+      }
+      return execPageFn(wc, pageProbeBuyerLoginForm).catch(() => ({
+        hasForm: false,
+        userRect: null,
+        passRect: null,
+        submitRect: null,
+        alertText: ''
+      }));
+    },
+    clickAt: async (x, y) => {
+      const wc = tabManager!.getWebContents(tabId);
+      if (!wc || wc.isDestroyed()) throw new Error('Tab đã đóng');
+      await trustedClick(wc, x, y);
+    },
+    clearFocusedInput: async () => {
+      const wc = tabManager!.getWebContents(tabId);
+      if (!wc || wc.isDestroyed()) throw new Error('Tab đã đóng');
+      await trustedClearFocusedInput(wc);
+    },
+    typeText: async (text, sig) => {
+      const wc = tabManager!.getWebContents(tabId);
+      if (!wc || wc.isDestroyed()) throw new Error('Tab đã đóng');
+      await trustedTypeText(wc, text, { signal: sig });
+    },
+    pressEnter: async () => {
+      const wc = tabManager!.getWebContents(tabId);
+      if (!wc || wc.isDestroyed()) throw new Error('Tab đã đóng');
+      await trustedPressKey(wc, 'Enter');
+    },
+    onLog: (level, msg) => emitHarvestLog(level, 'harvest-auth', msg)
+  };
+}
+
+function closeTabsForPartition(partitionKey: string): number {
+  if (!tabManager) return 0;
+  const targets = tabManager
+    .listTabs()
+    .tabs.filter((t) => t.partitionKey === partitionKey)
+    .map((t) => t.id);
+  for (const tid of targets) {
+    tabManager.closeTab(tid);
+  }
+  return targets.length;
+}
+
+function closeTabWithFlowAbort(tabId: string): void {
+  if (!tabManager) return;
+  const closingTab = tabManager.getTab(tabId);
+  const closingProfileId = closingTab?.profile.id ?? null;
+  const closingLane = closingTab?.state.lane ?? null;
+  tabManager.closeTab(tabId);
+  if (
+    closingProfileId !== null &&
+    closingLane !== null &&
+    tabManager.getTabIdsForProfile(closingProfileId, closingLane).size === 0
+  ) {
+    autoSsoCoordinator.clearPending(closingProfileId, closingLane);
+    if (flowCoordinator.abortProfile(closingProfileId, undefined, closingLane)) {
+      emitLog(
+        'warn',
+        'browser',
+        `Đã đóng hết tab của tài khoản #${closingProfileId} (${closingLane}) — tự động dừng luồng đang giữ mục này.`
+      );
+    }
+    if (closingLane === 'xem') {
+      resetIdleXemProgress(closingProfileId);
+    }
+  }
+}
+
+function closeAllBrowserTabs(): number {
+  const ids = tabManager ? tabManager.listTabs().tabs.map((t) => t.id) : [];
+  for (const id of ids) {
+    closeTabWithFlowAbort(id);
+  }
+  return ids.length;
+}
+
+function stopAndCloseBrowserProcess(
+  source: string,
+  logMessage: string
+): BrowserStopAndCloseResultDto {
+  const stoppedFlows = stopLaneFlowCore('all', source, logMessage);
+  const closedTabs = closeAllBrowserTabs();
+  if (flowCoordinator.isLaneBusy('xem')) {
+    pendingXemResetAfterStop = true;
+  } else {
+    resetIdleXemProgress(null, { force: true });
+  }
+  const windowState = hideBrowserWindow();
+  if (!stoppedFlows && closedTabs > 0) {
+    emitLog('info', source, `Đã đóng tiến trình trình duyệt (đóng ${closedTabs} tab).`);
+  }
+  return { stoppedFlows, closedTabs, windowState };
 }
 
 async function fetchCdnImageInWebContents(
@@ -474,8 +798,19 @@ async function fetchCdnImageInWebContents(
 }
 
 function stopLaneFlowCore(slot: FlowSlot | 'all', source: string, logMessage: string): boolean {
+  if (slot === 'all' || slot === 'marketing') {
+    mktSchedulerEpoch += 1;
+  }
+  if (slot === 'all' || slot === 'orders') {
+    ordersAutoLoopEpoch += 1;
+  }
   if (slot === 'all' || slot === 'xem') {
+    pmAutoDeleteEpoch += 1;
+  }
+  if (slot === 'all') {
     autoSsoCoordinator.clearAllPending();
+  } else if (slot === 'xem' || slot === 'orders' || slot === 'marketing' || slot === 'harvest') {
+    autoSsoCoordinator.clearAllPending(slot);
   }
   let stoppedAny = false;
   if (slot === 'all') {
@@ -484,8 +819,23 @@ function stopLaneFlowCore(slot: FlowSlot | 'all', source: string, logMessage: st
   } else {
     stoppedAny = flowCoordinator.abortLane(slot);
   }
+  const wasTickRunning =
+    ((slot === 'all' || slot === 'marketing') && mktSchedulerTickRunning) ||
+    ((slot === 'all' || slot === 'orders') && ordersAutoLoopTickRunning) ||
+    ((slot === 'all' || slot === 'xem') && pmAutoDeleteTickRunning);
+  stoppedAny = stoppedAny || wasTickRunning;
   if (stoppedAny) {
     emitLog('warn', source, logMessage);
+  }
+  if (slot === 'all' || slot === 'xem') {
+    if (xemProgressBase.running) {
+      xemProgressBase = {
+        ...xemProgressBase,
+        message: 'Đang dừng tác vụ...'
+      };
+    } else if (xemProgressBase.needsHuman) {
+      xemProgressBase = { ...IDLE_XEM_PROGRESS_BASE };
+    }
   }
   if ((slot === 'all' || slot === 'xem_upload') && autoUploadStatus.running) {
     autoUploadStatus = {
@@ -522,9 +872,17 @@ function stopLaneFlowCore(slot: FlowSlot | 'all', source: string, logMessage: st
       message: 'Đang dừng Harvest...'
     });
   }
+  if ((slot === 'all' || slot === 'harvest') && harvestCheckStatus.running) {
+    setHarvestCheckStatus({
+      ...harvestCheckStatus,
+      phaseText: 'Đang dừng Check Acc...',
+      message: 'Đang dừng Check Acc...'
+    });
+  }
   if (slot === 'all' || slot === 'xem_upload') {
     void sidecarClient?.pmCancelAutoUploadSession().catch(() => undefined);
   }
+  broadcastCoordinatorSnapshot();
   return stoppedAny;
 }
 
@@ -535,6 +893,20 @@ function ensureSidecar(): SidecarClient {
   return sidecarClient;
 }
 
+function ensureAppUpdater(): AppUpdaterService {
+  if (!appUpdater) {
+    throw new Error('Bộ cập nhật chưa được khởi tạo');
+  }
+  return appUpdater;
+}
+
+const VALID_PROFILE_LANES = new Set<ProfileLane>(['xem', 'orders', 'marketing', 'harvest']);
+const ALL_PROFILE_LANES: readonly ProfileLane[] = ['xem', 'orders', 'marketing', 'harvest'];
+
+function normalizeModuleLane(lane?: string | null): ProfileLane {
+  return lane && VALID_PROFILE_LANES.has(lane as ProfileLane) ? (lane as ProfileLane) : 'xem';
+}
+
 async function getProfileById(profileId: number): Promise<BrowserProfileDto> {
   const profiles = await ensureSidecar().listProfiles();
   const found = profiles.find((p) => p.id === profileId);
@@ -542,6 +914,14 @@ async function getProfileById(profileId: number): Promise<BrowserProfileDto> {
     throw new Error(`Không tìm thấy hồ sơ id=${profileId}`);
   }
   return found;
+}
+
+async function getRuntimeProfileById(
+  profileId: number,
+  lane: ProfileLane
+): Promise<BrowserProfileDto> {
+  const profile = await getProfileById(profileId);
+  return toRuntimeProfile(profile, lane);
 }
 
 function flowDeps() {
@@ -588,7 +968,11 @@ function buildExportDefaultFilename(shopName: string, filterLabel: string, now =
 async function runExclusiveFlow<T extends FlowActionResult>(
   slot: FlowSlot,
   action: string,
-  runner: (signal: AbortSignal, getAbortReason: () => 'verify' | 'login' | null) => Promise<T>,
+  runner: (
+    signal: AbortSignal,
+    getAbortReason: () => 'verify' | 'login' | null,
+    handle: FlowRunHandle
+  ) => Promise<T>,
   profileIds?: number | readonly number[] | null
 ): Promise<T> {
   const normalizedProfileIds = Array.isArray(profileIds)
@@ -611,10 +995,18 @@ async function runExclusiveFlow<T extends FlowActionResult>(
     } as T;
   }
 
+  const primaryProfileId = normalizedProfileIds[0] ?? null;
   const handle = started.handle;
   const getAbortReason = () => flowCoordinator.getAbortReason(handle);
   if (slot === 'xem') {
-    setProgress({ running: true, action, message: `Đang chạy ${action}...` });
+    pendingXemResetAfterStop = false;
+    activeXemProfileId = primaryProfileId;
+    setProgress({
+      running: true,
+      action,
+      profileId: primaryProfileId,
+      message: `Đang chạy ${action}...`
+    });
   } else {
     broadcastCoordinatorSnapshot();
   }
@@ -622,12 +1014,18 @@ async function runExclusiveFlow<T extends FlowActionResult>(
   let pendingXemSettle: FlowProgressState | null = null;
 
   try {
-    const result = await runner(handle.signal, getAbortReason);
+    const result = await runner(handle.signal, getAbortReason, handle);
     const reason = getAbortReason();
     if (reason && !result.needsHuman) {
       const msg = formatHumanAbortMessage(reason);
       if (slot === 'xem') {
-        pendingXemSettle = { running: false, action: null, needsHuman: true, message: msg };
+        pendingXemSettle = {
+          running: false,
+          action: null,
+          profileId: primaryProfileId,
+          needsHuman: true,
+          message: msg
+        };
       }
       return {
         ...result,
@@ -640,6 +1038,7 @@ async function runExclusiveFlow<T extends FlowActionResult>(
       pendingXemSettle = {
         running: false,
         action: null,
+        profileId: primaryProfileId,
         needsHuman: result.needsHuman,
         message: result.message
       };
@@ -650,20 +1049,40 @@ async function runExclusiveFlow<T extends FlowActionResult>(
     if (reason) {
       const msg = formatHumanAbortMessage(reason);
       if (slot === 'xem') {
-        pendingXemSettle = { running: false, action: null, needsHuman: true, message: msg };
+        pendingXemSettle = {
+          running: false,
+          action: null,
+          profileId: primaryProfileId,
+          needsHuman: true,
+          message: msg
+        };
       }
       return { ok: false, needsHuman: true, message: msg } as T;
     }
     const msg = err instanceof Error ? err.message : String(err);
     emitLog('error', action, msg);
     if (slot === 'xem') {
-      pendingXemSettle = { running: false, action: null, needsHuman: undefined, message: msg };
+      pendingXemSettle = {
+        running: false,
+        action: null,
+        profileId: primaryProfileId,
+        needsHuman: undefined,
+        message: msg
+      };
     }
     return { ok: false, message: msg } as T;
   } finally {
     flowCoordinator.finish(handle);
-    if (slot === 'xem' && pendingXemSettle) {
-      setProgress(pendingXemSettle);
+    if (slot === 'xem') {
+      activeXemProfileId = null;
+      if (pendingXemResetAfterStop) {
+        pendingXemResetAfterStop = false;
+        setProgress({ ...IDLE_XEM_PROGRESS_BASE });
+      } else if (pendingXemSettle) {
+        setProgress(pendingXemSettle);
+      } else {
+        broadcastCoordinatorSnapshot();
+      }
     } else {
       broadcastCoordinatorSnapshot();
     }
@@ -681,6 +1100,7 @@ async function runSmokeTest(): Promise<void> {
     { dataDir: smokeDataDir }
   );
 
+  let controlWin: BrowserWindow | null = null;
   let win: BrowserWindow | null = null;
   let smokeTabManager: TabManager | null = null;
   let server: Server | null = null;
@@ -705,6 +1125,7 @@ async function runSmokeTest(): Promise<void> {
     try {
       smokeTabManager?.destroyAll();
       if (win && !win.isDestroyed()) win.destroy();
+      if (controlWin && !controlWin.isDestroyed()) controlWin.destroy();
     } catch {
       // ignore
     }
@@ -743,6 +1164,17 @@ async function runSmokeTest(): Promise<void> {
     if (!/Chrome\/\d+/i.test(cleanUa)) {
       throw new Error(`Clean UA bị mất token Chrome/: ${cleanUa}`);
     }
+
+    controlWin = new BrowserWindow({
+      show: false,
+      width: 1360,
+      height: 880,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true
+      }
+    });
 
     win = new BrowserWindow({
       show: false,
@@ -864,6 +1296,17 @@ function registerIpcHandlers(): void {
   ipcMain.handle('sidecar:ping', () => ensureSidecar().ping());
   ipcMain.handle('sidecar:getStatus', () => ensureSidecar().getStatus());
 
+  ipcMain.handle('updater:getStatus', () => ensureAppUpdater().getStatus());
+  ipcMain.handle('updater:getConfig', () => ensureAppUpdater().getConfig());
+  ipcMain.handle('updater:saveConfig', (_e, input: SaveAppUpdateConfigInput) =>
+    ensureAppUpdater().saveConfig(input)
+  );
+  ipcMain.handle('updater:checkForUpdates', (_e, opts?: { manual?: boolean }) =>
+    ensureAppUpdater().checkForUpdates(opts)
+  );
+  ipcMain.handle('updater:downloadUpdate', () => ensureAppUpdater().downloadUpdate());
+  ipcMain.handle('updater:installAndRestart', () => ensureAppUpdater().installAndRestart());
+
   ipcMain.handle('profiles:list', () => ensureSidecar().listProfiles());
   ipcMain.handle('profiles:save', async (_e, input: SaveProfileInput) => {
     const proxyCheck = parseProxyUrl(input.proxyUrl);
@@ -871,16 +1314,58 @@ function registerIpcHandlers(): void {
       throw new Error(proxyCheck.error);
     }
     const isEdit = Boolean(input.id);
+    let oldProfile: BrowserProfileDto | undefined;
+    if (isEdit && input.id) {
+      const allProfiles = await ensureSidecar().listProfiles();
+      oldProfile = allProfiles.find((p) => p.id === input.id);
+      if (
+        oldProfile &&
+        oldProfile.loginType !== input.loginType &&
+        flowCoordinator.getActiveProfileIds().includes(input.id)
+      ) {
+        throw new Error('Dừng tác vụ đang chạy của tài khoản này trước khi đổi kiểu đăng nhập.');
+      }
+    }
+
     const saved = await ensureSidecar().saveProfile({
       ...input,
       proxyUrl: input.proxyUrl?.trim() ? input.proxyUrl.trim() : null
     });
+    if (sessionManager) {
+      await Promise.all(
+        ALL_PROFILE_LANES.map((lane) =>
+          sessionManager!.applyProxyForProfile(toRuntimeProfile(saved, lane))
+        )
+      );
+    }
+
+    if (isEdit && oldProfile && oldProfile.loginType !== saved.loginType) {
+      if (tabManager) {
+        for (const tabId of tabManager.getTabIdsForProfile(saved.id)) {
+          tabManager.closeTab(tabId);
+        }
+      }
+      autoSsoCoordinator.clearPending(saved.id);
+      resetIdleXemProgress(saved.id, { force: true });
+      if (sessionManager) {
+        await Promise.all(
+          ALL_PROFILE_LANES.map((lane) =>
+            sessionManager!.clearPartitionCookies(toRuntimeProfile(saved, lane).partitionKey)
+          )
+        );
+      }
+      emitLog(
+        'info',
+        'profile',
+        `Đã đổi kiểu đăng nhập tài khoản "${saved.name}" (${oldProfile.loginType} → ${saved.loginType}) và xoá cookie các phiên để tránh lẫn đăng nhập.`
+      );
+    }
+
     if (isEdit) {
-      await sessionManager?.applyProxyForProfile(saved);
       tabManager?.updateProfileMetadata(saved);
-      emitLog('info', 'profile', `Đã cập nhật hồ sơ "${saved.name}".`);
+      emitLog('info', 'profile', `Đã cập nhật tài khoản "${saved.name}".`);
     } else {
-      emitLog('success', 'profile', `Đã tạo hồ sơ "${saved.name}" (${saved.lane}).`);
+      emitLog('success', 'profile', `Đã tạo tài khoản "${saved.name}".`);
     }
     return saved;
   });
@@ -892,15 +1377,125 @@ function registerIpcHandlers(): void {
         tabManager.closeTab(tabId);
       }
     }
+    resetIdleXemProgress(id, { force: true });
     const res = await ensureSidecar().deleteProfile(id);
     emitLog('info', 'profile', `Đã xoá hồ sơ #${id}.`);
     return res;
   });
+  ipcMain.handle('profiles:getSessionInfo', async (_e, profileId: number): Promise<ProfileSessionInfoDto> => {
+    const profile = await getProfileById(profileId);
+    const openTabs = tabManager?.listTabs().tabs ?? [];
+    const lanes: ProfileLaneSessionDto[] = await Promise.all(
+      ALL_PROFILE_LANES.map(async (lane) => {
+        const runtime = toRuntimeProfile(profile, lane);
+        const info = sessionManager
+          ? await sessionManager.inspectPartitionShopeeCookies(runtime.partitionKey)
+          : {
+              hasSellerCookie: false,
+              hasSubaccountCookie: false,
+              hasBuyerCookie: false,
+              cookieCount: 0
+            };
+        const laneTabs = openTabs.filter((t) => t.profileId === profileId && t.lane === lane);
+        let attentionRequired: TabAttention = null;
+        if (laneTabs.some((t) => t.attentionRequired === 'verify')) {
+          attentionRequired = 'verify';
+        } else if (laneTabs.some((t) => t.attentionRequired === 'login')) {
+          attentionRequired = 'login';
+        }
+        return {
+          lane,
+          partitionKey: runtime.partitionKey,
+          hasSellerCookie: info.hasSellerCookie,
+          hasSubaccountCookie: info.hasSubaccountCookie,
+          hasBuyerCookie: info.hasBuyerCookie,
+          cookieCount: info.cookieCount,
+          openTabCount: laneTabs.length,
+          attentionRequired
+        };
+      })
+    );
+    const hasCookie = lanes.some(
+      (l) => l.hasSellerCookie || l.hasSubaccountCookie || l.hasBuyerCookie
+    );
+    const totalCookieCount = lanes.reduce((sum, l) => sum + l.cookieCount, 0);
+    return { profileId, hasCookie, totalCookieCount, lanes };
+  });
+  ipcMain.handle(
+    'profiles:clearCookies',
+    async (_e, profileId: number, lane?: ProfileLane): Promise<ClearProfileCookiesResultDto> => {
+      if (flowCoordinator.getActiveProfileIds().includes(profileId)) {
+        throw new Error('Dừng tác vụ đang chạy của tài khoản này trước khi xoá cookie.');
+      }
+      const profile = await getProfileById(profileId);
+      const targetLane = lane ? normalizeModuleLane(lane) : undefined;
+      const clearedLanes: ProfileLane[] = targetLane ? [targetLane] : [...ALL_PROFILE_LANES];
+      let closedTabs = 0;
+      if (tabManager) {
+        const tabIds = tabManager.getTabIdsForProfile(profileId, targetLane);
+        for (const tabId of tabIds) {
+          tabManager.closeTab(tabId);
+          closedTabs += 1;
+        }
+      }
+      autoSsoCoordinator.clearPending(profileId, targetLane);
+      if (!targetLane || targetLane === 'xem') {
+        resetIdleXemProgress(profileId, { force: true });
+      }
+      let clearedCookies = 0;
+      if (sessionManager) {
+        const counts = await Promise.all(
+          clearedLanes.map((l) =>
+            sessionManager!.clearPartitionCookies(toRuntimeProfile(profile, l).partitionKey)
+          )
+        );
+        clearedCookies = counts.reduce((sum, n) => sum + n, 0);
+      }
+      emitLog(
+        'info',
+        'profile',
+        `Đã xoá cookie của "${profile.name}" (${targetLane ?? 'tất cả phiên'}): ${clearedCookies} cookie, đóng ${closedTabs} tab.`
+      );
+      return { profileId, clearedLanes, clearedCookies, closedTabs };
+    }
+  );
 
   ipcMain.handle('shops:list', (_e, profileId?: number) => ensureSidecar().listShops(profileId));
   ipcMain.handle('shops:getLatestSnapshot', (_e, shopId: number, sampleLimit?: number) =>
     ensureSidecar().getLatestSnapshot(shopId, sampleLimit)
   );
+  ipcMain.handle('shops:addManual', async (_e, input: AddManualShopInput) => {
+    const shop = await ensureSidecar().addManualShop(input);
+    sendToRenderer('event:shopsChanged', input.profileId);
+    emitLog(
+      'success',
+      'shop',
+      `Đã thêm/cập nhật shop thủ công "${shop.shopName || shop.shopLogin || shop.rowKey}" cho hồ sơ #${input.profileId}.`
+    );
+    return shop;
+  });
+  ipcMain.handle('shops:delete', async (_e, profileId: number, discoveredShopId: number) => {
+    if (flowCoordinator.getActiveProfileIds().includes(profileId)) {
+      throw new Error('Dừng tác vụ đang chạy của tài khoản này trước khi gỡ shop.');
+    }
+    const res = await ensureSidecar().deleteShop(profileId, discoveredShopId);
+    sendToRenderer('event:shopsChanged', profileId);
+    emitLog('info', 'shop', `Đã gỡ shop #${discoveredShopId} khỏi hồ sơ #${profileId}.`);
+    return res;
+  });
+  ipcMain.handle('shops:forgetPinned', async (_e, profileId: number) => {
+    if (flowCoordinator.getActiveProfileIds().includes(profileId)) {
+      throw new Error('Dừng tác vụ đang chạy của tài khoản này trước khi quên shop đã ghim.');
+    }
+    const res = await ensureSidecar().forgetPinnedShops(profileId);
+    sendToRenderer('event:shopsChanged', profileId);
+    emitLog(
+      'info',
+      'shop',
+      `Đã quên ${res.deletedCount} shop đã ghim của hồ sơ #${profileId}.`
+    );
+    return res;
+  });
 
   ipcMain.handle('hub:getConfig', () => ensureSidecar().getHubConfig());
   ipcMain.handle('hub:saveConfig', async (_e, input: SaveHubConfigInput) => {
@@ -915,15 +1510,19 @@ function registerIpcHandlers(): void {
     return res;
   });
 
-  const createShopListEntryIo = (): ShopListEntryIo => ({
+  const createShopListEntryIo = (moduleLane: ProfileLane = 'xem'): ShopListEntryIo => ({
     findValidPickerTab: (profileId) => {
-      const picker = tabManager!.findPickerTab(profileId);
+      const picker = tabManager!.findPickerTab(profileId, moduleLane);
       if (!picker || picker.state.attentionRequired) return null;
       return { id: picker.state.id, url: picker.state.url };
     },
     findValidBanhangTab: (profileId) => {
       const found = tabManager!.listTabs().tabs.find(
-        (t) => t.profileId === profileId && isBanhangUrl(t.url) && !t.attentionRequired
+        (t) =>
+          t.profileId === profileId &&
+          t.lane === moduleLane &&
+          isBanhangUrl(t.url) &&
+          !t.attentionRequired
       );
       return found ? { id: found.id, url: found.url } : null;
     },
@@ -941,11 +1540,11 @@ function registerIpcHandlers(): void {
       tabManager!.getWebContents(tabId)?.getURL() ?? tabManager!.getTab(tabId)?.state.url ?? null,
     closeTab: (tabId) => tabManager!.closeTab(tabId),
     cleanupStaleEntryTabs: (profileId, keepTabId) => {
-      tabManager!.closeSubaccountAndLoginTabs(profileId, keepTabId);
+      tabManager!.closeSubaccountAndLoginTabs(profileId, keepTabId, undefined, moduleLane);
     },
     readShopeeCookie: (partitionKey, name) => sessionManager!.readShopeeCookie(partitionKey, name),
     runSubaccountSso: async (profile, signal) => {
-      let subTab = tabManager!.findSubaccountTab(profile.id);
+      let subTab = tabManager!.findSubaccountTab(profile.id, moduleLane);
       if (!subTab) {
         const opened = await tabManager!.openTab(profile, SUBACCOUNT_URL, { activate: true, role: 'general' });
         await tabManager!.waitForTabFinishLoad(opened.id, 20_000, signal);
@@ -958,7 +1557,7 @@ function registerIpcHandlers(): void {
     },
     withLoginAttentionSuppressed,
     readShopList: (profile, pickerTabId, signal) => {
-      if (flowCoordinator.isLaneBusy('xem')) {
+      if (moduleLane === 'xem' && flowCoordinator.isLaneBusy('xem')) {
         setProgress({
           running: true,
           action: 'openPortalShop',
@@ -967,20 +1566,59 @@ function registerIpcHandlers(): void {
       }
       return readShopListFromPicker(flowDeps(), profile, pickerTabId, signal);
     },
+    readDirectShop: async (profile, tabId, signal) => {
+      const wc = tabManager!.getWebContents(tabId);
+      if (!wc || wc.isDestroyed()) {
+        return { ok: false, message: 'Tab đã đóng.' };
+      }
+      const url = wc.getURL();
+      if (!isBanhangUrl(url) || classifyShopeeTabAlert(url) !== null) {
+        return { ok: false, message: 'Chưa đăng nhập Kênh Người bán.' };
+      }
+      const info = await readShopInfoOnly(wc, sessionManager!, profile.partitionKey, {
+        signal,
+        onLog: emitLog,
+        logPrefix: `[${profile.name}] `,
+        settleWaitsMs: [0, 800]
+      });
+      if (!info.ok || !info.shopId) {
+        return { ok: false, message: info.error ?? 'Chưa đọc được thông tin shop.' };
+      }
+      const rowKey = String(info.shopId);
+      const shopName = info.shopName?.trim() || profile.name;
+      await ensureSidecar().upsertShopsFromPicker(
+        profile.id,
+        [{ rowKey, name: shopName, login: profile.name }],
+        true
+      );
+      await ensureSidecar().updateShopInfo({
+        profileId: profile.id,
+        rowKey,
+        shopId: info.shopId,
+        shopName
+      });
+      sendToRenderer('event:shopsChanged', profile.id);
+      return {
+        ok: true,
+        tabId,
+        message: `Đã mở Kênh Người bán & nhận diện shop ${shopName} (#${info.shopId}).`
+      };
+    },
     onLog: emitLog
   });
 
   const ensurePickerTabInFlow = async (
     profile: BrowserProfileDto,
-    signal: AbortSignal
+    signal: AbortSignal,
+    moduleLane: ProfileLane = profile.lane
   ): Promise<{ ok: true; tabId: string } | { ok: false; failedResult: FlowActionResult }> => {
-    const res = await ensureShopListTab(profile, createShopListEntryIo(), { signal });
+    const res = await ensureShopListTab(profile, createShopListEntryIo(moduleLane), { signal });
     if (res.ok && res.tabId) {
-      autoSsoCoordinator.clearPending(profile.id);
+      autoSsoCoordinator.clearPending(profile.id, moduleLane);
       return { ok: true, tabId: res.tabId };
     }
     if (res.needsHuman && profile.loginType === 'subaccount') {
-      autoSsoCoordinator.markPending(profile.id);
+      autoSsoCoordinator.markPending(profile.id, moduleLane);
     }
     return {
       ok: false,
@@ -994,34 +1632,69 @@ function registerIpcHandlers(): void {
   };
 
   const openShopListForProfile = async (
+    profileId: number,
+    moduleLane: 'orders' | 'marketing'
+  ): Promise<FlowActionResult> =>
+    runExclusiveFlow(
+      moduleLane,
+      `${moduleLane}:readShopList`,
+      async (signal) => {
+        const profile = await getRuntimeProfileById(profileId, moduleLane);
+        const logFn = moduleLane === 'marketing' ? emitMktLog : emitLog;
+        logFn(
+          'info',
+          moduleLane,
+          profile.loginType === 'subaccount'
+            ? `[${profile.name}] Đang mở /portal/shop để đọc danh sách shop...`
+            : `[${profile.name}] Đang mở Kênh Người bán để nhận diện shop trực tiếp...`
+        );
+        const ens = await ensurePickerForProfileInCurrentFlow(profile, signal);
+        if (!ens.ok) {
+          logFn('warn', moduleLane, `[${profile.name}] ${ens.failedResult.message}`);
+          return ens.failedResult;
+        }
+        const res = await readShopListFromPicker(flowDeps(), profile, ens.tabId, signal);
+        logFn(res.ok ? 'success' : 'warn', moduleLane, `[${profile.name}] ${res.message}`);
+        return res;
+      },
+      profileId
+    );
+
+  const openPortalTabForProfile = async (
     profile: BrowserProfileDto,
+    moduleLane: ProfileLane,
     opts: { autoReadShopList?: boolean; allowFastPath?: boolean } = {}
   ) => {
     const allowFastPath = opts.allowFastPath !== false && !opts.autoReadShopList;
-    if (allowFastPath) {
-      const existingPicker = tabManager!.findPickerTab(profile.id);
+    if (allowFastPath && profile.loginType === 'subaccount') {
+      const existingPicker = tabManager!.findPickerTab(profile.id, moduleLane);
       if (existingPicker && !existingPicker.state.attentionRequired) {
         tabManager!.activateTab(existingPicker.state.id, { force: true });
-        tabManager!.closeSubaccountAndLoginTabs(profile.id, existingPicker.state.id);
-        autoSsoCoordinator.clearPending(profile.id);
+        tabManager!.closeSubaccountAndLoginTabs(
+          profile.id,
+          existingPicker.state.id,
+          undefined,
+          moduleLane
+        );
+        autoSsoCoordinator.clearPending(profile.id, moduleLane);
         return { ...existingPicker.state };
       }
     }
 
     const flowRes = await runExclusiveFlow(
-      'xem',
+      moduleLane,
       'openPortalShop',
       async (signal) => {
-        const res = await openAndOptionallyReadShopList(profile, createShopListEntryIo(), {
+        const res = await openAndOptionallyReadShopList(profile, createShopListEntryIo(moduleLane), {
           signal,
           autoReadShopList: opts.autoReadShopList
         });
         if (res.ok && res.tabId) {
-          autoSsoCoordinator.clearPending(profile.id);
+          autoSsoCoordinator.clearPending(profile.id, moduleLane);
           return { ok: true, tabId: res.tabId, message: res.message };
         }
         if (res.needsHuman && profile.loginType === 'subaccount') {
-          autoSsoCoordinator.markPending(profile.id);
+          autoSsoCoordinator.markPending(profile.id, moduleLane);
         }
         return {
           ok: false,
@@ -1040,25 +1713,34 @@ function registerIpcHandlers(): void {
     throw new Error(flowRes.message);
   };
 
-  ipcMain.handle('browser:openSubaccount', async (_e, profileId: number) => {
-    const profile = await getProfileById(profileId);
-    return openShopListForProfile(profile, {
-      autoReadShopList: profile.loginType === 'subaccount',
+  ipcMain.handle('browser:openSubaccount', async (_e, profileId: number, lane?: ProfileLane) => {
+    const moduleLane = normalizeModuleLane(lane);
+    const runtimeProfile = await getRuntimeProfileById(profileId, moduleLane);
+    revealBrowserWindow({ focus: true });
+    return openPortalTabForProfile(runtimeProfile, moduleLane, {
+      autoReadShopList: runtimeProfile.loginType === 'subaccount',
       allowFastPath: false
     });
   });
-  ipcMain.handle('browser:openPortalShop', async (_e, profileId: number) => {
-    const profile = await getProfileById(profileId);
-    const existingPicker = tabManager!.findPickerTab(profile.id);
-    if (existingPicker && !existingPicker.state.attentionRequired) {
-      return openShopListForProfile(profile, { allowFastPath: true, autoReadShopList: false });
+  ipcMain.handle('browser:openPortalShop', async (_e, profileId: number, lane?: ProfileLane) => {
+    const moduleLane = normalizeModuleLane(lane);
+    const runtimeProfile = await getRuntimeProfileById(profileId, moduleLane);
+    revealBrowserWindow({ focus: true });
+    if (runtimeProfile.loginType === 'subaccount') {
+      const existingPicker = tabManager!.findPickerTab(runtimeProfile.id, moduleLane);
+      if (existingPicker && !existingPicker.state.attentionRequired) {
+        return openPortalTabForProfile(runtimeProfile, moduleLane, {
+          allowFastPath: true,
+          autoReadShopList: false
+        });
+      }
     }
-    return openShopListForProfile(profile, {
-      autoReadShopList: profile.loginType === 'subaccount',
+    return openPortalTabForProfile(runtimeProfile, moduleLane, {
+      autoReadShopList: runtimeProfile.loginType === 'subaccount',
       allowFastPath: false
     });
   });
-  ipcMain.handle('browser:openUrl', async (_e, profileId: number, url: string) => {
+  ipcMain.handle('browser:openUrl', async (_e, profileId: number, url: string, lane?: ProfileLane) => {
     let parsed: URL;
     try {
       parsed = new URL((url ?? '').trim());
@@ -1068,27 +1750,20 @@ function registerIpcHandlers(): void {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new Error(`Giao thức "${parsed.protocol}" không được hỗ trợ (chỉ cho phép http:// hoặc https://).`);
     }
-    const profile = await getProfileById(profileId);
-    return tabManager!.openTab(profile, parsed.toString(), { activate: true });
+    const moduleLane = normalizeModuleLane(lane);
+    const runtimeProfile = await getRuntimeProfileById(profileId, moduleLane);
+    revealBrowserWindow({ focus: true });
+    return tabManager!.openTab(runtimeProfile, parsed.toString(), { activate: true });
   });
   ipcMain.handle('browser:listTabs', () => tabManager!.listTabs());
-  ipcMain.handle('browser:activateTab', (_e, tabId: string) =>
-    tabManager!.activateTab(tabId, { force: true })
-  );
-  ipcMain.handle('browser:closeTab', (_e, tabId: string) => {
-    const closingTab = tabManager!.getTab(tabId);
-    const closingProfileId = closingTab?.profile.id ?? null;
-    tabManager!.closeTab(tabId);
-    if (closingProfileId !== null && tabManager!.getTabIdsForProfile(closingProfileId).size === 0) {
-      if (flowCoordinator.abortProfile(closingProfileId)) {
-        emitLog(
-          'warn',
-          'browser',
-          `Đã đóng hết tab của hồ sơ #${closingProfileId} — tự động dừng luồng đang giữ hồ sơ này.`
-        );
-      }
-    }
+  ipcMain.handle('browser:activateTab', (_e, tabId: string) => {
+    tabManager!.activateTab(tabId, { force: true });
+    revealBrowserWindow({ focus: true });
   });
+  ipcMain.handle('browser:closeTab', (_e, tabId: string) => {
+    closeTabWithFlowAbort(tabId);
+  });
+  ipcMain.handle('browser:closeAllTabs', () => closeAllBrowserTabs());
   ipcMain.handle('browser:navigate', (_e, tabId: string, url: string) => tabManager!.navigate(tabId, url));
   ipcMain.handle('browser:goBack', (_e, tabId: string) => tabManager!.goBack(tabId));
   ipcMain.handle('browser:goForward', (_e, tabId: string) => tabManager!.goForward(tabId));
@@ -1096,6 +1771,15 @@ function registerIpcHandlers(): void {
   ipcMain.handle('browser:toggleDevTools', (_e, tabId: string) => tabManager!.toggleDevTools(tabId));
   ipcMain.handle('browser:setViewportBounds', (_e, bounds: ViewportBounds) => tabManager!.setViewportBounds(bounds));
   ipcMain.handle('browser:setOverlayVisible', (_e, visible: boolean) => tabManager!.setOverlayVisible(visible));
+  ipcMain.handle('browser:getWindowState', () => getBrowserWindowState());
+  ipcMain.handle('browser:showWindow', () => revealBrowserWindow({ focus: true }));
+  ipcMain.handle('browser:hideWindow', () => hideBrowserWindow());
+  ipcMain.handle('browser:stopAndClose', () =>
+    stopAndCloseBrowserProcess(
+      'browser',
+      'Đã yêu cầu đóng tiến trình trình duyệt — dừng toàn bộ tác vụ và đóng hết tab.'
+    )
+  );
 
   ipcMain.handle('flows:stopActiveFlow', (_e, slot?: FlowSlot | 'all') => {
     stopLaneFlowCore(slot ?? 'xem', 'flow', 'Đang yêu cầu dừng luồng hiện tại...');
@@ -1107,10 +1791,16 @@ function registerIpcHandlers(): void {
       'xem',
       'gotoSellerCentre',
       async (signal) => {
-        const profile = await getProfileById(profileId);
-        const subTab = tabManager!.findSubaccountTab(profileId);
-        const pickerTab = tabManager!.findPickerTab(profileId);
-        const activeId = subTab?.state.id ?? pickerTab?.state.id ?? tabManager!.getActiveTabIdForProfile(profileId);
+        const profile = await getRuntimeProfileById(profileId, 'xem');
+        if (profile.loginType !== 'subaccount') {
+          return openAndOptionallyReadShopList(profile, createShopListEntryIo('xem'), { signal });
+        }
+        const subTab = tabManager!.findSubaccountTab(profileId, 'xem');
+        const pickerTab = tabManager!.findPickerTab(profileId, 'xem');
+        const activeId =
+          subTab?.state.id ??
+          pickerTab?.state.id ??
+          tabManager!.getActiveTabIdForProfile(profileId, 'xem');
         if (!activeId) {
           const opened = await tabManager!.openTab(profile, SUBACCOUNT_URL, { activate: true, role: 'general' });
           await tabManager!.waitForTabFinishLoad(opened.id, 20_000, signal);
@@ -1127,8 +1817,8 @@ function registerIpcHandlers(): void {
       'xem',
       'readShopList',
       async (signal) => {
-        const profile = await getProfileById(profileId);
-        const ens = await ensurePickerTabInFlow(profile, signal);
+        const profile = await getRuntimeProfileById(profileId, 'xem');
+        const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
         if (!ens.ok) return ens.failedResult;
         return readShopListFromPicker(flowDeps(), profile, ens.tabId, signal);
       },
@@ -1136,19 +1826,20 @@ function registerIpcHandlers(): void {
     )
   );
 
-  ipcMain.handle('flows:openShop', async (_e, profileId: number, rowKey: string) =>
-    runExclusiveFlow(
+  ipcMain.handle('flows:openShop', async (_e, profileId: number, rowKey: string) => {
+    revealBrowserWindow({ focus: true });
+    return runExclusiveFlow(
       'xem',
       'openShop',
       async (signal) => {
-        const profile = await getProfileById(profileId);
-        const ens = await ensurePickerTabInFlow(profile, signal);
+        const profile = await getRuntimeProfileById(profileId, 'xem');
+        const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
         if (!ens.ok) return ens.failedResult;
         return openShopFromPicker(flowDeps(), profile, ens.tabId, rowKey, signal);
       },
       profileId
-    )
-  );
+    );
+  });
 
   ipcMain.handle(
     'flows:syncSingleShop',
@@ -1162,12 +1853,12 @@ function registerIpcHandlers(): void {
         'xem',
         'syncSingleShop',
         async (signal) => {
-          const profile = await getProfileById(profileId);
-          const ens = await ensurePickerTabInFlow(profile, signal);
+          const profile = await getRuntimeProfileById(profileId, 'xem');
+          const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
           if (!ens.ok) return ens.failedResult;
           const pickerTabId = ens.tabId;
 
-          const activeId = tabManager!.getActiveTabIdForProfile(profileId);
+          const activeId = tabManager!.getActiveTabIdForProfile(profileId, 'xem');
           const activeTab = activeId ? tabManager!.getTab(activeId) : null;
           let targetShopTabId: string;
           let openedTemp = false;
@@ -1207,7 +1898,7 @@ function registerIpcHandlers(): void {
                 if (openedSameTab) {
                   const wc = tabManager!.getWebContents(targetShopTabId);
                   if (wc && !signal.aborted) {
-                    await wc.loadURL(PORTAL_SHOP_URL).catch(() => undefined);
+                    await wc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
                   }
                 } else if (tab.state.role !== 'picker') {
                   tabManager!.closeTab(targetShopTabId);
@@ -1232,8 +1923,8 @@ function registerIpcHandlers(): void {
         'xem',
         'syncSelectedShops',
         async (signal) => {
-          const profile = await getProfileById(profileId);
-          const ens = await ensurePickerTabInFlow(profile, signal);
+          const profile = await getRuntimeProfileById(profileId, 'xem');
+          const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
           if (!ens.ok) return ens.failedResult;
           const pickerTabId = ens.tabId;
           return syncMultipleShopsSequential({
@@ -1268,8 +1959,8 @@ function registerIpcHandlers(): void {
         'xem',
         'productMan:publishDrafts',
         async (signal) => {
-          const profile = await getProfileById(profileId);
-          const ens = await ensurePickerTabInFlow(profile, signal);
+          const profile = await getRuntimeProfileById(profileId, 'xem');
+          const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
           if (!ens.ok) return ens.failedResult;
           const pickerTabId = ens.tabId;
           return runProductManDraftActionBatch({
@@ -1305,8 +1996,8 @@ function registerIpcHandlers(): void {
         'xem',
         'productMan:deleteDrafts',
         async (signal) => {
-          const profile = await getProfileById(profileId);
-          const ens = await ensurePickerTabInFlow(profile, signal);
+          const profile = await getRuntimeProfileById(profileId, 'xem');
+          const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
           if (!ens.ok) return ens.failedResult;
           const pickerTabId = ens.tabId;
           return runProductManDraftActionBatch({
@@ -1370,8 +2061,8 @@ function registerIpcHandlers(): void {
         'xem',
         'productMan:runDeleteLive',
         async (signal) => {
-          const profile = await getProfileById(profileId);
-          const ens = await ensurePickerTabInFlow(profile, signal);
+          const profile = await getRuntimeProfileById(profileId, 'xem');
+          const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
           if (!ens.ok) {
             return {
               ok: false,
@@ -1412,8 +2103,8 @@ function registerIpcHandlers(): void {
         'xem',
         'productMan:reconfirmDeleteLive',
         async (signal) => {
-          const profile = await getProfileById(profileId);
-          const ens = await ensurePickerTabInFlow(profile, signal);
+          const profile = await getRuntimeProfileById(profileId, 'xem');
+          const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
           if (!ens.ok) {
             return {
               ok: false,
@@ -1600,8 +2291,8 @@ function registerIpcHandlers(): void {
           };
           autoUploadStatus = bootStatus;
           try {
-            const profile = await getProfileById(input.profileId);
-            const ens = await ensurePickerTabInFlow(profile, signal);
+            const profile = await getRuntimeProfileById(input.profileId, 'xem');
+            const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
             if (!ens.ok) {
               const failed: PmAutoUploadRunStatusDto = {
                 ...bootStatus,
@@ -1770,8 +2461,8 @@ function registerIpcHandlers(): void {
           };
           attachVideoStatus = bootStatus;
           try {
-            const profile = await getProfileById(input.profileId);
-            const ens = await ensurePickerTabInFlow(profile, signal);
+            const profile = await getRuntimeProfileById(input.profileId, 'xem');
+            const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
             if (!ens.ok) {
               const failed: PmAttachVideoRunStatusDto = {
                 ...bootStatus,
@@ -1852,10 +2543,20 @@ function registerIpcHandlers(): void {
   );
 
   // Orders O1 IPC handlers
+  ipcMain.handle('orders:readShopList', (_e, profileId: number): Promise<FlowActionResult> =>
+    openShopListForProfile(profileId, 'orders')
+  );
+
   ipcMain.handle(
     'orders:startCheck',
     async (_e, input: OrdersCheckRunInput): Promise<FlowActionResult> =>
       startOrdersCheckInternal(input)
+  );
+
+  ipcMain.handle(
+    'orders:startMultiCheck',
+    async (_e, input: OrdersMultiCheckRunInput): Promise<FlowActionResult> =>
+      startOrdersMultiCheckInternal(input)
   );
 
   ipcMain.handle('orders:getCheckStatus', () => ordersCheckStatus);
@@ -1955,6 +2656,13 @@ function registerIpcHandlers(): void {
   ipcMain.handle('orders:pullGsheetConfigFromHub', () =>
     ensureSidecar().ordersPullGsheetConfigFromHub()
   );
+  ipcMain.handle('orders:getNotifyConfig', () => ensureSidecar().ordersGetNotifyConfig());
+  ipcMain.handle('orders:saveNotifyConfig', (_e, input: OrdersSaveNotifyConfigInput) =>
+    ensureSidecar().ordersSaveNotifyConfig(input)
+  );
+  ipcMain.handle('orders:testNotifyWebhook', (_e, input: OrdersTestNotifyWebhookInput) =>
+    ensureSidecar().ordersTestNotifyWebhook(input)
+  );
   ipcMain.handle('orders:pushToGsheet', (_e, input?: OrdersPushToGsheetInput) =>
     ensureSidecar().ordersPushToGsheet(input ?? {})
   );
@@ -1966,6 +2674,9 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('orders:getDashboardStats', (_e, input: OrdersDashboardStatsInput) =>
     ensureSidecar().ordersGetDashboardStats(input)
+  );
+  ipcMain.handle('orders:getPreparedByDay', (_e, input: OrdersPreparedByDayInput) =>
+    ensureSidecar().ordersGetPreparedByDay(input)
   );
   ipcMain.handle('orders:getAutoLoopSettings', () =>
     ensureSidecar().ordersGetAutoLoopSettings()
@@ -2033,7 +2744,7 @@ function registerIpcHandlers(): void {
         'orders',
         'orders:redownloadSlip',
         async (signal) => {
-          const profile = await getProfileById(input.profileId);
+          const profile = await getRuntimeProfileById(input.profileId, 'orders');
           let shopTabId: string | null = null;
           let openedTemp = false;
           let openedSameTab = false;
@@ -2041,7 +2752,7 @@ function registerIpcHandlers(): void {
 
           try {
             if (input.shopRowKey?.trim()) {
-              const ens = await ensurePickerTabInFlow(profile, signal);
+              const ens = await ensurePickerTabInFlow(profile, signal, 'orders');
               if (!ens.ok) {
                 return {
                   ok: false,
@@ -2075,7 +2786,7 @@ function registerIpcHandlers(): void {
               openedSameTab = openRes.sameTab === true;
               openedTemp = true;
             } else {
-              const activeId = tabManager!.getActiveTabIdForProfile(input.profileId);
+              const activeId = tabManager!.getActiveTabIdForProfile(input.profileId, 'orders');
               const activeTab = activeId ? tabManager!.getTab(activeId) : null;
               if (
                 activeTab &&
@@ -2089,6 +2800,7 @@ function registerIpcHandlers(): void {
                   .tabs.find(
                     (t) =>
                       t.profileId === input.profileId &&
+                      t.lane === 'orders' &&
                       isBanhangUrl(t.url) &&
                       !isShopPickerUrl(t.url)
                   );
@@ -2184,7 +2896,7 @@ function registerIpcHandlers(): void {
                 if (openedSameTab) {
                   const tabWc = tabManager!.getWebContents(shopTabId);
                   if (tabWc && !tabWc.isDestroyed() && !signal.aborted) {
-                    await tabWc.loadURL(PORTAL_SHOP_URL).catch(() => undefined);
+                    await tabWc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
                     await tabManager!.waitForTabFinishLoad(shopTabId, 20_000, signal).catch(() => undefined);
                   }
                 } else if (tab.state.role !== 'picker') {
@@ -2214,6 +2926,11 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('mkt:listProfiles', () => ensureSidecar().mktListProfiles());
   ipcMain.handle('mkt:importProfiles', () => ensureSidecar().mktImportProfiles());
+  ipcMain.handle(
+    'mkt:readShopList',
+    (_e, profileId: number): Promise<FlowActionResult> =>
+      openShopListForProfile(profileId, 'marketing')
+  );
   ipcMain.handle('mkt:getConfig', (_e, profileId: number) =>
     ensureSidecar().mktGetConfig(profileId)
   );
@@ -2280,8 +2997,125 @@ function registerIpcHandlers(): void {
     ensureSidecar().harvestRetrySkipped(input ?? {})
   );
   ipcMain.handle('harvest:getRunStatus', () => harvestRunStatus);
+  ipcMain.handle(
+    'harvest:switchErrorAccount',
+    async (_e, input: HarvestSwitchErrorAccountInput): Promise<HarvestSwitchErrorAccountResultDto> => {
+      const accountId = Number(input?.accountId);
+      if (!Number.isInteger(accountId) || accountId <= 0) {
+        throw new Error('accountId không hợp lệ.');
+      }
+
+      const reason = input.reason?.trim() || 'Báo lỗi thủ công (403 / Captcha / Verify)';
+      await ensureSidecar().harvestMarkAccountState({
+        accountId,
+        lastError: reason,
+        captchaUrl: input.currentUrl?.trim() || null,
+        touchLastUsed: true
+      });
+
+      const targetProfileId = -accountId;
+      const openHarvestTabs = tabManager!
+        .listTabs()
+        .tabs.filter((t) => t.lane === 'harvest' && t.profileId === targetProfileId);
+      for (const t of openHarvestTabs) {
+        tabManager!.closeTab(t.id);
+      }
+
+      if (activeHarvestEvictAccount) {
+        activeHarvestEvictAccount(accountId, reason);
+        return {
+          ok: true,
+          switchedAccountId: accountId,
+          message: `Đã chuyển acc #${accountId} vào mục lỗi và đổi sang acc khác.`
+        };
+      }
+
+      const nextQuarantined = new Set(harvestRunStatus.quarantinedAccountIds ?? []);
+      nextQuarantined.add(accountId);
+      setHarvestRunStatus({
+        ...harvestRunStatus,
+        quarantinedAccountIds: [...nextQuarantined]
+      });
+
+      const bundle = await ensureSidecar().harvestGetAccountsBundle();
+      const nextAcc = bundle.accounts
+        .filter((a) => !a.disabled && !a.lastError && !a.captchaUrl && a.id !== accountId)
+        .sort((a, b) => a.lastUsedTick - b.lastUsedTick || a.id - b.id)[0];
+
+      if (!nextAcc) {
+        return {
+          ok: true,
+          switchedAccountId: accountId,
+          nextAccountId: null,
+          message: `Đã chuyển acc #${accountId} vào mục lỗi. Không còn acc khả dụng khác.`
+        };
+      }
+
+      const proxyRes = await ensureSidecar().harvestResolveAccountProxy({
+        accountId: nextAcc.id,
+        preferFresh: false
+      });
+      if (!proxyRes.ok) {
+        return {
+          ok: true,
+          switchedAccountId: accountId,
+          nextAccountId: null,
+          message: `Đã chuyển acc #${accountId} vào mục lỗi. Không cấp được proxy cho acc ${nextAcc.displayName}.`
+        };
+      }
+
+      const runtimeProfile = toHarvestBuyerRuntimeProfile(nextAcc, proxyRes.proxyUrl);
+      await sessionManager!.applyProxyForProfile(runtimeProfile);
+      await ensureSidecar().harvestMarkAccountState({
+        accountId: nextAcc.id,
+        touchLastUsed: true
+      });
+
+      let openUrl = SHOPEE_BUYER_HOME_URL;
+      const candUrl = input.currentUrl?.trim() ?? '';
+      if (candUrl) {
+        try {
+          const parsed = new URL(candUrl);
+          const host = parsed.hostname.toLowerCase();
+          const path = parsed.pathname.toLowerCase();
+          if (
+            (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+            (host === 'shopee.vn' || host.endsWith('.shopee.vn')) &&
+            !path.includes('/verify') &&
+            !path.includes('/buyer/login')
+          ) {
+            openUrl = parsed.toString();
+          }
+        } catch {
+          // fallback to home
+        }
+      }
+
+      await tabManager!.openTab(runtimeProfile, openUrl, {
+        activate: true,
+        role: 'general'
+      });
+
+      return {
+        ok: true,
+        switchedAccountId: accountId,
+        nextAccountId: nextAcc.id,
+        nextAccountName: nextAcc.displayName,
+        message: `Đã chuyển acc #${accountId} vào mục lỗi và mở acc ${nextAcc.displayName}.`
+      };
+    }
+  );
   ipcMain.handle('harvest:stopRun', (): FlowActionResult => {
-    const wasRunning = stopLaneFlowCore('harvest', 'harvest', 'Đang yêu cầu dừng luồng Harvest...');
+    const activeAction = flowCoordinator.getLaneAction('harvest');
+    if (activeAction === 'harvest:checkAccounts') {
+      return {
+        ok: false,
+        message: 'Đang chạy Check Acc (không phải Scrape Data) — hãy bấm Dừng ở mục Check Acc.'
+      };
+    }
+    const wasRunning =
+      activeAction === 'harvest:run' &&
+      stopLaneFlowCore('harvest', 'harvest', 'Đang yêu cầu dừng luồng Harvest...');
     return {
       ok: true,
       message: wasRunning
@@ -2294,32 +3128,399 @@ function registerIpcHandlers(): void {
     async (_e, input: HarvestRunInput): Promise<HarvestRunStatusDto> =>
       startHarvestRunInternal(input)
   );
+  ipcMain.handle('harvest:getAccountsBundle', () => ensureSidecar().harvestGetAccountsBundle());
+  ipcMain.handle('harvest:saveAccount', (_e, input: HarvestSaveBuyerAccountInput) =>
+    ensureSidecar().harvestSaveAccount(input)
+  );
+  ipcMain.handle('harvest:deleteAccounts', (_e, accountIds: number[]) =>
+    ensureSidecar().harvestDeleteAccounts(accountIds)
+  );
+  ipcMain.handle('harvest:reenableAccounts', (_e, accountIds: number[]) =>
+    ensureSidecar().harvestReenableAccounts(accountIds)
+  );
+  ipcMain.handle('harvest:bulkImportAccounts', (_e, input: HarvestBulkImportAccountsInput) =>
+    ensureSidecar().harvestBulkImportAccounts(input)
+  );
+  ipcMain.handle('harvest:importLegacyAccounts', async (_e, customFilePath?: string | null) => {
+    const sidecar = ensureSidecar();
+    const res = await sidecar.harvestImportLegacyAccounts(customFilePath);
+    if (!res.ok) return res;
+
+    let cookiesCopied = 0;
+    let sessionsOk = 0;
+    try {
+      const bundle = await sidecar.harvestGetAccountsBundle();
+      const allIds = bundle.accounts.map((a) => a.id);
+      const batchSize = 25;
+      for (let i = 0; i < allIds.length; i += batchSize) {
+        const chunk = allIds.slice(i, i + batchSize);
+        const cookieRes = await sidecar.harvestReadLegacyProfileCookies({ accountIds: chunk });
+        for (const item of cookieRes.accounts) {
+          if (!item.cookies.length) continue;
+          const injected = await injectLegacyShopeeCookies(
+            `persist:harvest-buyer-${item.accountId}`,
+            item.cookies
+          );
+          if (injected.injected > 0) cookiesCopied++;
+          if (injected.hasSession) sessionsOk++;
+        }
+      }
+    } catch {
+      // Keep account import result even if legacy cookie copy fails partially.
+    }
+
+    return {
+      ...res,
+      importedSessions: sessionsOk,
+      message: `${res.message} Đã chép phiên đăng nhập cho ${sessionsOk}/${cookiesCopied} tài khoản.`
+    };
+  });
+  ipcMain.handle('harvest:pickLegacyJsonFile', async () => {
+    const res = await runOpenDialog({
+      title: 'Chọn file accounts.json cũ để nhập',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON', extensions: ['json'] }]
+    });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+  ipcMain.handle('harvest:saveProxyPool', (_e, input: HarvestSaveProxyPoolInput) =>
+    ensureSidecar().harvestSaveProxyPool(input)
+  );
+  ipcMain.handle('harvest:testProxies', (_e, input?: HarvestTestProxiesInput) =>
+    ensureSidecar().harvestTestProxies(input ?? {})
+  );
+  ipcMain.handle(
+    'harvest:openAccountBrowser',
+    async (
+      _e,
+      input: { accountId: number; target?: 'login' | 'captcha' | 'home'; autoLogin?: boolean }
+    ): Promise<FlowActionResult> => {
+      try {
+        const bundle = await ensureSidecar().harvestGetAccountsBundle();
+        const account = bundle.accounts.find((a) => a.id === input.accountId);
+        if (!account) {
+          return { ok: false, message: `Không tìm thấy tài khoản Buyer #${input.accountId}.` };
+        }
+
+        const proxyRes = await ensureSidecar().harvestResolveAccountProxy({
+          accountId: account.id
+        });
+        if (!proxyRes.ok) {
+          return {
+            ok: false,
+            message: proxyRes.error || 'Không cấp được proxy cho tài khoản Buyer.'
+          };
+        }
+
+        const runtimeProfile = toHarvestBuyerRuntimeProfile(account, proxyRes.proxyUrl);
+
+        const target = input.target ?? 'login';
+        const targetUrl =
+          target === 'captcha' && account.captchaUrl?.trim()
+            ? account.captchaUrl.trim()
+            : target === 'home'
+              ? SHOPEE_BUYER_HOME_URL
+              : SHOPEE_BUYER_LOGIN_URL;
+
+        const existingTab = tabManager!
+          .listTabs()
+          .tabs.find((t) => t.partitionKey === runtimeProfile.partitionKey);
+
+        revealBrowserWindow({ focus: true });
+
+        let tabId: string;
+        if (existingTab) {
+          await sessionManager!.applyProxyForProfile(runtimeProfile);
+          tabId = existingTab.id;
+          tabManager!.activateTab(tabId, { force: true });
+          tabManager!.navigate(tabId, targetUrl);
+        } else {
+          const opened = await tabManager!.openTab(runtimeProfile, targetUrl, {
+            activate: true,
+            role: 'general'
+          });
+          tabId = opened.id;
+        }
+
+        emitHarvestLog(
+          'info',
+          'harvest-buyer',
+          `[${account.displayName}] Mở tab Buyer (${proxyRes.maskedProxy}) → ${targetUrl}`
+        );
+
+        if (input.autoLogin) {
+          const loginRes = await ensureBuyerLoggedIn({
+            partitionKey: runtimeProfile.partitionKey,
+            displayName: account.displayName,
+            openWithShopeeAccount: account.openWithShopeeAccount,
+            shopeeAccountLogin: account.shopeeAccountLogin,
+            deps: createBuyerLoginDeps(tabId)
+          });
+          if (loginRes.outcome === 'logged_in') {
+            return {
+              ok: true,
+              tabId,
+              message: loginRes.alreadyLoggedIn
+                ? `[${account.displayName}] Phiên Buyer đang hoạt động (${proxyRes.maskedProxy}).`
+                : `[${account.displayName}] Đăng nhập Buyer thành công (${proxyRes.maskedProxy}).`
+            };
+          }
+          if (loginRes.outcome === 'skipped_no_credentials') {
+            return {
+              ok: true,
+              tabId,
+              message: `[${account.displayName}] Đã mở trình duyệt (bỏ qua tự đăng nhập do tắt hoặc thiếu mật khẩu).`
+            };
+          }
+          return {
+            ok: false,
+            tabId,
+            needsHuman: loginRes.outcome === 'needs_manual',
+            message: `[${account.displayName}] ${loginRes.reason || loginRes.outcome}`
+          };
+        }
+
+        return {
+          ok: true,
+          tabId,
+          message: `Đã mở trình duyệt cho "${account.displayName}" (${proxyRes.maskedProxy}).`
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, message: msg };
+      }
+    }
+  );
+  ipcMain.handle('harvest:clearAccountCookies', async (_e, accountId: number) => {
+    const partitionKey = `persist:harvest-buyer-${accountId}`;
+    const closedTabs = closeTabsForPartition(partitionKey);
+    const clearedCookies = await sessionManager!.clearPartitionCookies(partitionKey);
+    emitHarvestLog(
+      'info',
+      'harvest-buyer',
+      `Đã xoá ${clearedCookies} cookie và đóng ${closedTabs} tab của Buyer #${accountId}.`
+    );
+    return { clearedCookies, closedTabs };
+  });
+  ipcMain.handle(
+    'harvest:getAccountSessionStatuses',
+    async (
+      _e,
+      accountIds?: number[]
+    ): Promise<Record<number, { hasSessionCookie: boolean; cookieCount: number }>> => {
+      const targetIds =
+        accountIds && accountIds.length > 0
+          ? accountIds
+          : (await ensureSidecar().harvestGetAccountsBundle()).accounts.map((a) => a.id);
+      const result: Record<number, { hasSessionCookie: boolean; cookieCount: number }> = {};
+      await Promise.all(
+        targetIds.map(async (id) => {
+          try {
+            result[id] = await getBuyerSessionStatus(`persist:harvest-buyer-${id}`);
+          } catch {
+            result[id] = { hasSessionCookie: false, cookieCount: 0 };
+          }
+        })
+      );
+      return result;
+    }
+  );
+  ipcMain.handle('harvest:getCheckSettings', () => ensureSidecar().harvestGetCheckSettings());
+  ipcMain.handle('harvest:saveCheckSettings', (_e, input: HarvestCheckSettingsDto) =>
+    ensureSidecar().harvestSaveCheckSettings(input)
+  );
+  ipcMain.handle('harvest:listCheckOkAccounts', () => ensureSidecar().harvestListCheckOk());
+  ipcMain.handle('harvest:deleteCheckOkAccounts', (_e, ids: number[]) =>
+    ensureSidecar().harvestDeleteCheckOk(ids)
+  );
+  ipcMain.handle(
+    'harvest:saveCheckedOkToPool',
+    async (_e, ids: number[]): Promise<HarvestSaveCheckedOkResultDto> => {
+      const beforeBundle = await ensureSidecar().harvestGetAccountsBundle();
+      const knownUsernames = new Set(
+        beforeBundle.accounts
+          .map((a) => a.username.trim().toLowerCase())
+          .filter(Boolean)
+      );
+      const items = await ensureSidecar().harvestPromoteCheckOk(ids);
+      let added = 0;
+      let updated = 0;
+      let copiedCookieAccounts = 0;
+      let missingSessionCount = 0;
+      const toDeleteCheckIds: number[] = [];
+
+      for (const item of items) {
+        const uname = item.buyerAccount.username.trim().toLowerCase();
+        if (uname && knownUsernames.has(uname)) {
+          updated++;
+        } else {
+          added++;
+          if (uname) knownUsernames.add(uname);
+        }
+
+        const hasLive = await hasBuyerSessionCookie(item.partitionKeyFrom).catch(() => false);
+        if (hasLive) {
+          await copyShopeeCookiesBetweenPartitions(
+            item.partitionKeyFrom,
+            item.buyerAccount.partitionKey
+          );
+          await sessionManager!.clearPartitionCookies(item.partitionKeyFrom).catch(() => undefined);
+          copiedCookieAccounts++;
+          toDeleteCheckIds.push(item.checkOkId);
+        } else {
+          missingSessionCount++;
+        }
+      }
+
+      if (toDeleteCheckIds.length > 0) {
+        await ensureSidecar().harvestDeleteCheckOk(toDeleteCheckIds);
+      }
+
+      const parts = [
+        `Thêm ${added}, cập nhật ${updated} tài khoản`,
+        `chuyển cookie ${copiedCookieAccounts}`
+      ];
+      if (missingSessionCount > 0) {
+        parts.push(`${missingSessionCount} acc thiếu cookie phiên trong phân vùng check`);
+      }
+      const message = `${parts.join(', ')}.`;
+      emitHarvestCheckLog('success', 'harvest-check', message);
+      return {
+        added,
+        updated,
+        copiedCookieAccounts,
+        missingSessionCount,
+        message
+      };
+    }
+  );
+  ipcMain.handle(
+    'harvest:startCheckAccounts',
+    async (_e, input: HarvestCheckRunInput): Promise<HarvestCheckRunStatusDto> => {
+      const res = await runExclusiveFlow<FlowActionResult & HarvestCheckRunStatusDto>(
+        'harvest',
+        'harvest:checkAccounts',
+        async (signal) => {
+          const bootStatus: HarvestCheckRunStatusDto = {
+            ...createIdleHarvestCheckStatus(),
+            running: true,
+            runId: `boot-${randomUUID()}`,
+            phaseText: 'Đang chuẩn bị chạy Check Acc...',
+            message: 'Đang chuẩn bị chạy Check Acc...'
+          };
+          setHarvestCheckStatus(bootStatus);
+          try {
+            const finalStatus = await runHarvestCheckAccountFlow(input, {
+              sidecar: ensureSidecar(),
+              clearPartitionCookies: (partitionKey) =>
+                sessionManager!.clearPartitionCookies(partitionKey),
+              applyProxyForProfile: (profile) => sessionManager!.applyProxyForProfile(profile),
+              openTabForProfile: async (profile, initialUrl) => {
+                const opened = await tabManager!.openTab(profile, initialUrl, {
+                  activate: false,
+                  role: 'general'
+                });
+                return { tabId: opened.id };
+              },
+              closeTab: (tabId) => tabManager!.closeTab(tabId),
+              ensureBuyerLoggedIn: async ({ partitionKey, displayName, loginLine, tabId, signal: sig }) =>
+                ensureBuyerLoggedIn({
+                  partitionKey,
+                  displayName,
+                  openWithShopeeAccount: true,
+                  shopeeAccountLogin: loginLine,
+                  forceFormCheck: true,
+                  signal: sig,
+                  deps: createBuyerLoginDeps(tabId)
+                }),
+              onStatusChange: setHarvestCheckStatus,
+              onLog: emitHarvestCheckLog,
+              signal
+            });
+            setHarvestCheckStatus(finalStatus);
+            return finalStatus;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const failed: HarvestCheckRunStatusDto = {
+              ...harvestCheckStatus,
+              running: false,
+              ok: false,
+              phaseText: msg,
+              message: msg
+            };
+            setHarvestCheckStatus(failed);
+            return failed;
+          }
+        },
+        []
+      );
+
+      if (typeof (res as Partial<HarvestCheckRunStatusDto>).running !== 'boolean') {
+        return {
+          ...harvestCheckStatus,
+          ok: false,
+          message: res.message,
+          phaseText: res.message
+        };
+      }
+      return res;
+    }
+  );
+  ipcMain.handle('harvest:stopCheckAccounts', (): FlowActionResult => {
+    const activeAction = flowCoordinator.getLaneAction('harvest');
+    if (activeAction !== 'harvest:checkAccounts') {
+      return {
+        ok: true,
+        message: 'Không có lượt Check Acc nào đang chạy.'
+      };
+    }
+    flowCoordinator.abortLane('harvest');
+    setHarvestCheckStatus({
+      ...harvestCheckStatus,
+      phaseText: 'Đang dừng Check Acc...',
+      message: 'Đang dừng Check Acc...'
+    });
+    return { ok: true, message: 'Đã gửi yêu cầu dừng Check Acc.' };
+  });
+  ipcMain.handle('harvest:getCheckAccountsStatus', () => harvestCheckStatus);
 }
 
 async function ensurePickerForProfileInCurrentFlow(
   profile: BrowserProfileDto,
-  signal: AbortSignal
+  signal: AbortSignal,
+  opts?: { background?: boolean }
 ): Promise<{ ok: true; tabId: string } | { ok: false; failedResult: FlowActionResult }> {
+  const isBg = Boolean(opts?.background);
+  const moduleLane = profile.lane;
   const res = await ensureShopListTab(
     profile,
     {
       findValidPickerTab: (pid) => {
-        const picker = tabManager!.findPickerTab(pid);
+        const picker = tabManager!.findPickerTab(pid, moduleLane);
         if (!picker || picker.state.attentionRequired) return null;
         return { id: picker.state.id, url: picker.state.url };
       },
       findValidBanhangTab: (pid) => {
         const found = tabManager!.listTabs().tabs.find(
-          (t) => t.profileId === pid && isBanhangUrl(t.url) && !t.attentionRequired
+          (t) =>
+            t.profileId === pid &&
+            t.lane === moduleLane &&
+            isBanhangUrl(t.url) &&
+            !t.attentionRequired
         );
         return found ? { id: found.id, url: found.url } : null;
       },
-      activateTab: (tid) => tabManager!.activateTab(tid),
+      activateTab: (tid) => {
+        if (!isBg) tabManager!.activateTab(tid);
+      },
       navigateTab: async (tid, url) => {
         tabManager!.navigate(tid, url);
       },
       openTab: async (p, url, role) => {
-        const opened = await tabManager!.openTab(p, url, { activate: true, role });
+        const opened = await tabManager!.openTab(p, url, {
+          activate: isBg ? !tabManager!.listTabs().activeTabId : true,
+          role
+        });
         return { id: opened.id };
       },
       waitForTabFinishLoad: (tid, timeoutMs, s) =>
@@ -2328,15 +3529,15 @@ async function ensurePickerForProfileInCurrentFlow(
         tabManager!.getWebContents(tid)?.getURL() ?? tabManager!.getTab(tid)?.state.url ?? null,
       closeTab: (tid) => tabManager!.closeTab(tid),
       cleanupStaleEntryTabs: (pid, keepTabId) => {
-        tabManager!.closeSubaccountAndLoginTabs(pid, keepTabId);
+        tabManager!.closeSubaccountAndLoginTabs(pid, keepTabId, { activate: !isBg }, moduleLane);
       },
       readShopeeCookie: (partitionKey, name) =>
         sessionManager!.readShopeeCookie(partitionKey, name),
       runSubaccountSso: async (p, s) => {
-        let subTab = tabManager!.findSubaccountTab(p.id);
+        let subTab = tabManager!.findSubaccountTab(p.id, moduleLane);
         if (!subTab) {
           const opened = await tabManager!.openTab(p, SUBACCOUNT_URL, {
-            activate: true,
+            activate: isBg ? !tabManager!.listTabs().activeTabId : true,
             role: 'general'
           });
           await tabManager!.waitForTabFinishLoad(opened.id, 20_000, s);
@@ -2345,7 +3546,9 @@ async function ensurePickerForProfileInCurrentFlow(
         if (!subTab) {
           return { ok: false, message: 'Không mở được tab Subaccount.' };
         }
-        return gotoSellerCentreFromSubaccount(flowDeps(), p, subTab.state.id, s);
+        return gotoSellerCentreFromSubaccount(flowDeps(), p, subTab.state.id, s, {
+          background: isBg
+        });
       },
       withLoginAttentionSuppressed,
       onLog: emitLog
@@ -2353,11 +3556,11 @@ async function ensurePickerForProfileInCurrentFlow(
     { signal }
   );
   if (res.ok && res.tabId) {
-    autoSsoCoordinator.clearPending(profile.id);
+    autoSsoCoordinator.clearPending(profile.id, moduleLane);
     return { ok: true, tabId: res.tabId };
   }
   if (res.needsHuman && profile.loginType === 'subaccount') {
-    autoSsoCoordinator.markPending(profile.id);
+    autoSsoCoordinator.markPending(profile.id, moduleLane);
   }
   return {
     ok: false,
@@ -2368,6 +3571,63 @@ async function ensurePickerForProfileInCurrentFlow(
       message: res.message
     }
   };
+}
+
+function notifyPickupAddressDesktop(info: {
+  profileId: number;
+  profileName?: string | null;
+  shopName?: string | null;
+  shopLogin: string;
+  province: string;
+  reason: string;
+}): void {
+  if (isSmokeTest) return;
+  try {
+    if (!Notification.isSupported()) return;
+    const shopLabel = info.shopName?.trim() || info.shopLogin;
+    const profilePart = info.profileName?.trim() ? `[${info.profileName.trim()}] ` : '';
+    const body = `${profilePart}${shopLabel} (${info.province || 'Chưa cấu hình'}): ${info.reason}`;
+    new Notification({
+      title: 'Lỗi đặt địa chỉ lấy hàng',
+      body
+    }).show();
+  } catch (err) {
+    emitLog(
+      'warn',
+      'orders',
+      `Không hiển thị được thông báo Windows: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+async function validateOrdersPreRunOrFail(
+  profiles: Array<{ id: number; name: string }>
+): Promise<{ ok: boolean; message: string }> {
+  try {
+    const sidecar = ensureSidecar();
+    const [gsheetConfig, notifyConfig, settingsList] = await Promise.all([
+      sidecar.ordersGetGsheetConfig(),
+      sidecar.ordersGetNotifyConfig(),
+      Promise.all(profiles.map((p) => sidecar.ordersGetProfileSettings(p.id)))
+    ]);
+    const validation = validateOrdersCheckPreRunConfig({
+      gsheetConfig,
+      notifyConfig,
+      profiles: profiles.map((p, idx) => ({
+        profileId: p.id,
+        profileName: p.name,
+        pickupProvince: settingsList[idx]?.pickupProvince ?? null,
+        invoiceDir: settingsList[idx]?.invoiceDir ?? null
+      }))
+    });
+    return { ok: validation.ok, message: validation.message };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      message: `Không kiểm tra được cấu hình Check đơn trước khi chạy: ${msg}`
+    };
+  }
 }
 
 async function startOrdersCheckInternal(
@@ -2391,7 +3651,22 @@ async function startOrdersCheckInternal(
       };
       ordersCheckStatus = bootStatus;
       try {
-        const profile = await getProfileById(input.profileId);
+        const profile = await getRuntimeProfileById(input.profileId, 'orders');
+        const preValidation = await validateOrdersPreRunOrFail([
+          { id: profile.id, name: profile.name }
+        ]);
+        if (!preValidation.ok) {
+          emitLog('error', 'orders', preValidation.message);
+          ordersCheckStatus = {
+            ...bootStatus,
+            running: false,
+            phaseText: 'Dừng: Chưa cấu hình đủ Check đơn',
+            message: preValidation.message,
+            finishedAt: new Date().toISOString(),
+            error: preValidation.message
+          };
+          return { ok: false, message: preValidation.message };
+        }
         const ens = await ensurePickerForProfileInCurrentFlow(profile, signal);
         if (!ens.ok) {
           ordersCheckStatus = {
@@ -2406,7 +3681,10 @@ async function startOrdersCheckInternal(
         }
         const pickerTabId = ens.tabId;
         let effectiveInput = input;
-        if (opts.autoDiscoverShopsIfEmpty && (!input.shopRowKeys || input.shopRowKeys.length === 0)) {
+        if (
+          (opts.autoDiscoverShopsIfEmpty || profile.loginType !== 'subaccount') &&
+          (!input.shopRowKeys || input.shopRowKeys.length === 0)
+        ) {
           const readRes = await readShopListFromPicker(flowDeps(), profile, pickerTabId, signal);
           if (!readRes.ok) {
             ordersCheckStatus = {
@@ -2428,6 +3706,7 @@ async function startOrdersCheckInternal(
 
         const finalStatus = await runOrdersCheckElectron({
           input: effectiveInput,
+          profileName: profile.name,
           sidecar: ensureSidecar(),
           sessionManager: sessionManager!,
           tabManager: tabManager!,
@@ -2437,6 +3716,7 @@ async function startOrdersCheckInternal(
             ordersCheckStatus = next;
           },
           onLog: emitLog,
+          onPickupAddressFailed: notifyPickupAddressDesktop,
           signal
         });
         ordersCheckStatus = finalStatus;
@@ -2477,6 +3757,193 @@ async function startOrdersCheckInternal(
   );
 }
 
+async function startOrdersMultiCheckInternal(
+  input: OrdersMultiCheckRunInput
+): Promise<FlowActionResult> {
+  const uniqueIds: number[] = [];
+  const seen = new Set<number>();
+  for (const rawId of input.profileIds ?? []) {
+    if (typeof rawId === 'number' && Number.isFinite(rawId) && !seen.has(rawId)) {
+      seen.add(rawId);
+      uniqueIds.push(rawId);
+    }
+  }
+  if (uniqueIds.length === 0) {
+    return { ok: false, message: 'Chưa chọn hồ sơ nào để chạy Check đơn.' };
+  }
+
+  let allProfiles: BrowserProfileDto[];
+  try {
+    allProfiles = await ensureSidecar().listProfiles();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, message: `Không đọc được danh sách hồ sơ: ${msg}` };
+  }
+  const byId = new Map(allProfiles.map((p) => [p.id, p]));
+
+  const jobs: Array<{ profileId: number; profileName: string }> = [];
+  for (const pid of uniqueIds) {
+    const found = byId.get(pid);
+    if (!found) {
+      emitLog('warn', 'orders:multi', `Bỏ qua hồ sơ #${pid} vì không tồn tại.`);
+      continue;
+    }
+    if (flowCoordinator.isProfileBusy(pid, 'orders')) {
+      emitLog(
+        'warn',
+        'orders:multi',
+        `Bỏ qua hồ sơ "${found.name}" (#${pid}) vì đang bận ở mục Check đơn (${flowCoordinator.getActionForProfile(pid, 'orders') ?? 'unknown'}).`
+      );
+      continue;
+    }
+    jobs.push({ profileId: found.id, profileName: found.name });
+  }
+
+  if (jobs.length === 0) {
+    return {
+      ok: false,
+      message: 'Không có hồ sơ hợp lệ nào rảnh để chạy Check đơn song song.'
+    };
+  }
+
+  const effectiveParallel = Math.max(1, Math.min(4, Math.floor(input.parallelCount || 1)));
+  const isParallel = jobs.length > 1 && effectiveParallel > 1;
+  const lockProfileIds = jobs.map((j) => j.profileId);
+
+  return runExclusiveFlow(
+    'orders',
+    'orders:startMultiCheck',
+    async (signal, _getAbortReason, handle) => {
+      const preValidation = await validateOrdersPreRunOrFail(
+        jobs.map((j) => ({ id: j.profileId, name: j.profileName }))
+      );
+      if (!preValidation.ok) {
+        emitLog('error', 'orders', preValidation.message);
+        ordersCheckStatus = {
+          ...createIdleOrdersCheckStatus(),
+          running: false,
+          runId: `precheck-${randomUUID()}`,
+          phaseText: 'Dừng: Chưa cấu hình đủ Check đơn',
+          message: preValidation.message,
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          error: preValidation.message
+        };
+        return { ok: false, message: preValidation.message };
+      }
+
+      const makeProfileFailStatus = (
+        profileId: number,
+        errorMsg: string
+      ): OrdersCheckRunStatusDto => ({
+        ...createIdleOrdersCheckStatus(),
+        running: false,
+        runId: `fail-${randomUUID()}`,
+        profileId,
+        phaseText: errorMsg,
+        message: errorMsg,
+        finishedAt: new Date().toISOString(),
+        error: errorMsg
+      });
+
+      const finalStatus = await runCheckOrdersParallelProfiles({
+        jobs,
+        parallelCount: effectiveParallel,
+        signal,
+        getProfileSignal: (pid) => handle.getProfileSignal(pid),
+        getProfileAbortReason: (pid) => handle.getProfileAbortReason(pid),
+        runOneProfile: async (job, profileSignal, onProfileStatus) => {
+          const profile = await getRuntimeProfileById(job.profileId, 'orders');
+          const profileSettings = await ensureSidecar()
+            .ordersGetProfileSettings(job.profileId)
+            .catch(() => null);
+          const ens = await ensurePickerForProfileInCurrentFlow(profile, profileSignal, {
+            background: isParallel
+          });
+          if (!ens.ok) {
+            return makeProfileFailStatus(job.profileId, ens.failedResult.message);
+          }
+          const pickerTabId = ens.tabId;
+          let shops = await ensureSidecar().listShops(profile.id);
+          if (shops.length === 0) {
+            const readRes = await readShopListFromPicker(
+              flowDeps(),
+              profile,
+              pickerTabId,
+              profileSignal,
+              { background: isParallel }
+            );
+            if (!readRes.ok) {
+              return makeProfileFailStatus(job.profileId, readRes.message);
+            }
+            shops = await ensureSidecar().listShops(profile.id);
+          }
+
+          const targetRowKeys = resolveTargetShopRowKeysForProfile(
+            shops.map((s) => s.rowKey),
+            input.shopRowKeysByProfile,
+            profile.id
+          );
+
+          return runOrdersCheckElectron({
+            input: {
+              profileId: profile.id,
+              shopRowKeys: targetRowKeys,
+              onlyNewPrepare: input.onlyNewPrepare,
+              readFinals: input.readFinals,
+              maxFinals: input.maxFinals,
+              maxPages: input.maxPages,
+              checkReturns: input.checkReturns,
+              reportVisit: input.reportVisit,
+              prepareOrders: input.prepareOrders,
+              pickupProvince: profileSettings?.pickupProvince ?? null,
+              invoiceDir: profileSettings?.invoiceDir ?? null,
+              redownloadMissingSlips: input.redownloadMissingSlips,
+              pushToGsheet: input.pushToGsheet,
+              isAutoLoop: input.isAutoLoop
+            },
+            profileName: profile.name,
+            sidecar: ensureSidecar(),
+            sessionManager: sessionManager!,
+            tabManager: tabManager!,
+            profile,
+            openShopFn: (rk) =>
+              openShopFromPicker(flowDeps(), profile, pickerTabId, rk, profileSignal, {
+                background: isParallel
+              }),
+            onStatusChange: onProfileStatus,
+            onLog: emitLog,
+            onPickupAddressFailed: notifyPickupAddressDesktop,
+            signal: profileSignal
+          });
+        },
+        onStatusChange: (next) => {
+          ordersCheckStatus = next;
+        }
+      });
+
+      ordersCheckStatus = finalStatus;
+      const okCount = finalStatus.results.filter((r) => r.ok).length;
+      const hasHuman = Boolean(
+        finalStatus.profileProgress?.some((p) => p.status === 'needs_human') ||
+          (finalStatus.error && /\/verify|xác minh|đăng nhập/i.test(finalStatus.error))
+      );
+      return {
+        ok:
+          !finalStatus.error &&
+          !(finalStatus.profileProgress?.some(
+            (p) => p.status === 'failed' || p.status === 'needs_human'
+          )),
+        message: finalStatus.message,
+        needsHuman: hasHuman || undefined,
+        syncedCount: okCount,
+        failedCount: finalStatus.results.length - okCount
+      };
+    },
+    lockProfileIds
+  );
+}
+
 async function runOrdersCheckForProfile(profileId: number): Promise<FlowActionResult> {
   const shops = await ensureSidecar().listShops(profileId);
   const profileSettings = await ensureSidecar()
@@ -2494,7 +3961,7 @@ async function runOrdersCheckForProfile(profileId: number): Promise<FlowActionRe
       invoiceDir: profileSettings?.invoiceDir ?? null,
       redownloadMissingSlips: true,
       pushToGsheet: true,
-      useHubLease: true
+      isAutoLoop: true
     },
     { autoDiscoverShopsIfEmpty: true }
   );
@@ -2517,13 +3984,16 @@ async function startHarvestRunInternal(input: HarvestRunInput): Promise<HarvestR
       try {
         const finalStatus = await runHarvestScrapeFlow(input, {
           sidecar: ensureSidecar(),
-          listProfiles: () => ensureSidecar().listProfiles(),
+          applyProxyForProfile: (profile) => sessionManager!.applyProxyForProfile(profile),
           openTabForProfile: async (profile, initialUrl) => {
             const opened = await tabManager!.openTab(profile, initialUrl, {
               activate: true,
               role: 'general'
             });
             return { tabId: opened.id };
+          },
+          closeTab: (tabId) => {
+            tabManager!.closeTab(tabId);
           },
           navigateTab: async (tabId, url) => {
             tabManager!.navigate(tabId, url);
@@ -2548,8 +4018,20 @@ async function startHarvestRunInternal(input: HarvestRunInput): Promise<HarvestR
           markTabAttention: (tabId, attention) => {
             tabManager!.setTabAttention(tabId, attention);
           },
+          ensureBuyerLoggedIn: async ({ account, profile, tabId, signal: sig }) =>
+            ensureBuyerLoggedIn({
+              partitionKey: profile.partitionKey,
+              displayName: account.displayName,
+              openWithShopeeAccount: account.openWithShopeeAccount,
+              shopeeAccountLogin: account.shopeeAccountLogin,
+              signal: sig,
+              deps: createBuyerLoginDeps(tabId)
+            }),
           onStatusChange: (next) => {
             setHarvestRunStatus(next);
+          },
+          registerEvictAccount: (fn) => {
+            activeHarvestEvictAccount = fn;
           },
           onLog: emitHarvestLog,
           signal
@@ -2559,6 +4041,7 @@ async function startHarvestRunInternal(input: HarvestRunInput): Promise<HarvestR
           ...finalStatus,
           needsHuman:
             finalStatus.blockedByVerify ||
+            (finalStatus.quarantinedAccountIds?.length ?? 0) > 0 ||
             finalStatus.loginRequiredProfileIds.length > 0 ||
             undefined
         };
@@ -2579,7 +4062,7 @@ async function startHarvestRunInternal(input: HarvestRunInput): Promise<HarvestR
         return failed;
       }
     },
-    input.profileIds
+    []
   );
 
   if (typeof (res as Partial<HarvestRunStatusDto>).running !== 'boolean') {
@@ -2602,7 +4085,7 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
       const profiles = await sidecarClient.listProfiles();
       const byId = new Map(profiles.map((p) => [p.id, p]));
       const eligibleProfileIds = input.profileIds.filter((pid) => {
-        if (flowCoordinator.isProfileBusy(pid)) return false;
+        if (flowCoordinator.isProfileBusy(pid, 'marketing')) return false;
         const sub = byId.get(pid)?.subaccountUser ?? null;
         if (sub && isSubaccountBusyByProductMan(sub)) return false;
         return true;
@@ -2633,16 +4116,20 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
         const finalStatus = await runMarketingFlow(input, {
           sidecar: ensureSidecar(),
           ensurePickerAndReadShops: async (profile, sig) => {
-            const profileDto = await getProfileById(profile.profileId);
+            const profileDto = await getRuntimeProfileById(profile.profileId, 'marketing');
             const ens = await ensureShopListTab(profileDto, {
               findValidPickerTab: (pid) => {
-                const picker = tabManager!.findPickerTab(pid);
+                const picker = tabManager!.findPickerTab(pid, 'marketing');
                 if (!picker || picker.state.attentionRequired) return null;
                 return { id: picker.state.id, url: picker.state.url };
               },
               findValidBanhangTab: (pid) => {
                 const found = tabManager!.listTabs().tabs.find(
-                  (t) => t.profileId === pid && isBanhangUrl(t.url) && !t.attentionRequired
+                  (t) =>
+                    t.profileId === pid &&
+                    t.lane === 'marketing' &&
+                    isBanhangUrl(t.url) &&
+                    !t.attentionRequired
                 );
                 return found ? { id: found.id, url: found.url } : null;
               },
@@ -2658,12 +4145,12 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
                 tabManager!.getWebContents(tid)?.getURL() ?? tabManager!.getTab(tid)?.state.url ?? null,
               closeTab: (tid) => tabManager!.closeTab(tid),
               cleanupStaleEntryTabs: (pid, keepTabId) => {
-                tabManager!.closeSubaccountAndLoginTabs(pid, keepTabId);
+                tabManager!.closeSubaccountAndLoginTabs(pid, keepTabId, undefined, 'marketing');
               },
               readShopeeCookie: (partitionKey, name) =>
                 sessionManager!.readShopeeCookie(partitionKey, name),
               runSubaccountSso: async (p, s) => {
-                let subTab = tabManager!.findSubaccountTab(p.id);
+                let subTab = tabManager!.findSubaccountTab(p.id, 'marketing');
                 if (!subTab) {
                   const opened = await tabManager!.openTab(p, SUBACCOUNT_URL, {
                     activate: true,
@@ -2702,14 +4189,33 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
             };
           },
           openShopTab: async (profileId, rowKey, sig) => {
-            const profileDto = await getProfileById(profileId);
+            const profileDto = await getRuntimeProfileById(profileId, 'marketing');
             let pickerTabId = pickerTabByProfile.get(profileId);
             if (!pickerTabId || !tabManager!.getTab(pickerTabId)) {
-              const existing = tabManager!.findPickerTab(profileId);
+              const existing = tabManager!.findPickerTab(profileId, 'marketing');
               pickerTabId = existing?.state.id;
             }
+            if (
+              (!pickerTabId || !tabManager!.getTab(pickerTabId)) &&
+              profileDto.loginType !== 'subaccount'
+            ) {
+              const directTab = tabManager!.listTabs().tabs.find(
+                (t) =>
+                  t.profileId === profileId &&
+                  t.lane === 'marketing' &&
+                  isBanhangUrl(t.url) &&
+                  !t.attentionRequired
+              );
+              pickerTabId = directTab?.id;
+            }
             if (!pickerTabId) {
-              return { ok: false, message: 'Mất tab /portal/shop cho hồ sơ Marketing.' };
+              return {
+                ok: false,
+                message:
+                  profileDto.loginType === 'subaccount'
+                    ? 'Mất tab /portal/shop cho hồ sơ Marketing.'
+                    : 'Mất tab Kênh Người bán cho hồ sơ Marketing.'
+              };
             }
             return openShopFromPicker(flowDeps(), profileDto, pickerTabId, rowKey, sig);
           },
@@ -2719,7 +4225,7 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
             if (sameTab) {
               const wc = tabManager!.getWebContents(tabId);
               if (wc && !wc.isDestroyed()) {
-                await wc.loadURL(PORTAL_SHOP_URL).catch(() => undefined);
+                await wc.loadURL(getSellerReturnUrl(tab.profile.loginType)).catch(() => undefined);
                 await tabManager!.waitForTabFinishLoad(tabId, 20_000).catch(() => undefined);
               }
             } else if (tab.state.role !== 'picker') {
@@ -2753,7 +4259,7 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
             if (wc) detachTrustedDebugger(wc);
           },
           getCookie: async (profileId, name) => {
-            const profileDto = await getProfileById(profileId);
+            const profileDto = await getRuntimeProfileById(profileId, 'marketing');
             const value = await sessionManager!.readShopeeCookie(profileDto.partitionKey, name);
             return value || null;
           },
@@ -2826,11 +4332,18 @@ async function runMktSchedulerTick(): Promise<void> {
   if (isSmokeTest || mktSchedulerTickRunning || flowCoordinator.isLaneBusy('marketing')) return;
   if (!sidecarClient?.getStatus().connected) return;
   mktSchedulerTickRunning = true;
+  const startEpoch = mktSchedulerEpoch;
   try {
     const due = await sidecarClient.mktCheckDueSchedules({ claimAttempt: true });
-    if (!due.length) return;
+    if (!due.length || mktSchedulerEpoch !== startEpoch) return;
     for (const item of due) {
-      if (flowCoordinator.isLaneBusy('marketing') || !sidecarClient?.getStatus().connected) break;
+      if (
+        mktSchedulerEpoch !== startEpoch ||
+        flowCoordinator.isLaneBusy('marketing') ||
+        !sidecarClient?.getStatus().connected
+      ) {
+        break;
+      }
       const program = loaiToProgramKind(item.loai);
       emitMktLog(
         'info',
@@ -3007,8 +4520,10 @@ async function runOrdersAutoLoopTick(): Promise<void> {
   if (isSmokeTest || ordersAutoLoopTickRunning) return;
   if (!sidecarClient?.getStatus().connected) return;
   ordersAutoLoopTickRunning = true;
+  const startEpoch = ordersAutoLoopEpoch;
   try {
     const settings = await sidecarClient.ordersGetAutoLoopSettings();
+    if (ordersAutoLoopEpoch !== startEpoch) return;
     const intervalMs = Math.max(1, settings.intervalMinutes || 1) * 60_000;
     const nextRunAt =
       settings.enabled && settings.profileIds.length > 0
@@ -3025,6 +4540,7 @@ async function runOrdersAutoLoopTick(): Promise<void> {
 
     if (settings.enableHubCommands) {
       const poll = await sidecarClient.ordersPollHubHeartbeat();
+      if (ordersAutoLoopEpoch !== startEpoch) return;
       if (!poll.ok && !poll.skipped && poll.error) {
         setOrdersAutoLoopStatus({
           ...ordersAutoLoopStatus,
@@ -3032,9 +4548,12 @@ async function runOrdersAutoLoopTick(): Promise<void> {
         });
       }
       for (const cmd of poll.commands ?? []) {
+        if (ordersAutoLoopEpoch !== startEpoch) break;
         await handleOrdersHubCommand(cmd);
       }
     }
+
+    if (ordersAutoLoopEpoch !== startEpoch) return;
 
     if (
       settings.enabled &&
@@ -3062,17 +4581,32 @@ async function runOrdersAutoLoopTick(): Promise<void> {
           });
       }
 
+      if (ordersAutoLoopEpoch !== startEpoch) {
+        setOrdersAutoLoopStatus({
+          ...ordersAutoLoopStatus,
+          running: false
+        });
+        return;
+      }
+
       let lastErr: string | null = null;
-      for (const profileId of settings.profileIds) {
-        if (isSmokeTest || !sidecarClient?.getStatus().connected || !mainWindow) break;
+      if (!isSmokeTest && sidecarClient?.getStatus().connected && mainWindow) {
         try {
-          const res = await runOrdersCheckForProfile(profileId);
-          if (!res.ok) {
-            lastErr = res.message;
-          }
+          const res = await startOrdersMultiCheckInternal({
+            profileIds: settings.profileIds,
+            parallelCount: settings.parallelCount ?? 1,
+            readFinals: true,
+            checkReturns: true,
+            reportVisit: true,
+            prepareOrders: true,
+            redownloadMissingSlips: true,
+            pushToGsheet: true,
+            isAutoLoop: true
+          });
+          if (!res.ok) lastErr = res.message;
         } catch (err) {
           lastErr = err instanceof Error ? err.message : String(err);
-          emitLog('warn', 'orders-loop', `Lỗi check đơn hồ sơ #${profileId}: ${lastErr}`);
+          emitLog('warn', 'orders-loop', `Lỗi check đơn đa hồ sơ: ${lastErr}`);
         }
       }
 
@@ -3123,6 +4657,7 @@ async function runPmAutoDeleteTick(): Promise<void> {
   }
   if (!sidecarClient?.getStatus().connected) return;
   pmAutoDeleteTickRunning = true;
+  const startEpoch = pmAutoDeleteEpoch;
   setPmAutoDeleteStatus({
     ...pmAutoDeleteStatus,
     running: true,
@@ -3131,6 +4666,14 @@ async function runPmAutoDeleteTick(): Promise<void> {
 
   try {
     const pending = await sidecarClient.pmListPendingDeleteRequests();
+    if (pmAutoDeleteEpoch !== startEpoch) {
+      setPmAutoDeleteStatus({
+        ...pmAutoDeleteStatus,
+        running: false,
+        lastSummary: 'Đã dừng theo yêu cầu người dùng.'
+      });
+      return;
+    }
     const candidates = pending.filter(
       (req) => req.status === 'pending' && req.autoDelete && (req.confirmedCount ?? 0) > 0
     );
@@ -3144,22 +4687,46 @@ async function runPmAutoDeleteTick(): Promise<void> {
     }
 
     const profiles = await sidecarClient.listProfiles();
+    if (pmAutoDeleteEpoch !== startEpoch) {
+      setPmAutoDeleteStatus({
+        ...pmAutoDeleteStatus,
+        running: false,
+        lastSummary: 'Đã dừng theo yêu cầu người dùng.'
+      });
+      return;
+    }
     const xemProfiles = new Map<number, BrowserProfileDto>(
-      profiles.filter((p) => p.lane === 'xem').map((p) => [p.id, p])
+      profiles.map((p) => [p.id, toRuntimeProfile(p, 'xem')])
     );
     const allShops = await sidecarClient.listShops();
+    if (pmAutoDeleteEpoch !== startEpoch) {
+      setPmAutoDeleteStatus({
+        ...pmAutoDeleteStatus,
+        running: false,
+        lastSummary: 'Đã dừng theo yêu cầu người dùng.'
+      });
+      return;
+    }
 
     let processedInTick = 0;
     let lastSummary = 'Chưa khớp được shop cục bộ nào.';
 
     for (const req of candidates) {
+      if (pmAutoDeleteEpoch !== startEpoch) {
+        setPmAutoDeleteStatus({
+          ...pmAutoDeleteStatus,
+          running: false,
+          lastSummary: 'Đã dừng theo yêu cầu người dùng.'
+        });
+        return;
+      }
       if (!pmAutoDeleteStatus.enabled || flowCoordinator.isLaneBusy('xem')) break;
       const shopMatch = allShops.find(
         (s) => s.shopId === req.shopId && xemProfiles.has(s.profileId)
       );
       if (!shopMatch) continue;
       const profile = xemProfiles.get(shopMatch.profileId)!;
-      if (flowCoordinator.isProfileBusy(profile.id)) {
+      if (flowCoordinator.isProfileBusy(profile.id, 'xem')) {
         continue;
       }
       if (
@@ -3222,7 +4789,8 @@ async function runPmAutoDeleteTick(): Promise<void> {
       ...pmAutoDeleteStatus,
       running: false,
       processedCount: pmAutoDeleteStatus.processedCount + processedInTick,
-      lastSummary
+      lastSummary:
+        pmAutoDeleteEpoch !== startEpoch ? 'Đã dừng theo yêu cầu người dùng.' : lastSummary
     });
   } catch (err) {
     setPmAutoDeleteStatus({
@@ -3243,14 +4811,136 @@ function startPmAutoDeleteWorker(): void {
   pmAutoDeleteTimer.unref?.();
 }
 
+function closeSplashWindow(): void {
+  if (splashWindow && !splashWindow.isDestroyed()) {
+    splashWindow.close();
+  }
+  splashWindow = null;
+}
+
+function createSplashWindow(iconPath?: string): void {
+  if (splashWindow && !splashWindow.isDestroyed()) return;
+  splashWindow = new BrowserWindow({
+    width: 360,
+    height: 200,
+    frame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    skipTaskbar: true,
+    show: true,
+    center: true,
+    backgroundColor: '#0f172a',
+    ...(iconPath ? { icon: iconPath } : {}),
+    webPreferences: {
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+  splashWindow.on('closed', () => {
+    splashWindow = null;
+  });
+  const html = `<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #0f172a;
+    color: #f8fafc;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    overflow: hidden;
+  }
+  .card {
+    width: 100%;
+    padding: 28px 32px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+  .badge {
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
+    background: linear-gradient(135deg, #ee4d2d, #f97316);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+    color: #ffffff;
+    box-shadow: 0 8px 20px rgba(238, 77, 45, 0.35);
+  }
+  .title {
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+    color: #f8fafc;
+  }
+  .subtitle {
+    font-size: 12.5px;
+    color: #94a3b8;
+  }
+  .track {
+    width: 100%;
+    height: 4px;
+    margin-top: 6px;
+    border-radius: 999px;
+    background: #1e293b;
+    overflow: hidden;
+    position: relative;
+  }
+  .bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 100%;
+    width: 40%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #ee4d2d, #fb923c);
+    animation: slide 1.2s ease-in-out infinite;
+  }
+  @keyframes slide {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(350%); }
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">NS</div>
+    <div class="title">New Shopee Tools</div>
+    <div class="subtitle">Đang khởi động ứng dụng...</div>
+    <div class="track"><div class="bar"></div></div>
+  </div>
+</body>
+</html>`;
+  void splashWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+}
+
 async function createMainWindow(): Promise<void> {
   const iconPath = resolveAppIconPath();
+  createSplashWindow(iconPath);
+  const initialMainSize = resolveInitialMainWindowSize(screen.getPrimaryDisplay()?.workAreaSize);
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
-    minWidth: 1120,
-    minHeight: 700,
-    title: 'New Shopee Tools — Multi-Profile Browser Shell',
+    width: initialMainSize.width,
+    height: initialMainSize.height,
+    minWidth: MIN_MAIN_WINDOW_WIDTH,
+    minHeight: MIN_MAIN_WINDOW_HEIGHT,
+    center: true,
+    show: false,
+    title: 'New Shopee Tools',
     backgroundColor: '#f1f5f9',
     autoHideMenuBar: true,
     ...(iconPath ? { icon: iconPath } : {}),
@@ -3261,7 +4951,72 @@ async function createMainWindow(): Promise<void> {
       sandbox: true
     }
   });
-  mainWindow.maximize();
+
+  browserWindow = new BrowserWindow({
+    width: 1280,
+    height: 860,
+    minWidth: 720,
+    minHeight: 520,
+    show: false,
+    title: 'New Shopee Tools — Trình duyệt Đa Hồ Sơ',
+    backgroundColor: '#f1f5f9',
+    autoHideMenuBar: true,
+    ...(iconPath ? { icon: iconPath } : {}),
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true
+    }
+  });
+  browserWindow.on('close', (event) => {
+    const hasLiveMainWindow = Boolean(mainWindow && !mainWindow.isDestroyed());
+    if (shouldInterceptBrowserWindowClose({ isAppQuitting, hasLiveMainWindow })) {
+      event.preventDefault();
+      stopAndCloseBrowserProcess(
+        'browser',
+        'Đã đóng cửa sổ Trình duyệt — tự động dừng các tác vụ đang chạy và đóng toàn bộ tab.'
+      );
+    }
+  });
+  browserWindow.on('show', () => {
+    broadcastBrowserWindowState();
+  });
+  browserWindow.on('hide', () => {
+    broadcastBrowserWindowState();
+  });
+  browserWindow.on('focus', () => {
+    broadcastBrowserWindowState();
+  });
+  browserWindow.on('blur', () => {
+    broadcastBrowserWindowState();
+  });
+  browserWindow.on('minimize', () => {
+    broadcastBrowserWindowState();
+  });
+  browserWindow.on('restore', () => {
+    broadcastBrowserWindowState();
+  });
+  browserWindow.on('closed', () => {
+    browserWindow = null;
+  });
+
+  let mainWindowShown = false;
+  let showFallbackTimer: NodeJS.Timeout | null = null;
+  const revealMainWindow = (): void => {
+    if (showFallbackTimer) {
+      clearTimeout(showFallbackTimer);
+      showFallbackTimer = null;
+    }
+    if (mainWindowShown || !mainWindow || mainWindow.isDestroyed()) return;
+    mainWindowShown = true;
+    mainWindow.show();
+    closeSplashWindow();
+  };
+  mainWindow.once('ready-to-show', revealMainWindow);
+  mainWindow.webContents.once('did-fail-load', revealMainWindow);
+  showFallbackTimer = setTimeout(revealMainWindow, 5000);
+  showFallbackTimer.unref?.();
 
   sessionManager = new SessionManager({
     info: (s, m) => emitLog('info', s, m),
@@ -3275,27 +5030,32 @@ async function createMainWindow(): Promise<void> {
     });
   }
 
-  tabManager = new TabManager(mainWindow, sessionManager, {
+  tabManager = new TabManager(browserWindow, sessionManager, {
     onTabsChanged: (payload) => sendToRenderer('event:tabsChanged', payload),
     onLog: emitLog,
     onAttention: (tab, attention) => {
-      const profileAction = flowCoordinator.getActionForProfile(tab.profileId);
-      const isSsoFlow =
-        profileAction === 'gotoSellerCentre' || profileAction === 'openPortalShop';
-      if (attention === 'login' && (suppressLoginAttentionCount > 0 || isSsoFlow)) {
-        // Để luồng SSO tự chờ trang ổn định và xác nhận xem có bị đẩy về login thật hay không
+      const profileAction = flowCoordinator.getActionForProfile(tab.profileId, tab.lane);
+      if (
+        !shouldAutoRevealBrowserOnAttention({
+          attention,
+          suppressLoginAttentionCount,
+          profileAction,
+          lane: tab.lane,
+          isHarvestLaneBusy: flowCoordinator.isLaneBusy('harvest'),
+          profileId: tab.profileId
+        })
+      ) {
         return;
       }
-      if (flowCoordinator.laneHoldsProfile('harvest', tab.profileId)) {
-        // Harvest tự xoay hồ sơ khi mất đăng nhập hoặc tạm dừng có kiểm soát khi gặp /verify
-        return;
-      }
-      const wasXem = flowCoordinator.laneHoldsProfile('xem', tab.profileId);
-      const aborted = flowCoordinator.abortProfile(tab.profileId, attention);
-      if (wasXem || (!flowCoordinator.hasAnyRunning() && !aborted)) {
+      revealBrowserWindow({ focus: true });
+      const isXemModule = slotToModuleLane(tab.lane) === 'xem';
+      const wasXem = isXemModule && flowCoordinator.laneHoldsProfile('xem', tab.profileId);
+      const aborted = flowCoordinator.abortProfile(tab.profileId, attention, tab.lane);
+      if (wasXem || (isXemModule && !flowCoordinator.hasAnyRunning() && !aborted)) {
         setProgress({
           running: false,
           action: null,
+          profileId: tab.profileId >= 0 ? tab.profileId : null,
           needsHuman: true,
           message: formatHumanAbortMessage(attention)
         });
@@ -3304,42 +5064,62 @@ async function createMainWindow(): Promise<void> {
       }
     },
     onSubaccountSettled: (tab) => {
+      if (tab.lane !== 'xem' && tab.lane !== 'orders' && tab.lane !== 'marketing') {
+        return;
+      }
+      const moduleLane = tab.lane;
       void autoSsoCoordinator
-        .handleSubaccountSettled(tab.profileId, tab.id, tab.url, {
-          isFlowRunning: () => flowCoordinator.isProfileBusy(tab.profileId) || flowCoordinator.isLaneBusy('xem'),
-          hasValidPickerTab: (pid) => {
-            const p = tabManager?.findPickerTab(pid);
-            return Boolean(p && !p.state.attentionRequired);
+        .handleSubaccountSettled(
+          tab.profileId,
+          tab.id,
+          tab.url,
+          {
+            isFlowRunning: () =>
+              flowCoordinator.isProfileBusy(tab.profileId, moduleLane) ||
+              flowCoordinator.isLaneBusy(moduleLane),
+            hasValidPickerTab: (pid, lane = moduleLane) => {
+              const p = tabManager?.findPickerTab(pid, lane);
+              return Boolean(p && !p.state.attentionRequired);
+            },
+            isLoginFormVisible: async (tid) => {
+              const wc = tabManager?.getWebContents(tid);
+              if (!wc) return true;
+              return execPageFn(wc, pageIsLoginForm).catch(() => true);
+            },
+            triggerSsoToShopList: async (pid, tid) => {
+              const profile = await getRuntimeProfileById(pid, moduleLane);
+              return runExclusiveFlow(
+                moduleLane,
+                'openPortalShop',
+                async (signal) => {
+                  const ssoRes = await withLoginAttentionSuppressed(() =>
+                    gotoSellerCentreFromSubaccount(flowDeps(), profile, tid, signal)
+                  );
+                  if (ssoRes.ok && ssoRes.tabId && profile.loginType === 'subaccount') {
+                    if (moduleLane === 'xem') {
+                      setProgress({
+                        running: true,
+                        action: 'openPortalShop',
+                        message: `[${profile.name}] Đã vào /portal/shop — đang tự động đọc danh sách shop...`
+                      });
+                    } else {
+                      emitLog(
+                        'info',
+                        'sso',
+                        `[${profile.name}][${moduleLane}] Đã vào /portal/shop — đang tự động đọc danh sách shop...`
+                      );
+                    }
+                    return readShopListFromPicker(flowDeps(), profile, ssoRes.tabId, signal);
+                  }
+                  return ssoRes;
+                },
+                pid
+              );
+            },
+            onLog: emitLog
           },
-          isLoginFormVisible: async (tid) => {
-            const wc = tabManager?.getWebContents(tid);
-            if (!wc) return true;
-            return execPageFn(wc, pageIsLoginForm).catch(() => true);
-          },
-          triggerSsoToShopList: async (pid, tid) => {
-            const profile = await getProfileById(pid);
-            return runExclusiveFlow(
-              'xem',
-              'openPortalShop',
-              async (signal) => {
-                const ssoRes = await withLoginAttentionSuppressed(() =>
-                  gotoSellerCentreFromSubaccount(flowDeps(), profile, tid, signal)
-                );
-                if (ssoRes.ok && ssoRes.tabId && profile.loginType === 'subaccount') {
-                  setProgress({
-                    running: true,
-                    action: 'openPortalShop',
-                    message: `[${profile.name}] Đã vào /portal/shop — đang tự động đọc danh sách shop...`
-                  });
-                  return readShopListFromPicker(flowDeps(), profile, ssoRes.tabId, signal);
-                }
-                return ssoRes;
-              },
-              pid
-            );
-          },
-          onLog: emitLog
-        })
+          moduleLane
+        )
         .catch((err) => {
           emitLog('warn', 'sso', `Tự động SSO Subaccount gặp lỗi: ${err instanceof Error ? err.message : String(err)}`);
         });
@@ -3355,44 +5135,100 @@ async function createMainWindow(): Promise<void> {
     sendToRenderer('event:sidecarStatus', status);
   });
 
+  appUpdater = new AppUpdaterService({
+    isPackaged: app.isPackaged,
+    currentVersion: app.getVersion(),
+    userDataDir: app.getPath('userData'),
+    tempDir: app.getPath('temp'),
+    onStatusChange: (st: AppUpdateStatusDto) => sendToRenderer('event:updaterStatus', st),
+    onLog: (level, msg) => emitLog(level, 'updater', msg),
+    prepareForQuitAndInstall: async () => {
+      isAppQuitting = true;
+      stopMktScheduler();
+      stopOrdersAutoLoop();
+      stopPmAutoDeleteWorker();
+      flowCoordinator.abortAll();
+      tabManager?.destroyAll();
+      closeSplashWindow();
+      if (sidecarClient) {
+        const client = sidecarClient;
+        sidecarClient = null;
+        await client.stop().catch(() => undefined);
+      }
+    },
+    quitApp: () => {
+      app.quit();
+      setTimeout(() => app.exit(0), 1500).unref();
+    }
+  });
+
   registerIpcHandlers();
 
-  if (process.env.ELECTRON_RENDERER_URL) {
-    await mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
-  } else {
-    await mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
-  }
+  const sidecarStartPromise = sidecarClient.start().then(
+    (ping) => ({ ok: true as const, ping }),
+    (err) => ({ ok: false as const, err })
+  );
+
+  await Promise.all([
+    loadAppWindowContent(mainWindow, 'control'),
+    loadAppWindowContent(browserWindow, 'browser')
+  ]);
 
   mainWindow.on('closed', () => {
+    isAppQuitting = true;
+    if (showFallbackTimer) {
+      clearTimeout(showFallbackTimer);
+      showFallbackTimer = null;
+    }
+    closeSplashWindow();
     stopMktScheduler();
     stopOrdersAutoLoop();
     stopPmAutoDeleteWorker();
     mainWindow = null;
+    const bw = browserWindow;
+    browserWindow = null;
+    if (bw && !bw.isDestroyed()) {
+      bw.close();
+    }
   });
 
-  // Khởi động Sidecar và tạo profile mặc định nếu DB trống
-  try {
-    const ping = await sidecarClient.start();
-    emitLog('success', 'sidecar', `Kết nối Sidecar v${ping.version} (${ping.dbPath})`);
-    const existing = await sidecarClient.listProfiles();
-    if (existing.length === 0) {
-      const def = await sidecarClient.saveProfile({
-        name: 'Profile Mặc Định (Xem)',
-        lane: 'xem',
-        loginType: 'subaccount',
-        notes: 'Hồ sơ mặc định tạo tự động cho PoC giai đoạn 1'
-      });
-      emitLog('info', 'profile', `Đã tạo hồ sơ mặc định: ${def.name}`);
+  // Chờ Sidecar (đã khởi chạy song song với loadURL/loadFile) và tạo profile mặc định nếu DB trống
+  const sidecarBoot = await sidecarStartPromise;
+  if (sidecarBoot.ok) {
+    try {
+      const ping = sidecarBoot.ping;
+      emitLog('success', 'sidecar', `Kết nối Sidecar v${ping.version} (${ping.dbPath})`);
+      const existing = await sidecarClient.listProfiles();
+      if (existing.length === 0) {
+        const def = await sidecarClient.saveProfile({
+          name: 'Profile Mặc Định (Xem)',
+          lane: 'xem',
+          loginType: 'subaccount',
+          notes: 'Hồ sơ mặc định tạo tự động cho PoC giai đoạn 1'
+        });
+        emitLog('info', 'profile', `Đã tạo hồ sơ mặc định: ${def.name}`);
+      }
+      startMktScheduler();
+      startOrdersAutoLoop();
+      startPmAutoDeleteWorker();
+    } catch (err) {
+      emitLog('error', 'sidecar', `Chưa khởi động được Sidecar: ${err instanceof Error ? err.message : String(err)}`);
     }
-    startMktScheduler();
-    startOrdersAutoLoop();
-    startPmAutoDeleteWorker();
-  } catch (err) {
-    emitLog('error', 'sidecar', `Chưa khởi động được Sidecar: ${err instanceof Error ? err.message : String(err)}`);
+  } else {
+    emitLog(
+      'error',
+      'sidecar',
+      `Chưa khởi động được Sidecar: ${sidecarBoot.err instanceof Error ? sidecarBoot.err.message : String(sidecarBoot.err)}`
+    );
   }
+  // Khởi động kiểm tra cập nhật tự động (chỉ chạy thực tế khi isPackaged && autoCheck)
+  appUpdater?.startAutoCheck();
 }
 
 app.whenReady().then(async () => {
+  if (shouldAbortAsSecondInstance) {
+    return;
+  }
   if (isSmokeTest) {
     await runSmokeTest();
     return;
@@ -3402,6 +5238,9 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', async (event) => {
   if (isSmokeTest) return;
+  isAppQuitting = true;
+  appUpdater?.dispose();
+  closeSplashWindow();
   stopMktScheduler();
   stopOrdersAutoLoop();
   stopPmAutoDeleteWorker();

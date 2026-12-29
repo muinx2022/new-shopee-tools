@@ -23,10 +23,10 @@ import {
   readShopInfoOnly,
   syncShopProductsReadOnly
 } from './seller-sync-runner';
+import { getSellerReturnUrl } from './subaccount-entry-flow';
 
 const SHOPEE_ORIGIN = 'https://banhang.shopee.vn';
 const DELETE_LIVE_PATH = '/api/v3/product/delete_product/';
-const PORTAL_SHOP_URL = 'https://banhang.shopee.vn/portal/shop';
 const MAX_POST_BATCH_IDS = 100;
 
 export interface CoreStopControl {
@@ -894,7 +894,7 @@ async function resolveShopTab(deps: EnsureShopTabDeps): Promise<{
       sameTab: opened.sameTab === true
     };
   }
-  const activeId = deps.tabManager.getActiveTabIdForProfile(deps.profile.id);
+  const activeId = deps.tabManager.getActiveTabIdForProfile(deps.profile.id, deps.profile.lane);
   const activeTab = activeId ? deps.tabManager.getTab(activeId) : null;
   if (activeTab && isBanhangUrl(activeTab.state.url) && !isShopPickerUrl(activeTab.state.url)) {
     return { ok: true, tabId: activeTab.state.id, openedTemp: false, sameTab: false };
@@ -1061,7 +1061,7 @@ export async function runDeleteLiveForShop(
         if (target.sameTab) {
           const wc = tabManager.getWebContents(target.tabId);
           if (wc && !wc.isDestroyed() && !signal.aborted) {
-            await wc.loadURL(PORTAL_SHOP_URL).catch(() => undefined);
+            await wc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
           }
         } else if (tab.state.role !== 'picker') {
           tabManager.closeTab(target.tabId);
@@ -1191,7 +1191,7 @@ export async function runReconfirmDeleteLiveForShop(
         if (target.sameTab) {
           const wc = tabManager.getWebContents(target.tabId);
           if (wc && !wc.isDestroyed() && !signal.aborted) {
-            await wc.loadURL(PORTAL_SHOP_URL).catch(() => undefined);
+            await wc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
           }
         } else if (tab.state.role !== 'picker') {
           tabManager.closeTab(target.tabId);

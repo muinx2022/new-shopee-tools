@@ -553,7 +553,7 @@ public sealed class ProductManExportManager : IAsyncDisposable
             throw new SidecarValidationException("Ảnh bảng size chưa chọn hoặc không tồn tại.");
         }
 
-        var workbookPath = (input.WorkbookPath ?? string.Empty).Trim();
+        var workbookPath = HarvestWorkbookReader.ResolveWorkbookPath(input.WorkbookPath);
         if (workbookPath.Length == 0 || !File.Exists(workbookPath))
         {
             throw new SidecarValidationException("File Excel nguồn chưa chọn hoặc không tồn tại.");

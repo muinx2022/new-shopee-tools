@@ -2,10 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildSheetRangeKey,
   formatHarvestLogTime,
-  formatMaskedProxyHv,
   parseStrictIntHv,
-  type BrowserProfileDto,
   type FlowLogEntry,
+  type HarvestAccountsBundleDto,
   type HarvestRunStatusDto,
   type HarvestSettingsDto,
   type HarvestSheetProgressDto,
@@ -16,7 +15,7 @@ import {
 
 interface HarvestRunSubTabProps {
   sidecarConnected: boolean;
-  profiles: BrowserProfileDto[];
+  accountsBundle: HarvestAccountsBundleDto;
   settings: HarvestSettingsDto;
   sheets: HarvestSheetSummaryDto[];
   hubWarning: string | null;
@@ -28,20 +27,30 @@ interface HarvestRunSubTabProps {
   logs: FlowLogEntry[];
   onPickWorkbook: () => Promise<void>;
   onScanWorkbook: (workbookPathOverride?: string) => Promise<void>;
-  onSaveSettings: (next: HarvestSettingsDto, opts?: { rescan?: boolean; noticeText?: string }) => Promise<HarvestSettingsDto | null>;
+  onSaveSettings: (
+    next: HarvestSettingsDto,
+    opts?: { rescan?: boolean; noticeText?: string }
+  ) => Promise<HarvestSettingsDto | null>;
   onStartRun: (input: {
-    profileIds: number[];
+    accountIds?: number[] | null;
     sheetKeys: string[];
     workbookPath: string;
     maxAgeDays: number;
+    parallelCount?: number;
   }) => Promise<void>;
   onStopRun: () => Promise<void>;
+  onSwitchErrorAccount?: (accountId: number, currentUrl?: string | null) => Promise<void>;
   onRetrySkipped: (input: { workbookPath: string; sheetKeys: string[] }) => Promise<void>;
   onResetSheets: (input: { workbookPath: string; sheetKeys: string[] }) => Promise<void>;
   onFlushOutbox: () => Promise<void>;
   onRequeueFailed: () => Promise<void>;
   onRefreshStats: () => Promise<void>;
-  onOpenLogin: (profileId: number) => void;
+  onOpenAccountBrowser: (
+    accountId: number,
+    target?: 'login' | 'captcha' | 'home',
+    autoLogin?: boolean
+  ) => Promise<void>;
+  onNavigateToAccounts: () => void;
   onClearLogs: () => void;
   onError: (msg: string | null) => void;
 }
@@ -55,7 +64,7 @@ interface RangeDraft {
 
 export function HarvestRunSubTab({
   sidecarConnected,
-  profiles,
+  accountsBundle,
   settings,
   sheets,
   hubWarning,
@@ -70,24 +79,41 @@ export function HarvestRunSubTab({
   onSaveSettings,
   onStartRun,
   onStopRun,
+  onSwitchErrorAccount,
   onRetrySkipped,
   onResetSheets,
   onFlushOutbox,
   onRequeueFailed,
   onRefreshStats,
-  onOpenLogin,
+  onOpenAccountBrowser,
+  onNavigateToAccounts,
   onClearLogs,
   onError
 }: HarvestRunSubTabProps): React.ReactElement {
   const [workbookDraft, setWorkbookDraft] = useState(settings.workbookPath);
+  const [parallelDraft, setParallelDraft] = useState(String(settings.parallelCount ?? 1));
   const [batchFromDraft, setBatchFromDraft] = useState('1');
   const [batchToDraft, setBatchToDraft] = useState('0');
   const [rowDrafts, setRowDrafts] = useState<Record<string, RangeDraft>>({});
   const [rangeErr, setRangeErr] = useState<string | null>(null);
 
-  const [selectedProfileIds, setSelectedProfileIds] = useState<Set<number>>(() => new Set());
+  const [accountSelectionMode, setAccountSelectionMode] = useState<'all' | 'subset'>('all');
+  const [selectedAccountIds, setSelectedAccountIds] = useState<Set<number>>(() => new Set());
+
   const [busyAction, setBusyAction] = useState<
-    'pick' | 'scan' | 'batch' | 'row' | 'toggle' | 'start' | 'stop' | 'retry' | 'reset' | 'flush' | 'requeue' | null
+    | 'pick'
+    | 'scan'
+    | 'batch'
+    | 'row'
+    | 'toggle'
+    | 'start'
+    | 'stop'
+    | 'switchAcc'
+    | 'retry'
+    | 'reset'
+    | 'flush'
+    | 'requeue'
+    | null
   >(null);
 
   const [logOpen, setLogOpen] = useState(true);
@@ -99,10 +125,34 @@ export function HarvestRunSubTab({
   }, [settings.workbookPath]);
 
   useEffect(() => {
+    setParallelDraft(String(settings.parallelCount ?? 1));
+  }, [settings.parallelCount]);
+
+  const usableAccounts = useMemo(
+    () => accountsBundle.accounts.filter((a) => !a.disabled),
+    [accountsBundle.accounts]
+  );
+
+  useEffect(() => {
+    const valid = new Set(usableAccounts.map((a) => a.id));
+    setSelectedAccountIds((prev) => {
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [usableAccounts]);
+
+  useEffect(() => {
     setRowDrafts((prev) => {
       const next: Record<string, RangeDraft> = {};
       for (const s of sheets) {
-        const savedRange = settings.sheetRanges[s.sheetKey] ?? settings.sheetRanges[buildSheetRangeKey(settings.workbookPath, s.sheet)];
+        const savedRange =
+          settings.sheetRanges[s.sheetKey] ??
+          settings.sheetRanges[buildSheetRangeKey(settings.workbookPath, s.sheet)];
         const fromVal = savedRange ? savedRange.fromRow : s.fromRow;
         const toVal = savedRange ? savedRange.toRow : s.toRow;
         next[s.sheetKey] = {
@@ -110,7 +160,6 @@ export function HarvestRunSubTab({
           toRow: String(toVal ?? 0)
         };
       }
-      // Keep stable reference when nothing actually changed
       const prevKeys = Object.keys(prev);
       const nextKeys = Object.keys(next);
       if (
@@ -125,29 +174,32 @@ export function HarvestRunSubTab({
     });
   }, [sheets, settings.sheetRanges, settings.workbookPath]);
 
-  const harvestProfiles = useMemo(
-    () => profiles.filter((p) => p.lane === 'harvest'),
-    [profiles]
-  );
-
-  // Clean up removed profile IDs while preserving user selection
-  useEffect(() => {
-    const valid = new Set(harvestProfiles.map((p) => p.id));
-    setSelectedProfileIds((prev) => {
-      let changed = false;
-      const next = new Set<number>();
-      for (const id of prev) {
-        if (valid.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [harvestProfiles]);
-
-  const loginRequiredSet = useMemo(
-    () => new Set(runStatus.loginRequiredProfileIds),
-    [runStatus.loginRequiredProfileIds]
-  );
+  const flaggedAccounts = useMemo(() => {
+    const byId = new Map(accountsBundle.accounts.map((a) => [a.id, a]));
+    const seen = new Set<number>();
+    const list: Array<{ id: number; name: string; kind: 'captcha' | 'login' }> = [];
+    for (const id of runStatus.quarantinedAccountIds ?? []) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const acc = byId.get(id);
+      list.push({
+        id,
+        name: acc?.displayName ?? `Buyer #${id}`,
+        kind: acc?.captchaUrl ? 'captcha' : 'login'
+      });
+    }
+    for (const id of runStatus.loginRequiredProfileIds ?? []) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const acc = byId.get(id);
+      list.push({
+        id,
+        name: acc?.displayName ?? `Buyer #${id}`,
+        kind: acc?.captchaUrl ? 'captcha' : 'login'
+      });
+    }
+    return list;
+  }, [accountsBundle.accounts, runStatus.quarantinedAccountIds, runStatus.loginRequiredProfileIds]);
 
   const uncheckedSet = useMemo(
     () => new Set(settings.uncheckedSheetKeys),
@@ -165,8 +217,6 @@ export function HarvestRunSubTab({
   );
 
   const allSheetsChecked = sheets.length > 0 && checkedSheets.length === sheets.length;
-  const allProfilesChecked =
-    harvestProfiles.length > 0 && harvestProfiles.every((p) => selectedProfileIds.has(p.id));
 
   const sheetProgressMap = useMemo(() => {
     const map = new Map<string, HarvestSheetProgressDto>();
@@ -202,10 +252,24 @@ export function HarvestRunSubTab({
   }, [filteredLogs.length, logOpen]);
 
   const effectiveWorkbookPath = workbookDraft.trim() || settings.workbookPath;
-  const activeProfileIds = useMemo(
-    () => harvestProfiles.filter((p) => selectedProfileIds.has(p.id)).map((p) => p.id),
-    [harvestProfiles, selectedProfileIds]
-  );
+  const activeRunAccountIds = useMemo(() => {
+    if (accountSelectionMode === 'all') return null;
+    return usableAccounts.filter((a) => selectedAccountIds.has(a.id)).map((a) => a.id);
+  }, [accountSelectionMode, usableAccounts, selectedAccountIds]);
+
+  const effectiveAccountCount =
+    accountSelectionMode === 'all'
+      ? usableAccounts.length
+      : (activeRunAccountIds?.length ?? 0);
+
+  const toggleAccountChip = (id: number) => {
+    setSelectedAccountIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const handlePick = async () => {
     setBusyAction('pick');
@@ -333,24 +397,6 @@ export function HarvestRunSubTab({
     }
   };
 
-  const handleToggleProfile = (profileId: number) => {
-    setSelectedProfileIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(profileId)) next.delete(profileId);
-      else next.add(profileId);
-      return next;
-    });
-  };
-
-  const handleToggleAllProfiles = () => {
-    if (harvestProfiles.length === 0) return;
-    if (allProfilesChecked) {
-      setSelectedProfileIds(new Set());
-    } else {
-      setSelectedProfileIds(new Set(harvestProfiles.map((p) => p.id)));
-    }
-  };
-
   const handleStart = async () => {
     if (!effectiveWorkbookPath) {
       onError('Vui lòng chọn file Excel trước khi bắt đầu cào.');
@@ -360,17 +406,27 @@ export function HarvestRunSubTab({
       onError('Vui lòng chọn ít nhất 1 sheet để cào.');
       return;
     }
-    if (activeProfileIds.length === 0) {
-      onError('Vui lòng chọn ít nhất 1 hồ sơ harvest để chạy.');
+    if (effectiveAccountCount === 0) {
+      onError('Vui lòng thêm hoặc chọn ít nhất 1 tài khoản Shopee Buyer khả dụng.');
       return;
     }
+    const parsedParallel = parseStrictIntHv(parallelDraft);
+    const parallelCount = Math.max(1, Math.min(5, parsedParallel ?? settings.parallelCount ?? 1));
+    setParallelDraft(String(parallelCount));
     setBusyAction('start');
     try {
+      if (parallelCount !== (settings.parallelCount ?? 1)) {
+        await onSaveSettings(
+          { ...settings, parallelCount },
+          { rescan: false }
+        );
+      }
       await onStartRun({
-        profileIds: activeProfileIds,
+        accountIds: activeRunAccountIds,
         sheetKeys: checkedSheetKeys,
         workbookPath: effectiveWorkbookPath,
-        maxAgeDays: settings.maxAgeDays
+        maxAgeDays: settings.maxAgeDays,
+        parallelCount
       });
     } finally {
       setBusyAction(null);
@@ -445,12 +501,13 @@ export function HarvestRunSubTab({
   };
 
   const displayHubWarning = hubWarning || runStatus.hubWarning;
+  const activeAccountDisplay = runStatus.currentAccountName || runStatus.currentProfileName;
   const showProgressBanner =
     runStatus.running ||
     runStatus.blockedByVerify ||
     Boolean(runStatus.summaryText) ||
     runStatus.processed > 0 ||
-    runStatus.loginRequiredProfileIds.length > 0;
+    flaggedAccounts.length > 0;
 
   return (
     <>
@@ -710,76 +767,98 @@ export function HarvestRunSubTab({
         </div>
       </section>
 
-      {/* Harvest Profiles Selector */}
-      <section className="card">
+      {/* Dedicated Shopee Buyer Accounts & KiotProxy Pool Card */}
+      <section className="card hv-buyer-card">
         <div className="card-title-row">
-          <div className="row" style={{ gap: 8 }}>
-            <span className="card-title">Hồ sơ Harvest ({harvestProfiles.length})</span>
-            {harvestProfiles.length > 0 && (
-              <label className="checkbox-row muted">
-                <input
-                  type="checkbox"
-                  checked={allProfilesChecked}
-                  onChange={handleToggleAllProfiles}
-                />
-                <span>
-                  Chọn tất cả ({activeProfileIds.length}/{harvestProfiles.length})
-                </span>
-              </label>
-            )}
-          </div>
-          <span className="muted">Xoay mỗi {settings.rowsPerAccount} dòng</span>
+          <span className="card-title">Kho Acc Shopee Buyer &amp; KiotProxy</span>
+          <button
+            type="button"
+            className="btn btn-xs"
+            onClick={onNavigateToAccounts}
+          >
+            Quản lý Acc &amp; KiotProxy
+          </button>
         </div>
 
-        {harvestProfiles.length === 0 ? (
-          <div className="hv-empty-box">
-            Hãy tạo hồ sơ với <strong>lane = harvest</strong> ở tab <strong>Hồ sơ & Shop</strong>.
+        <div className="row-wrap" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+          <div style={{ fontSize: 12 }}>
+            <strong>{usableAccounts.length}</strong> acc khả dụng (tổng{' '}
+            <strong>{accountsBundle.accounts.length}</strong>) ·{' '}
+            <span className="muted">
+              Kho proxy: {accountsBundle.proxyPool.kiotCount} KiotProxy key ·{' '}
+              {accountsBundle.proxyPool.staticCount} tĩnh · xoay mỗi {settings.rowsPerAccount} dòng
+            </span>
           </div>
-        ) : (
-          <div className="hv-profile-list">
-            {harvestProfiles.map((p) => {
-              const checked = selectedProfileIds.has(p.id);
-              const needsLogin = loginRequiredSet.has(p.id);
-              const isActive = runStatus.running && runStatus.currentProfileId === p.id;
-              return (
-                <div
-                  key={p.id}
-                  className={`hv-profile-row ${checked ? 'is-checked' : ''} ${isActive ? 'is-active' : ''}`}
-                  onClick={() => handleToggleProfile(p.id)}
-                >
-                  <div className="hv-profile-main">
+        </div>
+
+        <div className="hv-radio-row">
+          <label className="mkt-radio-item">
+            <input
+              type="radio"
+              name="hv-acc-mode"
+              checked={accountSelectionMode === 'all'}
+              onChange={() => setAccountSelectionMode('all')}
+            />
+            <span>Dùng toàn bộ acc Buyer khả dụng ({usableAccounts.length} acc — xoay vòng LRU)</span>
+          </label>
+          <label className="mkt-radio-item">
+            <input
+              type="radio"
+              name="hv-acc-mode"
+              checked={accountSelectionMode === 'subset'}
+              onChange={() => setAccountSelectionMode('subset')}
+            />
+            <span>Chọn acc Buyer cụ thể</span>
+          </label>
+        </div>
+
+        {accountSelectionMode === 'subset' && (
+          <div className="hv-chip-list">
+            {usableAccounts.length === 0 ? (
+              <div className="muted" style={{ fontSize: 11 }}>
+                Chưa có acc Buyer khả dụng nào. Bấm &ldquo;Quản lý Acc &amp; KiotProxy&rdquo; để thêm.
+              </div>
+            ) : (
+              usableAccounts.map((acc) => {
+                const checked = selectedAccountIds.has(acc.id);
+                return (
+                  <label
+                    key={acc.id}
+                    className={`hv-acc-chip ${checked ? 'is-checked' : ''}`}
+                    title={acc.effectiveProxySummary}
+                  >
                     <input
                       type="checkbox"
                       checked={checked}
-                      onChange={() => handleToggleProfile(p.id)}
-                      onClick={(e) => e.stopPropagation()}
-                      aria-label={`Chọn hồ sơ ${p.name}`}
+                      onChange={() => toggleAccountChip(acc.id)}
                     />
-                    <div className="hv-profile-info">
-                      <div className="hv-profile-head">
-                        <span className="hv-profile-name">{p.name}</span>
-                        <span className="hv-proxy-badge" title={p.proxyUrl ?? 'IP trực tiếp'}>
-                          {formatMaskedProxyHv(p.proxyUrl)}
-                        </span>
-                        {isActive && <span className="hv-pill hv-pill-info">Đang cào</span>}
-                        {needsLogin && (
-                          <span className="hv-pill hv-pill-warn">⚠ Cần đăng nhập</span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  <div onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => onOpenLogin(p.id)}
-                    >
-                      Mở đăng nhập
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+                    <span>{acc.displayName}</span>
+                  </label>
+                );
+              })
+            )}
+          </div>
+        )}
+
+        {flaggedAccounts.length > 0 && (
+          <div className="row-wrap" style={{ alignItems: 'center', gap: 6 }}>
+            <span className="hv-pill hv-pill-warn">⚠ Cần xử lý:</span>
+            {flaggedAccounts.map((fa) => (
+              <button
+                key={fa.id}
+                type="button"
+                className="btn btn-xs"
+                onClick={() =>
+                  void onOpenAccountBrowser(
+                    fa.id,
+                    fa.kind === 'captcha' ? 'captcha' : 'login',
+                    false
+                  )
+                }
+              >
+                {fa.kind === 'captcha' ? `Mở giải Captcha (${fa.name})` : `Đăng nhập (${fa.name})`}
+              </button>
+            ))}
           </div>
         )}
       </section>
@@ -787,13 +866,29 @@ export function HarvestRunSubTab({
       {/* Run Controls Bar */}
       <section className="card">
         <div className="card-title-row">
-          <span className="card-title">Điều khiển cào & Hàng đợi</span>
+          <span className="card-title">Điều khiển cào &amp; Hàng đợi</span>
           <span className="muted">
+            {(runStatus.parallelCount ?? settings.parallelCount ?? 1) > 1
+              ? `song song ${runStatus.parallelCount ?? settings.parallelCount ?? 1} luồng · `
+              : ''}
             Nghỉ: {settings.restMinSeconds}–{settings.restMaxSeconds}s / SP
           </span>
         </div>
 
         <div className="hv-controls-bar">
+          <label className="hv-inline-field" title="Số luồng Buyer chạy song song (1–5)">
+            <span>Số luồng (1–5)</span>
+            <input
+              type="number"
+              min={1}
+              max={5}
+              step={1}
+              className="input hv-cell-num"
+              disabled={runStatus.running}
+              value={parallelDraft}
+              onChange={(e) => setParallelDraft(e.target.value)}
+            />
+          </label>
           <button
             type="button"
             className="btn btn-xs btn-shopee"
@@ -801,7 +896,7 @@ export function HarvestRunSubTab({
               !sidecarConnected ||
               runStatus.running ||
               busyAction !== null ||
-              activeProfileIds.length === 0 ||
+              effectiveAccountCount === 0 ||
               checkedSheetKeys.length === 0 ||
               !effectiveWorkbookPath
             }
@@ -883,10 +978,13 @@ export function HarvestRunSubTab({
                 {runStatus.blockedByVerify && (
                   <span className="hv-pill hv-pill-verify">⚠ BỊ CHẶN XÁC MINH / CAPTCHA</span>
                 )}
-                {runStatus.currentProfileName && (
+                {activeAccountDisplay && (
                   <span className="hv-progress-item">
-                    Hồ sơ: <strong>{runStatus.currentProfileName}</strong>
+                    Acc Buyer: <strong>{activeAccountDisplay}</strong>
                   </span>
+                )}
+                {runStatus.currentProxyMasked && (
+                  <span className="hv-proxy-badge">{runStatus.currentProxyMasked}</span>
                 )}
                 {runStatus.currentSheet && (
                   <span className="hv-progress-item">
@@ -902,6 +1000,24 @@ export function HarvestRunSubTab({
                 <span className="hv-pill hv-pill-ok">Lưu: {runStatus.saved}</span>
                 <span className="hv-pill hv-pill-warn">Loại: {runStatus.rejected}</span>
                 <span className="hv-pill hv-pill-err">Lỗi: {runStatus.failed}</span>
+                {runStatus.running && runStatus.currentAccountId && onSwitchErrorAccount && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-danger"
+                    disabled={busyAction === 'switchAcc'}
+                    title="Đánh dấu acc Buyer này bị lỗi và đổi sang acc khác"
+                    onClick={async () => {
+                      setBusyAction('switchAcc');
+                      try {
+                        await onSwitchErrorAccount(runStatus.currentAccountId!, runStatus.currentUrl);
+                      } finally {
+                        setBusyAction(null);
+                      }
+                    }}
+                  >
+                    {busyAction === 'switchAcc' ? 'Đang đổi...' : '⚠ Đổi acc khác'}
+                  </button>
+                )}
               </div>
             </div>
             {(runStatus.phaseText || runStatus.message) && (
@@ -917,7 +1033,7 @@ export function HarvestRunSubTab({
       {/* Counters Cards */}
       <section className="card">
         <div className="card-title-row">
-          <span className="card-title">Bộ đếm Outbox Hub & Media cục bộ</span>
+          <span className="card-title">Bộ đếm Outbox Hub &amp; Media cục bộ</span>
           <button
             type="button"
             className="btn btn-xs btn-ghost"

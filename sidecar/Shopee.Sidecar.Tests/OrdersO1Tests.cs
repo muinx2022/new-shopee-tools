@@ -560,6 +560,128 @@ public sealed class OrdersO1Tests : IDisposable
         Assert.Contains("260815RC01", csvText);
     }
 
+    [Fact]
+    public async Task ListReturnCodes_And_GetStats_ScopeStrictlyByProfileId_ViaStateOrDiscoveredShops()
+    {
+        var p1 = _db.SaveProfile(new ProfileSaveInput(null, "Acc 1", "orders", "subaccount"));
+        var p2 = _db.SaveProfile(new ProfileSaveInput(null, "Acc 2", "orders", "subaccount"));
+
+        _db.AddManualShop(new AddManualShopInput(p1.Id, "p1_ds_login", "P1 DS Shop", 102));
+        _db.AddManualShop(new AddManualShopInput(p1.Id, "p1_id_login", "P1 Id Shop", 103));
+        _db.AddManualShop(new AddManualShopInput(p1.Id, "p1_login_only", "P1 Login Shop", null));
+        _db.AddManualShop(new AddManualShopInput(p2.Id, "p2_ds_login", "P2 DS Shop", 202));
+
+        using var http = new HttpClient(new StubHandler(_ => Task.FromResult(JsonResp(HttpStatusCode.OK, "{}"))));
+        using var hubClient = new HubSyncClient(http);
+        var ordersManager = new OrdersSidecarManager(_db, hubClient, () => _fixedNow);
+        var dispatcher = new SidecarDispatcher(_db, hubClient, ordersManager: ordersManager);
+
+        // Profile 1 return code linked via orders_shop_return_state
+        ordersManager.CommitReturnCheck(new OrdersCommitReturnCheckRequest(
+            ShopKey: "rk-p1-state",
+            ProfileId: p1.Id,
+            ShopId: "101",
+            ShopRowKey: "rk-p1-state",
+            ShopName: "P1 State Shop",
+            ShopLogin: "p1_state",
+            TotalCount: 1,
+            PagesRead: 1,
+            DocDuSau: true,
+            Rows: [new ReturnRowInput(OrderSn: "260815P101", ReturnCode: "RC_P1_STATE", LaTraHang: true)]));
+
+        // Profile 1 return codes linked ONLY via discovered_shops (ProfileId = null on state)
+        ordersManager.CommitReturnCheck(new OrdersCommitReturnCheckRequest(
+            ShopKey: "rk-p1-ds-rowkey",
+            ProfileId: null,
+            ShopId: null,
+            ShopRowKey: "p1_ds_login",
+            ShopName: "P1 DS Shop",
+            ShopLogin: null,
+            TotalCount: 1,
+            PagesRead: 1,
+            DocDuSau: true,
+            Rows: [new ReturnRowInput(OrderSn: "260815P102", ReturnCode: "RC_P1_DS_ROWKEY", LaTraHang: true)]));
+
+        ordersManager.CommitReturnCheck(new OrdersCommitReturnCheckRequest(
+            ShopKey: "rk-p1-ds-id",
+            ProfileId: null,
+            ShopId: "103",
+            ShopRowKey: "other-rk-103",
+            ShopName: "P1 Id Shop",
+            ShopLogin: null,
+            TotalCount: 1,
+            PagesRead: 1,
+            DocDuSau: true,
+            Rows: [new ReturnRowInput(OrderSn: "260815P103", ReturnCode: "RC_P1_DS_ID", LaTraHang: true)]));
+
+        ordersManager.CommitReturnCheck(new OrdersCommitReturnCheckRequest(
+            ShopKey: "rk-p1-ds-login",
+            ProfileId: null,
+            ShopId: null,
+            ShopRowKey: "other-rk-login",
+            ShopName: "P1 Login Shop",
+            ShopLogin: "  P1_LOGIN_ONLY ",
+            TotalCount: 1,
+            PagesRead: 1,
+            DocDuSau: true,
+            Rows: [new ReturnRowInput(OrderSn: "260815P104", ReturnCode: "RC_P1_DS_LOGIN", LaTraHang: true)]));
+
+        // Profile 2 return codes (one via state, one via discovered_shops)
+        ordersManager.CommitReturnCheck(new OrdersCommitReturnCheckRequest(
+            ShopKey: "rk-p2-state",
+            ProfileId: p2.Id,
+            ShopId: "201",
+            ShopRowKey: "rk-p2-state",
+            ShopName: "P2 State Shop",
+            ShopLogin: "p2_state",
+            TotalCount: 1,
+            PagesRead: 1,
+            DocDuSau: true,
+            Rows: [new ReturnRowInput(OrderSn: "260815P201", ReturnCode: "RC_P2_STATE", LaTraHang: true)]));
+
+        ordersManager.CommitReturnCheck(new OrdersCommitReturnCheckRequest(
+            ShopKey: "rk-p2-ds",
+            ProfileId: null,
+            ShopId: "202",
+            ShopRowKey: "p2_ds_login",
+            ShopName: "P2 DS Shop",
+            ShopLogin: "p2_ds_login",
+            TotalCount: 1,
+            PagesRead: 1,
+            DocDuSau: true,
+            Rows: [new ReturnRowInput(OrderSn: "260815P202", ReturnCode: "RC_P2_DS", LaTraHang: true)]));
+
+        var p1List = ordersManager.ListReturnCodes(new OrdersListReturnCodesRequest(ProfileId: p1.Id));
+        Assert.Equal(4, p1List.Total);
+        Assert.Equal(
+            ["RC_P1_DS_ID", "RC_P1_DS_LOGIN", "RC_P1_DS_ROWKEY", "RC_P1_STATE"],
+            p1List.Items.Select(x => x.ReturnCode).OrderBy(x => x, StringComparer.Ordinal).ToList());
+
+        var p1Stats = ordersManager.GetStats(new OrdersGetStatsRequest(ProfileId: p1.Id));
+        Assert.Equal(4, p1Stats.ReturnCodesCount);
+
+        var p2List = ordersManager.ListReturnCodes(new OrdersListReturnCodesRequest(ProfileId: p2.Id));
+        Assert.Equal(2, p2List.Total);
+        Assert.Equal(
+            ["RC_P2_DS", "RC_P2_STATE"],
+            p2List.Items.Select(x => x.ReturnCode).OrderBy(x => x, StringComparer.Ordinal).ToList());
+
+        var p2Stats = ordersManager.GetStats(new OrdersGetStatsRequest(ProfileId: p2.Id));
+        Assert.Equal(2, p2Stats.ReturnCodesCount);
+
+        var allList = ordersManager.ListReturnCodes(new OrdersListReturnCodesRequest());
+        Assert.Equal(6, allList.Total);
+
+        var rpcP1 = await CallAsync(dispatcher, 20, "orders.listReturnCodes", new { profileId = p1.Id });
+        Assert.Equal(4, rpcP1.GetProperty("total").GetInt32());
+        var rpcCodes = rpcP1.GetProperty("items")
+            .EnumerateArray()
+            .Select(el => el.GetProperty("returnCode").GetString()!)
+            .OrderBy(x => x, StringComparer.Ordinal)
+            .ToList();
+        Assert.Equal(["RC_P1_DS_ID", "RC_P1_DS_LOGIN", "RC_P1_DS_ROWKEY", "RC_P1_STATE"], rpcCodes);
+    }
+
     private static NormalizedOrderRow MakeRow(string sn, string shopeeOrderId, string status, long? finalAmount = null) =>
         new(
             OrderSn: sn,

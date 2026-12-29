@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using Shopee.Sidecar.Data;
@@ -24,23 +25,32 @@ public sealed class OrdersSidecarManager
         "Hub báo 0 đơn cho khoảng này, nhưng máy này đang có {0} đơn — hiện SỐ MÁY NÀY"
         + " (thường do đơn của máy chưa đẩy hết lên Hub).";
 
+    private static readonly TimeSpan PickupAlertSlackThrottle = TimeSpan.FromMinutes(60);
+
     private readonly SidecarDb _db;
     private readonly HubSyncClient _hubClient;
     private readonly GoogleSheetSyncService _gsheetService;
+    private readonly OrderNotifyService _notifyService;
     private readonly Func<DateTimeOffset> _nowUtc;
     private readonly object _seenCmdLock = new();
+    private readonly object _persistDbLock = new();
+    private readonly SemaphoreSlim _hubPushGate = new(1, 1);
+    private readonly SemaphoreSlim _gsheetPushGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _pickupSlackSentAt = new(StringComparer.OrdinalIgnoreCase);
     private List<string>? _seenCmdIds;
 
     public OrdersSidecarManager(
         SidecarDb db,
         HubSyncClient hubClient,
         Func<DateTimeOffset>? nowUtc = null,
-        GoogleSheetSyncService? gsheetService = null)
+        GoogleSheetSyncService? gsheetService = null,
+        OrderNotifyService? notifyService = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _hubClient = hubClient ?? throw new ArgumentNullException(nameof(hubClient));
         _nowUtc = nowUtc ?? (() => DateTimeOffset.UtcNow);
         _gsheetService = gsheetService ?? new GoogleSheetSyncService();
+        _notifyService = notifyService ?? new OrderNotifyService();
     }
 
     public OrdersPrepareFinalsResult PrepareFinals(OrdersPrepareFinalsRequest req)
@@ -76,30 +86,41 @@ public sealed class OrdersSidecarManager
             .Where(r => !string.IsNullOrWhiteSpace(r.OrderSn))
             .ToList();
 
-        var existing = _db.GetAllOrderSns();
-        var toUpsert = onlyNewPrepare
-            ? validRows.Where(r => existing.Contains(r.OrderSn) || OrdersTextRules.LaChuanBiHang(r.Status)).ToList()
-            : validRows;
-
-        var skipped = validRows.Count - toUpsert.Count;
-
-        // MUST run BEFORE UpsertOrders overwrites previous status values.
-        var soldDetect = _db.DetectNewlyDelivered(toUpsert);
-
-        var ctx = new OrderSyncContext(
-            ProfileId: req.ProfileId,
-            ShopId: req.ShopId,
-            ShopRowKey: req.ShopRowKey,
-            ShopName: req.ShopName,
-            ShopLogin: req.ShopLogin,
-            Source: req.Source);
-
-        var shopKey = SidecarDb.ResolveShopKeyCore(req.ShopRowKey, req.ShopId, req.ShopLogin, req.ProfileId);
-        var upsert = _db.UpsertOrders(toUpsert, ctx, nowUtc, shopKey);
-
-        if (soldDetect.ImmediateMarkOrderSns.Count > 0)
+        int skipped;
+        SoldTransitionResult soldDetect;
+        OrdersUpsertResult upsert;
+        List<NormalizedOrderRow> insertedOrders;
+        lock (_persistDbLock)
         {
-            _db.MarkSoldCounted(soldDetect.ImmediateMarkOrderSns, nowUtc);
+            var existing = _db.GetAllOrderSns();
+            var toUpsert = onlyNewPrepare
+                ? validRows.Where(r => existing.Contains(r.OrderSn) || OrdersTextRules.LaChuanBiHang(r.Status)).ToList()
+                : validRows;
+
+            skipped = validRows.Count - toUpsert.Count;
+            insertedOrders = toUpsert
+                .Where(r => !existing.Contains(r.OrderSn))
+                .DistinctBy(r => r.OrderSn, StringComparer.Ordinal)
+                .ToList();
+
+            // MUST run BEFORE UpsertOrders overwrites previous status values.
+            soldDetect = _db.DetectNewlyDelivered(toUpsert);
+
+            var ctx = new OrderSyncContext(
+                ProfileId: req.ProfileId,
+                ShopId: req.ShopId,
+                ShopRowKey: req.ShopRowKey,
+                ShopName: req.ShopName,
+                ShopLogin: req.ShopLogin,
+                Source: req.Source);
+
+            var shopKey = SidecarDb.ResolveShopKeyCore(req.ShopRowKey, req.ShopId, req.ShopLogin, req.ProfileId);
+            upsert = _db.UpsertOrders(toUpsert, ctx, nowUtc, shopKey);
+
+            if (soldDetect.ImmediateMarkOrderSns.Count > 0)
+            {
+                _db.MarkSoldCounted(soldDetect.ImmediateMarkOrderSns, nowUtc);
+            }
         }
 
         var hubPushAttempted = false;
@@ -136,6 +157,38 @@ public sealed class OrdersSidecarManager
                 catch (Exception ex)
                 {
                     warnings.Add($"Mark sold by SKU failed: {ex.Message}");
+                }
+            }
+        }
+        else if (upsert.InsertedCount > 0 && insertedOrders.Count > 0)
+        {
+            var notifyCfg = _db.GetOrdersNotifyConfig();
+            if (!string.IsNullOrWhiteSpace(notifyCfg.WebhookDonMoi))
+            {
+                try
+                {
+                    var shopDisplay = FirstNonEmpty(req.ShopName, req.ShopLogin, req.ShopId, req.ShopRowKey);
+                    var text = OrderNotifyService.TaoTinNhanDonMoi(
+                        shopDisplay,
+                        insertedOrders,
+                        nowUtc.ToLocalTime().DateTime);
+                    var notifyLogs = new List<string>();
+                    var ok = await _notifyService.SendAsync(notifyCfg.WebhookDonMoi, text, notifyLogs.Add, ct)
+                        .ConfigureAwait(false);
+                    if (!ok)
+                    {
+                        warnings.Add(notifyLogs.Count > 0
+                            ? string.Join(" | ", notifyLogs)
+                            : "Gửi thông báo đơn mới thất bại.");
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add($"Gửi thông báo đơn mới lỗi: {ex.Message}");
                 }
             }
         }
@@ -320,6 +373,63 @@ public sealed class OrdersSidecarManager
     }
 
     public OrdersCommitReturnCheckResult CommitReturnCheck(OrdersCommitReturnCheckRequest req)
+        => CommitReturnCheckCore(req, out _);
+
+    internal async Task<OrdersCommitReturnCheckResult> CommitReturnCheckAndNotifyStandaloneAsync(
+        OrdersCommitReturnCheckRequest req,
+        CancellationToken ct = default)
+    {
+        var result = CommitReturnCheckCore(req, out var insertedPairs);
+        if (insertedPairs.Count == 0)
+        {
+            return result;
+        }
+
+        var hubCfg = _db.GetHubConfigRecord();
+        if (!string.IsNullOrWhiteSpace(hubCfg.BaseUrl))
+        {
+            return result;
+        }
+
+        var notifyCfg = _db.GetOrdersNotifyConfig();
+        if (string.IsNullOrWhiteSpace(notifyCfg.WebhookDonTra))
+        {
+            return result;
+        }
+
+        var warnings = result.Warnings;
+        try
+        {
+            var shopDisplay = FirstNonEmpty(req.ShopName, req.ShopLogin, req.ShopId, req.ShopRowKey, req.ShopKey);
+            var text = OrderNotifyService.TaoTinNhanDonTra(
+                shopDisplay,
+                insertedPairs,
+                _nowUtc().ToLocalTime().DateTime);
+            var notifyLogs = new List<string>();
+            var ok = await _notifyService.SendAsync(notifyCfg.WebhookDonTra, text, notifyLogs.Add, ct)
+                .ConfigureAwait(false);
+            if (!ok)
+            {
+                warnings.Add(notifyLogs.Count > 0
+                    ? string.Join(" | ", notifyLogs)
+                    : "Gửi thông báo đơn trả hàng thất bại.");
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            warnings.Add($"Gửi thông báo đơn trả hàng lỗi: {ex.Message}");
+        }
+
+        return result;
+    }
+
+    private OrdersCommitReturnCheckResult CommitReturnCheckCore(
+        OrdersCommitReturnCheckRequest req,
+        out List<(string MaDon, string MaYeuCau)> insertedPairs)
     {
         ArgumentNullException.ThrowIfNull(req);
         var shopKey = (req.ShopKey ?? string.Empty).Trim();
@@ -328,6 +438,7 @@ public sealed class OrdersSidecarManager
             throw new SidecarValidationException("shopKey is required.");
         }
 
+        insertedPairs = [];
         var nowUtc = _nowUtc().ToUniversalTime();
         var warnings = new List<string>();
         var parsed = ParseReturnRows(req.Rows ?? [], nowUtc.ToLocalTime().DateTime);
@@ -371,7 +482,8 @@ public sealed class OrdersSidecarManager
                 docDuSau: false,
                 totalCount: req.TotalCount,
                 sotLyDo: null,
-                out var untouchedState);
+                out var untouchedState,
+                insertedPairs: insertedPairs);
 
             warnings.Add($"Nghi đứng nhầm tab ({parsed.CancelRowCount}/{parsed.TotalRowCount} dòng hủy) — giữ nguyên mốc.");
             return new OrdersCommitReturnCheckResult(
@@ -400,7 +512,8 @@ public sealed class OrdersSidecarManager
             docDuSau: docDuSau,
             totalCount: req.TotalCount,
             sotLyDo: sotLyDo,
-            out var finalState);
+            out var finalState,
+            insertedPairs: insertedPairs);
 
         return new OrdersCommitReturnCheckResult(
             Committed: true,
@@ -654,6 +767,80 @@ public sealed class OrdersSidecarManager
             InvoiceDir: effectiveInvoiceDir);
     }
 
+    public OrdersNotifyConfigDto GetNotifyConfig() => _db.GetOrdersNotifyConfig();
+
+    public OrdersSaveNotifyConfigResult SaveNotifyConfig(OrdersSaveNotifyConfigRequest req)
+    {
+        ArgumentNullException.ThrowIfNull(req);
+
+        if (req.HasWebhookLoiApp)
+        {
+            var err = OrderNotifyService.KiemTraUrl(req.WebhookLoiApp);
+            if (err is not null)
+            {
+                throw new SidecarValidationException($"Webhook cảnh báo lỗi app không hợp lệ: {err}");
+            }
+        }
+
+        if (req.HasWebhookDonMoi)
+        {
+            var err = OrderNotifyService.KiemTraUrl(req.WebhookDonMoi);
+            if (err is not null)
+            {
+                throw new SidecarValidationException($"Webhook báo đơn mới không hợp lệ: {err}");
+            }
+        }
+
+        if (req.HasWebhookDonTra)
+        {
+            var err = OrderNotifyService.KiemTraUrl(req.WebhookDonTra);
+            if (err is not null)
+            {
+                throw new SidecarValidationException($"Webhook báo đơn trả hàng không hợp lệ: {err}");
+            }
+        }
+
+        var config = _db.SaveOrdersNotifyConfig(
+            req.WebhookLoiApp,
+            req.WebhookDonMoi,
+            req.WebhookDonTra,
+            req.HasWebhookLoiApp,
+            req.HasWebhookDonMoi,
+            req.HasWebhookDonTra,
+            _nowUtc());
+        return new OrdersSaveNotifyConfigResult(true, config);
+    }
+
+    public async Task<OrdersTestNotifyWebhookResult> TestNotifyWebhookAsync(
+        OrdersTestNotifyWebhookRequest req,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(req);
+        var url = (req.WebhookUrl ?? string.Empty).Trim();
+        if (url.Length == 0)
+        {
+            throw new SidecarValidationException("Vui lòng nhập URL webhook Slack / Discord / Telegram.");
+        }
+
+        var urlErr = OrderNotifyService.KiemTraUrl(url);
+        if (urlErr is not null)
+        {
+            throw new SidecarValidationException(urlErr);
+        }
+
+        var kenh = OrderNotifyService.NhanDienKenh(url);
+        var label = string.IsNullOrWhiteSpace(req.ChannelLabel) ? "Webhook" : req.ChannelLabel.Trim();
+        var nowLocal = _nowUtc().ToLocalTime().DateTime;
+        var text = $"🔔 [New Shopee Tools] Kiểm tra kết nối thông báo Check đơn ({label}) — Máy: {Environment.MachineName} · Lúc: {nowLocal.ToString("dd/MM/yyyy HH:mm:ss", CultureInfo.InvariantCulture)}";
+
+        var logs = new List<string>();
+        var ok = await _notifyService.SendAsync(url, text, logs.Add, ct).ConfigureAwait(false);
+        var msg = ok
+            ? $"Đã gửi tin thử thành công qua {kenh}."
+            : (logs.Count > 0 ? string.Join(" | ", logs) : $"Gửi tin thử qua {kenh} thất bại.");
+        return new OrdersTestNotifyWebhookResult(ok, kenh.ToString(), msg);
+    }
+
     public async Task<OrdersRecordPickupAlertResult> RecordPickupAlertAsync(
         OrdersRecordPickupAlertRequest req,
         CancellationToken ct = default)
@@ -670,16 +857,18 @@ public sealed class OrdersSidecarManager
             throw new SidecarValidationException("shopLogin is required.");
         }
 
-        var alert = _db.RecordPickupAlertLocal(req.ProfileId, shopLogin, req.Province, _nowUtc());
+        var nowUtc = _nowUtc().ToUniversalTime();
+        var alert = _db.RecordPickupAlertLocal(req.ProfileId, shopLogin, req.Province, nowUtc);
         var hubPushed = false;
         string? hubError = null;
+        string? accountLogin = null;
 
         var hubCfg = _db.GetHubConfigRecord();
         if (!string.IsNullOrWhiteSpace(hubCfg.BaseUrl))
         {
             try
             {
-                var accountLogin = _db.GetProfileAccountLogin(req.ProfileId);
+                accountLogin = _db.GetProfileAccountLogin(req.ProfileId);
                 var payload = new OrdersPickupAlertRequest
                 {
                     AccountLogin = accountLogin,
@@ -706,7 +895,104 @@ public sealed class OrdersSidecarManager
             }
         }
 
-        return new OrdersRecordPickupAlertResult(alert, hubPushed, hubError);
+        var slackSent = false;
+        var slackThrottled = false;
+        string? slackError = null;
+
+        if (req.NotifySlack == true)
+        {
+            var throttleKey = $"{req.ProfileId}:{alert.ShopLogin}";
+            if (req.ThrottleRepeat == true
+                && _pickupSlackSentAt.TryGetValue(throttleKey, out var lastSent)
+                && (nowUtc - lastSent) < PickupAlertSlackThrottle)
+            {
+                slackThrottled = true;
+            }
+            else
+            {
+                var notifyCfg = _db.GetOrdersNotifyConfig();
+                var shopDisplay = FirstNonEmpty(req.ShopName, alert.ShopLogin) ?? alert.ShopLogin;
+                accountLogin ??= _db.GetProfileAccountLogin(req.ProfileId);
+
+                if (!string.IsNullOrWhiteSpace(notifyCfg.WebhookLoiApp))
+                {
+                    try
+                    {
+                        var logs = new List<string>();
+                        var text = OrderNotifyService.TaoTinNhanLoiDiaChi(
+                            accountLogin,
+                            shopDisplay,
+                            alert.Province,
+                            Environment.MachineName,
+                            nowUtc.ToLocalTime().DateTime,
+                            req.Reason);
+                        var ok = await _notifyService.SendAsync(notifyCfg.WebhookLoiApp, text, logs.Add, ct)
+                            .ConfigureAwait(false);
+                        if (ok)
+                        {
+                            slackSent = true;
+                            _pickupSlackSentAt[throttleKey] = nowUtc;
+                        }
+                        else
+                        {
+                            _pickupSlackSentAt.TryRemove(throttleKey, out _);
+                            slackError = logs.Count > 0
+                                ? string.Join(" | ", logs)
+                                : "Gửi thông báo Slack thất bại.";
+                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _pickupSlackSentAt.TryRemove(throttleKey, out _);
+                        slackError = ex.Message;
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(hubCfg.BaseUrl))
+                {
+                    try
+                    {
+                        var detail = string.IsNullOrWhiteSpace(req.Reason)
+                            ? alert.Province
+                            : $"{alert.Province} — {req.Reason.Trim()}";
+                        await _hubClient.ReportOrdersAppAlertAsync(
+                            hubCfg.BaseUrl,
+                            hubCfg.ApiToken,
+                            new OrdersAppAlertRequest
+                            {
+                                Kind = "khong_dat_duoc_dia_chi",
+                                MachineName = Environment.MachineName,
+                                AccountLabel = accountLogin,
+                                ShopName = shopDisplay,
+                                Detail = detail,
+                            },
+                            hubCfg.MachineCode,
+                            ct).ConfigureAwait(false);
+                        slackSent = true;
+                        _pickupSlackSentAt[throttleKey] = nowUtc;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _pickupSlackSentAt.TryRemove(throttleKey, out _);
+                        slackError = ex.Message;
+                    }
+                }
+                else
+                {
+                    _pickupSlackSentAt.TryRemove(throttleKey, out _);
+                    slackError = "Chưa cấu hình Slack Webhook cảnh báo lỗi.";
+                }
+            }
+        }
+
+        return new OrdersRecordPickupAlertResult(alert, hubPushed, hubError, slackSent, slackThrottled, slackError);
     }
 
     public async Task<OrdersDismissPickupAlertResult> DismissPickupAlertAsync(
@@ -726,6 +1012,7 @@ public sealed class OrdersSidecarManager
         }
 
         _db.DismissPickupAlertLocal(req.ProfileId, shopLogin, _nowUtc());
+        _pickupSlackSentAt.TryRemove($"{req.ProfileId}:{shopLogin}", out _);
         var hubPushed = false;
         string? hubError = null;
 
@@ -1073,6 +1360,21 @@ public sealed class OrdersSidecarManager
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(req);
+        await _gsheetPushGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await PushToGsheetCoreAsync(req, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gsheetPushGate.Release();
+        }
+    }
+
+    private async Task<OrdersPushToGsheetResult> PushToGsheetCoreAsync(
+        OrdersPushToGsheetRequest req,
+        CancellationToken ct)
+    {
         var warnings = new List<string>();
         var pending = _db.GetPendingOrdersForGsheet(req.ProfileId, req.ShopId, req.ShopRowKey);
         var cfg = _db.GetOrdersSharedConfig();
@@ -1518,122 +1820,6 @@ public sealed class OrdersSidecarManager
         return new OrdersSyncPickupAlertsResult(pushed, pulledApplied, keptLocal, activeCount, firstError);
     }
 
-    public async Task<OrdersLeaseReserveResult> LeaseReserveAsync(
-        OrdersLeaseRequest req,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(req);
-        if (req.ProfileId <= 0)
-        {
-            throw new SidecarValidationException("profileId must be greater than 0.");
-        }
-
-        var accountKey = "orders:" + _db.GetProfileAccountLogin(req.ProfileId);
-        var hubCfg = _db.GetHubConfigRecord();
-        if (string.IsNullOrWhiteSpace(hubCfg.BaseUrl))
-        {
-            return new OrdersLeaseReserveResult(true, false, accountKey, "local", null);
-        }
-
-        var machineId = FirstNonEmpty(hubCfg.MachineCode, Environment.MachineName) ?? "sidecar";
-        try
-        {
-            var resp = await _hubClient.ReserveAccountsAsync(
-                hubCfg.BaseUrl,
-                hubCfg.ApiToken,
-                new AccountReserveRequest([accountKey], machineId, Environment.MachineName),
-                hubCfg.MachineCode,
-                ct).ConfigureAwait(false);
-            var granted = resp.Granted?.Contains(accountKey, StringComparer.Ordinal) ?? false;
-            var blocked = resp.Blocked?.Contains(accountKey, StringComparer.Ordinal) ?? false;
-            return new OrdersLeaseReserveResult(granted, blocked, accountKey, "hub", null);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return new OrdersLeaseReserveResult(false, false, accountKey, "hub", ex.Message);
-        }
-    }
-
-    public async Task<OrdersLeaseHeartbeatResult> LeaseHeartbeatAsync(
-        OrdersLeaseRequest req,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(req);
-        if (req.ProfileId <= 0)
-        {
-            throw new SidecarValidationException("profileId must be greater than 0.");
-        }
-
-        var accountKey = "orders:" + _db.GetProfileAccountLogin(req.ProfileId);
-        var hubCfg = _db.GetHubConfigRecord();
-        if (string.IsNullOrWhiteSpace(hubCfg.BaseUrl))
-        {
-            return new OrdersLeaseHeartbeatResult(true, accountKey, null);
-        }
-
-        var machineId = FirstNonEmpty(hubCfg.MachineCode, Environment.MachineName) ?? "sidecar";
-        try
-        {
-            await _hubClient.HeartbeatAccountsAsync(
-                hubCfg.BaseUrl,
-                hubCfg.ApiToken,
-                new AccountReleaseRequest([accountKey], machineId),
-                hubCfg.MachineCode,
-                ct).ConfigureAwait(false);
-            return new OrdersLeaseHeartbeatResult(true, accountKey, null);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return new OrdersLeaseHeartbeatResult(false, accountKey, ex.Message);
-        }
-    }
-
-    public async Task<OrdersLeaseReleaseResult> LeaseReleaseAsync(
-        OrdersLeaseRequest req,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(req);
-        if (req.ProfileId <= 0)
-        {
-            throw new SidecarValidationException("profileId must be greater than 0.");
-        }
-
-        var accountKey = "orders:" + _db.GetProfileAccountLogin(req.ProfileId);
-        var hubCfg = _db.GetHubConfigRecord();
-        if (string.IsNullOrWhiteSpace(hubCfg.BaseUrl))
-        {
-            return new OrdersLeaseReleaseResult(true, accountKey, null);
-        }
-
-        var machineId = FirstNonEmpty(hubCfg.MachineCode, Environment.MachineName) ?? "sidecar";
-        try
-        {
-            await _hubClient.ReleaseAccountsAsync(
-                hubCfg.BaseUrl,
-                hubCfg.ApiToken,
-                new AccountReleaseRequest([accountKey], machineId),
-                hubCfg.MachineCode,
-                ct).ConfigureAwait(false);
-            return new OrdersLeaseReleaseResult(true, accountKey, null);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return new OrdersLeaseReleaseResult(false, accountKey, ex.Message);
-        }
-    }
-
     public async Task<OrdersDashboardStatsResult> GetDashboardStatsAsync(
         OrdersDashboardStatsRequest? req = null,
         CancellationToken ct = default)
@@ -1774,6 +1960,181 @@ public sealed class OrdersSidecarManager
     public OrdersAutoLoopSettingsDto SaveAutoLoopSettings(OrdersAutoLoopSettingsDto input)
         => _db.SaveOrdersAutoLoopSettings(input);
 
+    public async Task<OrdersPreparedByDayResult> GetPreparedByDayAsync(
+        OrdersGetPreparedByDayRequest req,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(req);
+        if (req.ProfileId <= 0)
+        {
+            throw new SidecarValidationException("profileId must be greater than 0.");
+        }
+
+        var dayKey = string.IsNullOrWhiteSpace(req.DayKey)
+            ? DateTimeOffset.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+            : req.DayKey.Trim();
+
+        var shops = _db.ListShops(req.ProfileId);
+        var activeAlerts = _db.ListPickupAlerts(req.ProfileId, activeOnly: true);
+        var alertShopKeys = new HashSet<string>(
+            activeAlerts
+                .Select(a => a.ShopLogin?.Trim())
+                .Where(s => !string.IsNullOrEmpty(s))!,
+            StringComparer.OrdinalIgnoreCase);
+
+        var localCounts = _db.GetPreparedCountsByDayLocal(req.ProfileId, dayKey);
+        Dictionary<string, int>? hubMap = null;
+        var usedHub = false;
+
+        if (req.PreferHub ?? true)
+        {
+            var hubCfg = _db.GetHubConfigRecord();
+            if (!string.IsNullOrWhiteSpace(hubCfg.BaseUrl))
+            {
+                var stats = await _hubClient.GetPrepareStatsAsync(
+                    hubCfg.BaseUrl,
+                    hubCfg.ApiToken,
+                    dayKey,
+                    hubCfg.MachineCode,
+                    ct).ConfigureAwait(false);
+                if (stats is not null)
+                {
+                    hubMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var item in stats)
+                    {
+                        var key = item?.ShopUsername?.Trim();
+                        if (string.IsNullOrEmpty(key))
+                        {
+                            continue;
+                        }
+
+                        hubMap[key] = hubMap.TryGetValue(key, out var existing)
+                            ? existing + item!.Count
+                            : item!.Count;
+                    }
+
+                    usedHub = true;
+                }
+            }
+        }
+
+        static bool TryLookupInt(
+            Dictionary<string, int> map,
+            out int value,
+            params string?[] keys)
+        {
+            foreach (var key in keys)
+            {
+                var trimmed = key?.Trim();
+                if (!string.IsNullOrEmpty(trimmed) && map.TryGetValue(trimmed, out value))
+                {
+                    return true;
+                }
+            }
+
+            value = 0;
+            return false;
+        }
+
+        var matchedLocalKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var rows = new List<OrdersShopPreparedDayRowDto>(shops.Count);
+
+        foreach (var shop in shops)
+        {
+            var shopIdText = shop.ShopId?.ToString(CultureInfo.InvariantCulture);
+            var hasAlert = (!string.IsNullOrWhiteSpace(shop.ShopLogin) && alertShopKeys.Contains(shop.ShopLogin.Trim()))
+                           || (!string.IsNullOrWhiteSpace(shop.RowKey) && alertShopKeys.Contains(shop.RowKey.Trim()))
+                           || (!string.IsNullOrWhiteSpace(shop.ShopName) && alertShopKeys.Contains(shop.ShopName.Trim()));
+
+            // Track matched local keys so union below does not duplicate existing shops.
+            var localPrepared = 0;
+            foreach (var candidate in new[] { shop.ShopLogin, shop.RowKey, shopIdText })
+            {
+                var trimmed = candidate?.Trim();
+                if (!string.IsNullOrEmpty(trimmed) && localCounts.TryGetValue(trimmed, out var localEntry))
+                {
+                    if (matchedLocalKeys.Add(trimmed))
+                    {
+                        localPrepared += localEntry.Count;
+                    }
+                }
+            }
+
+            var preparedCount = usedHub && hubMap is not null
+                ? (TryLookupInt(hubMap, out var hubCount, shop.ShopLogin, shop.RowKey, shopIdText) ? hubCount : 0)
+                : localPrepared;
+
+            var shopLogin = FirstNonEmpty(shop.ShopLogin, shop.RowKey) ?? string.Empty;
+            var shopName = FirstNonEmpty(shop.ShopName, shop.ShopLogin, shop.RowKey) ?? string.Empty;
+
+            rows.Add(new OrdersShopPreparedDayRowDto(
+                DiscoveredShopId: shop.Id,
+                RowKey: shop.RowKey,
+                ShopLogin: shopLogin,
+                ShopName: shopName,
+                ShopId: shop.ShopId,
+                LiveCount: shop.LiveCount,
+                DraftCount: shop.DraftCount,
+                ViolationCount: shop.ViolationCount,
+                ReviewingCount: shop.ReviewingCount,
+                LastSyncAt: shop.LastSyncAt,
+                PreparedCount: preparedCount,
+                HasAddressAlert: hasAlert));
+        }
+
+        // Union local counts that are not yet present in discovered_shops.
+        foreach (var (localKey, info) in localCounts)
+        {
+            if (matchedLocalKeys.Contains(localKey))
+            {
+                continue;
+            }
+
+            var shopIdText = info.ShopId?.ToString(CultureInfo.InvariantCulture);
+            var alreadyRepresented = shops.Any(s =>
+                (!string.IsNullOrWhiteSpace(info.ShopLogin) && string.Equals(s.ShopLogin?.Trim(), info.ShopLogin, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(info.ShopRowKey) && string.Equals(s.RowKey.Trim(), info.ShopRowKey, StringComparison.OrdinalIgnoreCase))
+                || (info.ShopId.HasValue && s.ShopId == info.ShopId.Value)
+                || string.Equals(s.ShopLogin?.Trim(), localKey, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(s.RowKey.Trim(), localKey, StringComparison.OrdinalIgnoreCase));
+            if (alreadyRepresented)
+            {
+                continue;
+            }
+
+            var hasAlert = (!string.IsNullOrWhiteSpace(info.ShopLogin) && alertShopKeys.Contains(info.ShopLogin))
+                           || (!string.IsNullOrWhiteSpace(info.ShopRowKey) && alertShopKeys.Contains(info.ShopRowKey))
+                           || (!string.IsNullOrWhiteSpace(info.ShopName) && alertShopKeys.Contains(info.ShopName))
+                           || alertShopKeys.Contains(localKey);
+
+            var preparedCount = usedHub && hubMap is not null
+                ? (TryLookupInt(hubMap, out var hubCount, info.ShopLogin, info.ShopRowKey, shopIdText, localKey) ? hubCount : 0)
+                : info.Count;
+
+            rows.Add(new OrdersShopPreparedDayRowDto(
+                DiscoveredShopId: null,
+                RowKey: info.ShopRowKey ?? localKey,
+                ShopLogin: info.ShopLogin ?? localKey,
+                ShopName: info.ShopName ?? info.ShopLogin ?? localKey,
+                ShopId: info.ShopId,
+                LiveCount: 0,
+                DraftCount: 0,
+                ViolationCount: 0,
+                ReviewingCount: 0,
+                LastSyncAt: null,
+                PreparedCount: preparedCount,
+                HasAddressAlert: hasAlert));
+        }
+
+        return new OrdersPreparedByDayResult(
+            ProfileId: req.ProfileId,
+            DayKey: dayKey,
+            Source: usedHub ? "hub" : "local",
+            UsedHub: usedHub,
+            TotalPrepared: rows.Sum(r => r.PreparedCount),
+            Rows: rows);
+    }
+
     public async Task<OrdersSyncDirectoryResult> SyncAccountsDirectoryAsync(
         OrdersSyncDirectoryRequest? req = null,
         CancellationToken ct = default)
@@ -1810,13 +2171,19 @@ public sealed class OrdersSidecarManager
                 else
                 {
                     pulled = directory.Count;
-                    var ordersByLogin = new Dictionary<string, BrowserProfileDto>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var p in _db.ListProfiles().Where(x => string.Equals(x.Lane, "orders", StringComparison.OrdinalIgnoreCase)))
+                    var profilesByLogin = new Dictionary<string, BrowserProfileDto>(StringComparer.OrdinalIgnoreCase);
+                    var profilesWithoutLoginByName = new Dictionary<string, BrowserProfileDto>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var p in _db.ListProfiles())
                     {
-                        var key = p.SubaccountUser?.Trim();
-                        if (!string.IsNullOrEmpty(key) && !ordersByLogin.ContainsKey(key))
+                        var key = HubAccountIdentity.ResolveHubLoginKey(p.LoginType, p.SubaccountUser, p.Name);
+                        if (!string.IsNullOrEmpty(key))
                         {
-                            ordersByLogin[key] = p;
+                            profilesByLogin.TryAdd(key, p);
+                        }
+                        else if (string.Equals(p.LoginType, "subaccount", StringComparison.OrdinalIgnoreCase)
+                                 && !string.IsNullOrWhiteSpace(p.Name))
+                        {
+                            profilesWithoutLoginByName.TryAdd(p.Name.Trim(), p);
                         }
                     }
 
@@ -1828,18 +2195,80 @@ public sealed class OrdersSidecarManager
                             continue;
                         }
 
-                        if (!ordersByLogin.TryGetValue(login, out var profile))
+                        if (!profilesByLogin.TryGetValue(login, out var profile))
                         {
-                            profile = _db.SaveProfile(new ProfileSaveInput(
-                                Id: null,
-                                Name: login,
-                                Lane: "orders",
-                                LoginType: "subaccount",
-                                SubaccountUser: login,
-                                ProxyUrl: null,
-                                Notes: "Pulled from Hub directory"));
-                            ordersByLogin[login] = profile;
-                            createdProfiles++;
+                            if (profilesWithoutLoginByName.TryGetValue(login, out var unnamedMatch))
+                            {
+                                var patchPassword = string.IsNullOrWhiteSpace(unnamedMatch.Password)
+                                    ? FirstNonEmpty(acct.Password)
+                                    : null;
+                                var patchVerifyEmail = string.IsNullOrWhiteSpace(unnamedMatch.VerifyEmail)
+                                    ? FirstNonEmpty(acct.VerifyEmail)
+                                    : null;
+                                var patchVerifyEmailPassword = string.IsNullOrWhiteSpace(unnamedMatch.VerifyEmailPassword)
+                                    ? FirstNonEmpty(acct.VerifyEmailPassword)
+                                    : null;
+                                profile = _db.SaveProfile(new ProfileSaveInput(
+                                    Id: unnamedMatch.Id,
+                                    Name: unnamedMatch.Name,
+                                    Lane: null,
+                                    LoginType: unnamedMatch.LoginType,
+                                    SubaccountUser: login,
+                                    ProxyUrl: unnamedMatch.ProxyUrl,
+                                    Notes: unnamedMatch.Notes,
+                                    Password: patchPassword,
+                                    VerifyEmail: patchVerifyEmail,
+                                    VerifyEmailPassword: patchVerifyEmailPassword));
+                                profilesWithoutLoginByName.Remove(login);
+                                profilesByLogin[login] = profile;
+                            }
+                            else
+                            {
+                                var inferredLoginType = HubAccountIdentity.InferLoginTypeFromHub(login, acct.Shops?.Count ?? 0, acct.VerifyEmail);
+                                var subUser = HubAccountIdentity.ResolveSubaccountUserForNewHubProfile(inferredLoginType, login);
+                                profile = _db.SaveProfile(new ProfileSaveInput(
+                                    Id: null,
+                                    Name: login,
+                                    Lane: "xem",
+                                    LoginType: inferredLoginType,
+                                    SubaccountUser: subUser,
+                                    ProxyUrl: null,
+                                    Notes: "Pulled from Hub directory",
+                                    Password: FirstNonEmpty(acct.Password),
+                                    VerifyEmail: FirstNonEmpty(acct.VerifyEmail),
+                                    VerifyEmailPassword: FirstNonEmpty(acct.VerifyEmailPassword)));
+                                profilesByLogin[login] = profile;
+                                createdProfiles++;
+                            }
+                        }
+                        else
+                        {
+                            var patchPassword = string.IsNullOrWhiteSpace(profile.Password)
+                                ? FirstNonEmpty(acct.Password)
+                                : null;
+                            var patchVerifyEmail = string.IsNullOrWhiteSpace(profile.VerifyEmail)
+                                ? FirstNonEmpty(acct.VerifyEmail)
+                                : null;
+                            var patchVerifyEmailPassword = string.IsNullOrWhiteSpace(profile.VerifyEmailPassword)
+                                ? FirstNonEmpty(acct.VerifyEmailPassword)
+                                : null;
+                            if (patchPassword is not null
+                                || patchVerifyEmail is not null
+                                || patchVerifyEmailPassword is not null)
+                            {
+                                profile = _db.SaveProfile(new ProfileSaveInput(
+                                    Id: profile.Id,
+                                    Name: profile.Name,
+                                    Lane: null,
+                                    LoginType: profile.LoginType,
+                                    SubaccountUser: profile.SubaccountUser,
+                                    ProxyUrl: profile.ProxyUrl,
+                                    Notes: profile.Notes,
+                                    Password: patchPassword,
+                                    VerifyEmail: patchVerifyEmail,
+                                    VerifyEmailPassword: patchVerifyEmailPassword));
+                                profilesByLogin[login] = profile;
+                            }
                         }
 
                         if (acct.Shops is { Count: > 0 })
@@ -1874,14 +2303,14 @@ public sealed class OrdersSidecarManager
             {
                 var slotId = ResolveOrdersSlotMachineId(hubCfg.MachineCode);
                 var mirrorAccounts = new List<OrdersAccountMirrorItemDto>();
-                var localProfiles = _db.ListProfiles()
-                    .Where(p => string.Equals(p.Lane, "orders", StringComparison.OrdinalIgnoreCase)
-                                && string.Equals(p.LoginType, "subaccount", StringComparison.OrdinalIgnoreCase)
-                                && !string.IsNullOrWhiteSpace(p.SubaccountUser));
-
-                foreach (var profile in localProfiles)
+                var seenPushLogins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var profile in _db.ListProfiles())
                 {
-                    var login = profile.SubaccountUser!.Trim();
+                    var login = HubAccountIdentity.ResolveHubLoginKey(profile.LoginType, profile.SubaccountUser, profile.Name);
+                    if (string.IsNullOrEmpty(login) || !seenPushLogins.Add(login))
+                    {
+                        continue;
+                    }
                     var shops = _db.ListShops(profile.Id);
                     var mirrorShops = shops
                         .Select(s => new OrdersShopMirrorItemDto(
@@ -1909,7 +2338,12 @@ public sealed class OrdersSidecarManager
                         SessionState: string.Empty,
                         Shops: mirrorShops,
                         VerifyFailed: false,
-                        LastSyncAt: lastSyncAt));
+                        LastSyncAt: lastSyncAt)
+                    {
+                        Password = profile.Password ?? string.Empty,
+                        VerifyEmail = profile.VerifyEmail ?? string.Empty,
+                        VerifyEmailPassword = profile.VerifyEmailPassword ?? string.Empty,
+                    });
                 }
 
                 await _hubClient.PushOrdersAccountsAsync(
@@ -1983,16 +2417,10 @@ public sealed class OrdersSidecarManager
                 var mktMap = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
                 foreach (var p in profiles)
                 {
-                    var key = p.SubaccountUser?.Trim();
+                    var key = HubAccountIdentity.ResolveHubLoginKey(p.LoginType, p.SubaccountUser, p.Name);
                     if (string.IsNullOrEmpty(key)) continue;
-                    if (string.Equals(p.Lane, "orders", StringComparison.OrdinalIgnoreCase))
-                    {
-                        ordersMap.TryAdd(key, p.Id);
-                    }
-                    else if (string.Equals(p.Lane, "marketing", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mktMap.TryAdd(key, p.Id);
-                    }
+                    ordersMap.TryAdd(key, p.Id);
+                    mktMap.TryAdd(key, p.Id);
                 }
 
                 List<string>? toPersist = null;
@@ -2377,47 +2805,55 @@ public sealed class OrdersSidecarManager
         List<string> warnings,
         CancellationToken ct)
     {
-        var candidates = _db.GetOrdersForHubPush(limit, forceShopId);
-        if (candidates.Count == 0)
+        await _hubPushGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            return (0, 0, 0);
+            var candidates = _db.GetOrdersForHubPush(limit, forceShopId);
+            if (candidates.Count == 0)
+            {
+                return (0, 0, 0);
+            }
+
+            var pushed = 0;
+            var failed = 0;
+
+            foreach (var group in candidates.GroupBy(c =>
+                FirstNonEmpty(c.ShopLogin, c.ShopName, c.ShopId, c.ShopRowKey) ?? "default",
+                StringComparer.Ordinal))
+            {
+                var shopUsername = group.Key;
+                var groupList = group.ToList();
+                var pushReq = new OrdersPushRequest
+                {
+                    ShopUsername = shopUsername,
+                    ShopName = FirstNonEmpty(groupList[0].ShopName, groupList[0].ShopLogin) ?? shopUsername,
+                    Orders = groupList.Select(ToOrderPushItem).ToList(),
+                };
+
+                try
+                {
+                    await _hubClient.PushOrdersAsync(hubCfg.BaseUrl, hubCfg.ApiToken, pushReq, hubCfg.MachineCode, ct)
+                        .ConfigureAwait(false);
+                    _db.MarkOrdersHubSynced(groupList.Select(x => x.OrderSn), nowUtc);
+                    pushed += groupList.Count;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    failed += groupList.Count;
+                    warnings.Add($"Push orders for shop '{shopUsername}' failed: {ex.Message}");
+                }
+            }
+
+            return (candidates.Count, pushed, failed);
         }
-
-        var pushed = 0;
-        var failed = 0;
-
-        foreach (var group in candidates.GroupBy(c =>
-            FirstNonEmpty(c.ShopLogin, c.ShopName, c.ShopId, c.ShopRowKey) ?? "default",
-            StringComparer.Ordinal))
+        finally
         {
-            var shopUsername = group.Key;
-            var groupList = group.ToList();
-            var pushReq = new OrdersPushRequest
-            {
-                ShopUsername = shopUsername,
-                ShopName = FirstNonEmpty(groupList[0].ShopName, groupList[0].ShopLogin) ?? shopUsername,
-                Orders = groupList.Select(ToOrderPushItem).ToList(),
-            };
-
-            try
-            {
-                await _hubClient.PushOrdersAsync(hubCfg.BaseUrl, hubCfg.ApiToken, pushReq, hubCfg.MachineCode, ct)
-                    .ConfigureAwait(false);
-                _db.MarkOrdersHubSynced(groupList.Select(x => x.OrderSn), nowUtc);
-                pushed += groupList.Count;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                failed += groupList.Count;
-                warnings.Add($"Push orders for shop '{shopUsername}' failed: {ex.Message}");
-            }
+            _hubPushGate.Release();
         }
-
-        return (candidates.Count, pushed, failed);
     }
 
     private static OrderPushItem ToOrderPushItem(OrderHubPushCandidate c)

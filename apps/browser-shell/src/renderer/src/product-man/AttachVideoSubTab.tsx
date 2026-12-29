@@ -14,9 +14,8 @@ import { areExportSettingsEqual } from './export-utils';
 import { formatShortDateTime } from './types';
 
 interface AttachVideoSubTabProps {
-  profiles: BrowserProfileDto[];
   selectedProfile: BrowserProfileDto | null;
-  onSelectProfileId: (profileId: number | null) => void;
+  profilesVersion?: number;
   sharedSettings: PmExportSettingsDto | null;
   onSettingsUpdated: (next: PmExportSettingsDto) => void;
   onOpenSettings: () => void;
@@ -87,9 +86,8 @@ function statusPillLabel(status: PmAttachVideoShopStatus): string {
 }
 
 export function AttachVideoSubTab({
-  profiles,
   selectedProfile,
-  onSelectProfileId,
+  profilesVersion,
   sharedSettings,
   onSettingsUpdated,
   onOpenSettings,
@@ -284,6 +282,26 @@ export function AttachVideoSubTab({
     }
     void loadProfileShopsAndRound(selectedProfile.id, { autoCheck: true });
   }, [loadProfileShopsAndRound, selectedProfile?.id]);
+
+  // Refresh current profile's shop list when profiles change or shops are discovered/deleted
+  useEffect(() => {
+    if (!profilesVersion || selectedProfileIdRef.current === null) return;
+    void loadProfileShopsAndRound(selectedProfileIdRef.current, {
+      autoCheck: false,
+      silent: true
+    });
+  }, [profilesVersion, loadProfileShopsAndRound]);
+
+  useEffect(() => {
+    const offShops = api.events.onShopsChanged((changedProfileId) => {
+      if (changedProfileId === selectedProfileIdRef.current) {
+        void loadProfileShopsAndRound(changedProfileId, { autoCheck: false, silent: true });
+      }
+    });
+    return () => {
+      offShops();
+    };
+  }, [api, loadProfileShopsAndRound]);
 
   // Reset stopping flag when run finishes
   useEffect(() => {
@@ -606,28 +624,14 @@ export function AttachVideoSubTab({
       <section className="card">
         <div className="card-title-row" style={{ flexWrap: 'wrap' }}>
           <span className="card-title">
-            1. Tài khoản &amp; Danh sách shop ({checkedRowKeys.size}/{shops.length} đã chọn)
+            1. Danh sách shop{selectedProfile ? ` — ${selectedProfile.name}` : ''} ({checkedRowKeys.size}/{shops.length} đã chọn)
           </span>
-          <select
-            className="select pm-profile-select"
-            aria-label="Chọn acc gắn video"
-            value={selectedProfile ? String(selectedProfile.id) : ''}
-            disabled={isBusy}
-            onChange={(e) => onSelectProfileId(e.target.value ? Number(e.target.value) : null)}
-          >
-            <option value="">
-              {profiles.length === 0 ? '(Chưa có hồ sơ)' : '-- Vui lòng chọn acc --'}
-            </option>
-            {profiles.map((p) => (
-              <option key={p.id} value={String(p.id)}>
-                {p.name} [{p.lane}] ({p.shopCount} shop)
-              </option>
-            ))}
-          </select>
         </div>
 
         {!selectedProfile ? (
-          <div className="empty-profile-notice">Vui lòng chọn acc trước.</div>
+          <div className="empty-profile-notice">
+            Chọn một tài khoản ở cột bên trái để gắn video.
+          </div>
         ) : (
           <>
             <div className="row-wrap" style={{ alignItems: 'center' }}>
@@ -892,11 +896,10 @@ export function AttachVideoSubTab({
           {status.running && <span className="av-status-pill running">Đang chạy</span>}
         </div>
 
-        <div className="row" style={{ alignItems: 'center' }}>
+        <div className="row-wrap" style={{ alignItems: 'center' }}>
           <button
             type="button"
             className="btn btn-primary"
-            style={{ flex: 1 }}
             disabled={isBusy || !selectedProfile || selectedTargets.length === 0}
             onClick={() => void handleStartAttachVideo()}
           >

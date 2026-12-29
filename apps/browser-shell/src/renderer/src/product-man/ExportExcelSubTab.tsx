@@ -11,18 +11,26 @@ import type {
 } from '@new-shopee-tools/shared-contracts';
 import {
   areExportSettingsEqual,
+  clearProfileCheckedShopIds,
   computeManualSheetToSave,
+  filterExportShopsForProfile,
   mergeImportedSettingsPreservingCurrent,
   resolveEffectiveSheetMatch,
+  resolveProfileActiveShopId,
+  sanitizeLocalFilePath,
   type EffectiveSheetMatch
 } from './export-utils';
 
 interface ExportExcelSubTabProps {
-  profiles: BrowserProfileDto[];
   selectedProfile: BrowserProfileDto | null;
+  profilesVersion?: number;
+  isTabActive?: boolean;
   sharedSettings: PmExportSettingsDto | null;
   onSettingsUpdated: (next: PmExportSettingsDto) => void;
   onOpenSettings: () => void;
+  checkedShopIds?: Set<number>;
+  onCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
+  onShopsByProfileChange?: (map: Map<number, number[]>) => void;
   onError: (msg: string | null) => void;
 }
 
@@ -97,11 +105,15 @@ function applyConfirmFlag(input: PmStartExportInput, kind: PmExportConfirmKind):
 }
 
 export function ExportExcelSubTab({
-  profiles,
   selectedProfile,
+  profilesVersion,
+  isTabActive,
   sharedSettings,
   onSettingsUpdated,
   onOpenSettings,
+  checkedShopIds: controlledCheckedShopIds,
+  onCheckedShopIdsChange,
+  onShopsByProfileChange,
   onError
 }: ExportExcelSubTabProps): React.ReactElement {
   const api = window.shopeeApp;
@@ -114,16 +126,19 @@ export function ExportExcelSubTab({
   const [hubShopNames, setHubShopNames] = useState<Map<number, string>>(() => new Map());
   const [loadingConfig, setLoadingConfig] = useState(false);
 
-  const [profileFilter, setProfileFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
-  const [checkedShopIds, setCheckedShopIds] = useState<Set<number>>(() => new Set());
+  const [internalCheckedShopIds, setInternalCheckedShopIds] = useState<Set<number>>(() => new Set());
+  const checkedShopIds = controlledCheckedShopIds ?? internalCheckedShopIds;
+  const setCheckedShopIds = onCheckedShopIdsChange ?? setInternalCheckedShopIds;
   const [activeShopId, setActiveShopId] = useState<number | null>(null);
 
   const [workbookSheets, setWorkbookSheets] = useState<string[]>([]);
+  const [workbookReloadNonce, setWorkbookReloadNonce] = useState(0);
   const [loadingSheets, setLoadingSheets] = useState(false);
   const [sheetsError, setSheetsError] = useState<string | null>(null);
 
   const [templateInfos, setTemplateInfos] = useState<PmTemplateInfoDto[]>([]);
+  const [templatesReloadNonce, setTemplatesReloadNonce] = useState(0);
   const [loadingTemplates, setLoadingTemplates] = useState(false);
 
   const [shopDraft, setShopDraft] = useState<ShopDefaultsDraft>({
@@ -155,50 +170,74 @@ export function ExportExcelSubTab({
   const lastExportInputRef = useRef<PmStartExportInput | null>(null);
   const prevStateRef = useRef<PmExportJobStatusDto['state']>('idle');
   const sheetsReqRef = useRef(0);
+  const lastWorkbookReloadNonceRef = useRef(0);
+  const prevTabActiveRef = useRef<boolean>(Boolean(isTabActive));
   const templatesReqRef = useRef(0);
+  const loadConfigReqRef = useRef(0);
+  const nonSilentLoadsRef = useRef(0);
+  const hubShopsReqRef = useRef(0);
   const hydratedRef = useRef(false);
   const lastSavedSettingsRef = useRef<PmExportSettingsDto | null>(null);
+  const selectedProfileIdRef = useRef<number | null>(selectedProfile?.id ?? null);
+  const settingsRef = useRef<PmExportSettingsDto>(settings);
+  settingsRef.current = settings;
+
+  useEffect(() => {
+    selectedProfileIdRef.current = selectedProfile?.id ?? null;
+  }, [selectedProfile?.id]);
 
   const loadConfig = useCallback(
     async (silent = false) => {
-      if (!silent) setLoadingConfig(true);
+      const reqId = ++loadConfigReqRef.current;
+      if (!silent) {
+        nonSilentLoadsRef.current += 1;
+        setLoadingConfig(true);
+      }
       try {
         const bundle = await api.productMan.getExportConfig();
+        if (loadConfigReqRef.current !== reqId) return;
         setLegacyAvailable(bundle.legacyConfigAvailable);
         setLegacyPath(bundle.legacyConfigPath);
-        if (!hydratedRef.current || !silent) {
+        const hasUnsaved =
+          hydratedRef.current &&
+          lastSavedSettingsRef.current !== null &&
+          !areExportSettingsEqual(settingsRef.current, lastSavedSettingsRef.current);
+        if (!hydratedRef.current || (!silent && !hasUnsaved)) {
           hydratedRef.current = true;
           lastSavedSettingsRef.current = bundle.settings;
           setSettings(bundle.settings);
           onSettingsUpdated(bundle.settings);
         }
         setShops(bundle.shops);
-        setActiveShopId((prev) => {
-          if (prev !== null && bundle.shops.some((s) => s.discoveredShopId === prev)) {
-            return prev;
-          }
-          if (selectedProfile) {
-            const match = bundle.shops.find((s) => s.profileId === selectedProfile.id);
-            if (match) return match.discoveredShopId;
-          }
-          return bundle.shops[0]?.discoveredShopId ?? null;
-        });
+        const preferredProfileId = selectedProfileIdRef.current;
+        setActiveShopId((prev) =>
+          resolveProfileActiveShopId(
+            filterExportShopsForProfile(bundle.shops, preferredProfileId),
+            prev
+          )
+        );
         setCheckedShopIds((prev) => {
           const validIds = new Set(bundle.shops.map((s) => s.discoveredShopId));
+          let changed = false;
           const next = new Set<number>();
           for (const id of prev) {
             if (validIds.has(id)) next.add(id);
+            else changed = true;
           }
-          return next;
+          return changed ? next : prev;
         });
         if (!silent) onError(null);
       } catch (err) {
+        if (loadConfigReqRef.current !== reqId) return;
         onError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!silent) setLoadingConfig(false);
+        if (!silent) {
+          nonSilentLoadsRef.current = Math.max(0, nonSilentLoadsRef.current - 1);
+          setLoadingConfig(nonSilentLoadsRef.current > 0);
+        }
       }
     },
-    [api, onError, onSettingsUpdated, selectedProfile]
+    [api, onError, onSettingsUpdated, setCheckedShopIds]
   );
 
   // Sync from sharedSettings when another subtab updates settings
@@ -244,7 +283,7 @@ export function ExportExcelSubTab({
     }
     const candidate: PmExportSettingsDto = {
       ...settings,
-      sharedWorkbookPath: settings.sharedWorkbookPath.trim(),
+      sharedWorkbookPath: sanitizeLocalFilePath(settings.sharedWorkbookPath),
       exportDirectory: settings.exportDirectory.trim(),
       sizeChartImagePath: settings.sizeChartImagePath.trim(),
       sharedSheet: settings.sharedSheet.trim()
@@ -264,8 +303,10 @@ export function ExportExcelSubTab({
   }, [settings, persistSettingsSilently]);
 
   const loadHubShopNames = useCallback(async () => {
+    const reqId = ++hubShopsReqRef.current;
     try {
       const list = await api.productMan.listHubShops();
+      if (hubShopsReqRef.current !== reqId) return;
       const map = new Map<number, string>();
       for (const s of list) {
         if (s.shopId > 0 && s.name?.trim()) {
@@ -290,40 +331,94 @@ export function ExportExcelSubTab({
       .catch(() => undefined);
   }, [api, loadConfig, loadHubShopNames]);
 
-  // Tự tải danh sách sheet khi đường dẫn file Excel gốc thay đổi
+  // Refresh shop list silently when profiles change or shops are discovered/deleted
   useEffect(() => {
-    const path = settings.sharedWorkbookPath.trim();
+    if (!profilesVersion) return;
+    void loadConfig(true);
+  }, [profilesVersion, loadConfig]);
+
+  useEffect(() => {
+    const offShops = api.events.onShopsChanged(() => {
+      void loadConfig(true);
+    });
+    return () => {
+      offShops();
+    };
+  }, [api, loadConfig]);
+
+  // Tự tải danh sách sheet khi đường dẫn file Excel gốc thay đổi hoặc khi bấm Đọc lại
+  useEffect(() => {
+    const path = sanitizeLocalFilePath(settings.sharedWorkbookPath);
     const reqId = ++sheetsReqRef.current;
+    const isManualReload = workbookReloadNonce !== lastWorkbookReloadNonceRef.current;
+    lastWorkbookReloadNonceRef.current = workbookReloadNonce;
     if (!path) {
       setWorkbookSheets([]);
       setSheetsError(null);
       setLoadingSheets(false);
       return;
     }
+    let cancelled = false;
     setLoadingSheets(true);
     setSheetsError(null);
-    const timer = window.setTimeout(() => {
+    const run = () => {
       void api.productMan
         .listWorkbookSheets(path)
         .then((list) => {
-          if (sheetsReqRef.current !== reqId) return;
+          if (cancelled || sheetsReqRef.current !== reqId) return;
           setWorkbookSheets(list);
           setSheetsError(null);
         })
         .catch((err) => {
-          if (sheetsReqRef.current !== reqId) return;
+          if (cancelled || sheetsReqRef.current !== reqId) return;
           setWorkbookSheets([]);
           setSheetsError(err instanceof Error ? err.message : String(err));
         })
         .finally(() => {
-          if (sheetsReqRef.current === reqId) setLoadingSheets(false);
+          if (!cancelled && sheetsReqRef.current === reqId) setLoadingSheets(false);
         });
-    }, 250);
+    };
+    if (isManualReload) {
+      run();
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setTimeout(run, 250);
 
     return () => {
+      cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [api, settings.sharedWorkbookPath]);
+  }, [api, settings.sharedWorkbookPath, workbookReloadNonce]);
+
+  // Tự thử đọc lại khi chuyển tab quay lại Xuất Excel nếu lần trước lỗi hoặc chưa có sheet
+  useEffect(() => {
+    const wasActive = prevTabActiveRef.current;
+    const nowActive = Boolean(isTabActive);
+    prevTabActiveRef.current = nowActive;
+    if (
+      !wasActive &&
+      nowActive &&
+      !loadingSheets &&
+      (Boolean(sheetsError) || workbookSheets.length === 0) &&
+      Boolean(sanitizeLocalFilePath(settings.sharedWorkbookPath))
+    ) {
+      setWorkbookReloadNonce((n) => n + 1);
+    }
+  }, [isTabActive, loadingSheets, sheetsError, workbookSheets.length, settings.sharedWorkbookPath]);
+
+  // Tự thử đọc lại khi quay lại cửa sổ nếu lần trước lỗi đọc file Excel gốc
+  useEffect(() => {
+    if (!sheetsError || !sanitizeLocalFilePath(settings.sharedWorkbookPath)) return;
+    const handleFocus = () => {
+      setWorkbookReloadNonce((n) => n + 1);
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [sheetsError, settings.sharedWorkbookPath]);
 
   // Tự mô tả danh sách file mẫu Mass Upload khi thay đổi
   useEffect(() => {
@@ -355,7 +450,7 @@ export function ExportExcelSubTab({
       .finally(() => {
         if (templatesReqRef.current === reqId) setLoadingTemplates(false);
       });
-  }, [api, settings.sharedTemplatePaths]);
+  }, [api, settings.sharedTemplatePaths, templatesReloadNonce]);
 
   // Poll trạng thái job xuất khi đang chạy (~450ms)
   useEffect(() => {
@@ -382,9 +477,23 @@ export function ExportExcelSubTab({
     };
   }, [api, status.state, loadConfig]);
 
+  const profileShops = useMemo(
+    () => filterExportShopsForProfile(shops, selectedProfile?.id),
+    [shops, selectedProfile?.id]
+  );
+
+  const profileCheckedCount = useMemo(
+    () => profileShops.filter((s) => checkedShopIds.has(s.discoveredShopId)).length,
+    [profileShops, checkedShopIds]
+  );
+
+  useEffect(() => {
+    setActiveShopId((prev) => resolveProfileActiveShopId(profileShops, prev));
+  }, [profileShops]);
+
   const activeShop = useMemo(
-    () => shops.find((s) => s.discoveredShopId === activeShopId) ?? null,
-    [shops, activeShopId]
+    () => profileShops.find((s) => s.discoveredShopId === activeShopId) ?? null,
+    [profileShops, activeShopId]
   );
 
   useEffect(() => {
@@ -405,20 +514,30 @@ export function ExportExcelSubTab({
     activeShop?.heightCm
   ]);
 
+  // Report shops grouped by profileId so the global left sidebar can show & toggle Excel shop ticks
+  useEffect(() => {
+    if (!onShopsByProfileChange) return;
+    const map = new Map<number, number[]>();
+    for (const s of shops) {
+      const list = map.get(s.profileId);
+      if (list) list.push(s.discoveredShopId);
+      else map.set(s.profileId, [s.discoveredShopId]);
+    }
+    onShopsByProfileChange(map);
+  }, [shops, onShopsByProfileChange]);
+
   const filteredShops = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return shops.filter((s) => {
-      if (profileFilter !== 'all' && String(s.profileId) !== profileFilter) return false;
+    return profileShops.filter((s) => {
       if (!q) return true;
       return (
         (s.shopName ?? '').toLowerCase().includes(q) ||
         (s.shopLogin ?? '').toLowerCase().includes(q) ||
-        (s.profileName ?? '').toLowerCase().includes(q) ||
         s.rowKey.toLowerCase().includes(q) ||
         (s.shopId !== null && String(s.shopId).includes(q))
       );
     });
-  }, [shops, profileFilter, search]);
+  }, [profileShops, search]);
 
   const effectiveMatchByShopId = useMemo(() => {
     const map = new Map<number, EffectiveSheetMatch>();
@@ -472,7 +591,7 @@ export function ExportExcelSubTab({
     return {
       targetShopIds,
       isBulkMode: targetShopIds.length >= 2,
-      workbookPath: settings.sharedWorkbookPath.trim(),
+      workbookPath: sanitizeLocalFilePath(settings.sharedWorkbookPath),
       sheetMode: settings.sharedSheetMode,
       sharedSheet: settings.sharedSheet.trim(),
       fromRow: Math.max(0, settings.sharedFromRow),
@@ -519,7 +638,7 @@ export function ExportExcelSubTab({
   };
 
   const handleClearSelection = () => {
-    setCheckedShopIds(new Set());
+    setCheckedShopIds((prev) => clearProfileCheckedShopIds(prev, profileShops));
   };
 
   const handleToggleExported = async (shop: PmExportShopDto, e: React.MouseEvent) => {
@@ -581,10 +700,14 @@ export function ExportExcelSubTab({
 
   const handlePickWorkbook = async () => {
     try {
-      const picked = await api.productMan.pickWorkbook(settings.sharedWorkbookPath || undefined);
+      const picked = await api.productMan.pickWorkbook(
+        sanitizeLocalFilePath(settings.sharedWorkbookPath) || undefined
+      );
       if (picked) {
-        const next = { ...settings, sharedWorkbookPath: picked };
+        const cleanPicked = sanitizeLocalFilePath(picked);
+        const next = { ...settings, sharedWorkbookPath: cleanPicked };
         setSettings(next);
+        setWorkbookReloadNonce((n) => n + 1);
         await persistSettingsSilently(next, false);
       }
     } catch (err) {
@@ -634,7 +757,9 @@ export function ExportExcelSubTab({
     try {
       const currentSnapshot = settings;
       const res = await api.productMan.importLegacyConfig();
+      const reqId = ++loadConfigReqRef.current;
       const bundle = await api.productMan.getExportConfig();
+      if (loadConfigReqRef.current !== reqId) return;
       setShops(bundle.shops);
       setLegacyAvailable(bundle.legacyConfigAvailable);
       setLegacyPath(bundle.legacyConfigPath);
@@ -645,6 +770,12 @@ export function ExportExcelSubTab({
         lastSavedSettingsRef.current = bundle.settings;
         setSettings(bundle.settings);
         onSettingsUpdated(bundle.settings);
+      }
+      if (sanitizeLocalFilePath(merged.sharedWorkbookPath)) {
+        setWorkbookReloadNonce((n) => n + 1);
+      }
+      if (merged.sharedTemplatePaths.length > 0) {
+        setTemplatesReloadNonce((n) => n + 1);
       }
       setNotice({ level: 'ok', text: res.message });
       onError(null);
@@ -671,6 +802,7 @@ export function ExportExcelSubTab({
       }
       const next = { ...settings, sharedTemplatePaths: nextPaths };
       setSettings(next);
+      setTemplatesReloadNonce((n) => n + 1);
       await persistSettingsSilently(next, false);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -863,7 +995,12 @@ export function ExportExcelSubTab({
       <section className="card">
         <div className="card-title-row">
           <span className="card-title">
-            1. Chọn shop ({checkedShopIds.size > 0 ? `${checkedShopIds.size} đã tick` : activeShop ? '1 shop đang chọn' : '0'})
+            1. Chọn shop{selectedProfile ? ` — ${selectedProfile.name}` : ''} ({profileCheckedCount}/
+            {profileShops.length} đã tick
+            {checkedShopIds.size > profileCheckedCount
+              ? ` · Tổng các acc: ${checkedShopIds.size}`
+              : ''}
+            )
           </span>
           <div className="row">
             <button
@@ -873,6 +1010,8 @@ export function ExportExcelSubTab({
               onClick={() => {
                 void loadConfig(false);
                 void loadHubShopNames();
+                setWorkbookReloadNonce((n) => n + 1);
+                setTemplatesReloadNonce((n) => n + 1);
               }}
             >
               {loadingConfig ? 'Đang tải…' : 'Làm mới'}
@@ -880,163 +1019,163 @@ export function ExportExcelSubTab({
           </div>
         </div>
 
-        <div className="row-wrap" style={{ alignItems: 'center' }}>
-          <select
-            className="select pm-profile-select"
-            aria-label="Lọc theo acc"
-            value={profileFilter}
-            onChange={(e) => setProfileFilter(e.target.value)}
-          >
-            <option value="all">Tất cả acc ({profiles.length})</option>
-            {profiles.map((p) => (
-              <option key={p.id} value={String(p.id)}>
-                {p.name} [{p.lane}]
-              </option>
-            ))}
-          </select>
-          <input
-            className="input"
-            style={{ flex: 1, minWidth: 140 }}
-            placeholder="Tìm shop, login, #shopId…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <button type="button" className="btn btn-xs" onClick={handleSelectAllFiltered}>
-            Chọn hết
-          </button>
-          <button type="button" className="btn btn-xs" onClick={handleClearSelection}>
-            Bỏ chọn
-          </button>
-          <button
-            type="button"
-            className="btn btn-xs btn-danger"
-            onClick={() => setConfirmResetExported((v) => !v)}
-          >
-            Reset dấu Đã export
-          </button>
-        </div>
-
-        {confirmResetExported && (
-          <div className="confirm-box danger">
-            <div style={{ fontSize: 12 }}>
-              Reset dấu <strong>Đã export xlsx</strong> cho toàn bộ {shops.length} shop?
-            </div>
-            <div className="row">
-              <button type="button" className="btn btn-xs btn-danger" onClick={() => void handleResetExported()}>
-                Xác nhận reset
+        {!selectedProfile ? (
+          <div className="empty-profile-notice">
+            Chọn một tài khoản ở cột bên trái để xuất Excel.
+          </div>
+        ) : (
+          <>
+            <div className="row-wrap" style={{ alignItems: 'center' }}>
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 140 }}
+                placeholder="Tìm shop, login, #shopId…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+              <button type="button" className="btn btn-xs" onClick={handleSelectAllFiltered}>
+                Chọn hết
+              </button>
+              <button type="button" className="btn btn-xs" onClick={handleClearSelection}>
+                Bỏ chọn
               </button>
               <button
                 type="button"
-                className="btn btn-xs"
-                onClick={() => setConfirmResetExported(false)}
+                className="btn btn-xs btn-danger"
+                onClick={() => setConfirmResetExported((v) => !v)}
               >
-                Huỷ
+                Reset dấu Đã export
               </button>
             </div>
-          </div>
-        )}
 
-        <div className="shop-list-wrap" style={{ maxHeight: 230 }}>
-          <table className="shop-table">
-            <thead>
-              <tr>
-                <th style={{ width: 28 }}></th>
-                <th>Shop</th>
-                <th>Sheet khớp</th>
-                <th style={{ width: 108 }}>Trạng thái</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredShops.length === 0 ? (
-                <tr>
-                  <td colSpan={4} className="muted" style={{ textAlign: 'center', padding: 12 }}>
-                    {shops.length === 0
-                      ? 'Chưa có shop nào được quét. Hãy đọc danh sách shop ở tab Hồ sơ / Đồng bộ trước.'
-                      : 'Không có shop nào khớp bộ lọc.'}
-                  </td>
-                </tr>
-              ) : (
-                filteredShops.map((shop) => {
-                  const checked = checkedShopIds.has(shop.discoveredShopId);
-                  const isActive = shop.discoveredShopId === activeShopId;
-                  const eff = effectiveMatchByShopId.get(shop.discoveredShopId);
-                  const selectedSheet = eff?.effectiveSheet ?? '';
-                  const singleOk =
-                    settings.sharedSheet.trim().length > 0 &&
-                    (workbookSheets.length === 0 ||
-                      workbookSheets.includes(settings.sharedSheet.trim()));
+            {confirmResetExported && (
+              <div className="confirm-box danger">
+                <div style={{ fontSize: 12 }}>
+                  Reset dấu <strong>Đã export xlsx</strong> cho toàn bộ {shops.length} shop (tất cả
+                  tài khoản)?
+                </div>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-danger"
+                    onClick={() => void handleResetExported()}
+                  >
+                    Xác nhận reset
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => setConfirmResetExported(false)}
+                  >
+                    Huỷ
+                  </button>
+                </div>
+              </div>
+            )}
 
-                  return (
-                    <tr
-                      key={shop.discoveredShopId}
-                      className={`shop-row ${isActive ? 'selected' : ''}`}
-                      onClick={() => setActiveShopId(shop.discoveredShopId)}
-                    >
-                      <td onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => handleToggleCheck(shop.discoveredShopId)}
-                          aria-label={`Chọn ${shopDisplayName(shop)}`}
-                        />
-                      </td>
-                      <td>
-                        <div className="shop-name" title={shopDisplayName(shop)}>
-                          {shopDisplayName(shop)}
-                        </div>
-                        <div className="row-wrap" style={{ gap: 4, marginTop: 2 }}>
-                          <span className="badge badge-lane">{shop.profileName}</span>
-                          <span className="shop-sub">
-                            {shop.shopId ? `#${shop.shopId}` : 'chưa có shop_id'}
-                          </span>
-                          <span className="shop-sub">Live: {shop.liveCount}</span>
-                        </div>
-                      </td>
-                      <td onClick={(e) => e.stopPropagation()}>
-                        {settings.sharedSheetMode === 'single' ? (
-                          <span
-                            className={
-                              singleOk ? 'pm-sheet-ok' : 'pm-sheet-miss pm-sheet-miss-badge'
-                            }
-                          >
-                            {singleOk ? settings.sharedSheet.trim() : 'Chọn sheet'}
-                          </span>
-                        ) : (
-                          <select
-                            className={`select pm-sheet-select ${selectedSheet ? 'matched' : 'unmatched'}`}
-                            aria-label={`Chọn sheet cho ${shopDisplayName(shop)}`}
-                            value={selectedSheet}
-                            disabled={isRunning || loadingSheets || workbookSheets.length === 0}
-                            onChange={(e) => void handleManualSheetChange(shop, e.target.value)}
-                          >
-                            <option value="" disabled={Boolean(eff?.autoSheet)}>
-                              Chọn sheet
-                            </option>
-                            {workbookSheets.map((sn) => (
-                              <option key={sn} value={sn}>
-                                {sn}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className={`pm-exported-pill ${shop.isExcelExported ? 'done' : ''}`}
-                          onClick={(e) => void handleToggleExported(shop, e)}
-                          title="Bấm để bật/tắt dấu Đã export xlsx"
-                        >
-                          {shop.isExcelExported ? 'Đã export xlsx' : 'Chưa export'}
-                        </button>
+            <div className="shop-list-wrap" style={{ maxHeight: 230 }}>
+              <table className="shop-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 28 }}></th>
+                    <th>Shop</th>
+                    <th>Sheet khớp</th>
+                    <th style={{ width: 108 }}>Trạng thái</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredShops.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="muted" style={{ textAlign: 'center', padding: 12 }}>
+                        {profileShops.length === 0
+                          ? 'Acc này chưa có shop nào — hãy đọc danh sách shop ở tab Đồng bộ hoặc Thông tin tài khoản trước.'
+                          : 'Không có shop nào khớp bộ lọc.'}
                       </td>
                     </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                  ) : (
+                    filteredShops.map((shop) => {
+                      const checked = checkedShopIds.has(shop.discoveredShopId);
+                      const isActive = shop.discoveredShopId === activeShopId;
+                      const eff = effectiveMatchByShopId.get(shop.discoveredShopId);
+                      const selectedSheet = eff?.effectiveSheet ?? '';
+                      const singleOk =
+                        settings.sharedSheet.trim().length > 0 &&
+                        (workbookSheets.length === 0 ||
+                          workbookSheets.includes(settings.sharedSheet.trim()));
+
+                      return (
+                        <tr
+                          key={shop.discoveredShopId}
+                          className={`shop-row ${isActive ? 'selected' : ''}`}
+                          onClick={() => setActiveShopId(shop.discoveredShopId)}
+                        >
+                          <td onClick={(e) => e.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => handleToggleCheck(shop.discoveredShopId)}
+                              aria-label={`Chọn ${shopDisplayName(shop)}`}
+                            />
+                          </td>
+                          <td>
+                            <div className="shop-name" title={shopDisplayName(shop)}>
+                              {shopDisplayName(shop)}
+                            </div>
+                            <div className="row-wrap" style={{ gap: 4, marginTop: 2 }}>
+                              <span className="shop-sub">
+                                {shop.shopLogin || '-'} ·{' '}
+                                {shop.shopId ? `#${shop.shopId}` : shop.rowKey} · Live:{' '}
+                                {shop.liveCount}
+                              </span>
+                            </div>
+                          </td>
+                          <td onClick={(e) => e.stopPropagation()}>
+                            {settings.sharedSheetMode === 'single' ? (
+                              <span
+                                className={
+                                  singleOk ? 'pm-sheet-ok' : 'pm-sheet-miss pm-sheet-miss-badge'
+                                }
+                              >
+                                {singleOk ? settings.sharedSheet.trim() : 'Chọn sheet'}
+                              </span>
+                            ) : (
+                              <select
+                                className={`select pm-sheet-select ${selectedSheet ? 'matched' : 'unmatched'}`}
+                                aria-label={`Chọn sheet cho ${shopDisplayName(shop)}`}
+                                value={selectedSheet}
+                                disabled={isRunning || loadingSheets || workbookSheets.length === 0}
+                                onChange={(e) => void handleManualSheetChange(shop, e.target.value)}
+                              >
+                                <option value="" disabled={Boolean(eff?.autoSheet)}>
+                                  Chọn sheet
+                                </option>
+                                {workbookSheets.map((sn) => (
+                                  <option key={sn} value={sn}>
+                                    {sn}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className={`pm-exported-pill ${shop.isExcelExported ? 'done' : ''}`}
+                              onClick={(e) => void handleToggleExported(shop, e)}
+                              title="Bấm để bật/tắt dấu Đã export xlsx"
+                            >
+                              {shop.isExcelExported ? 'Đã export xlsx' : 'Chưa export'}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
       </section>
 
       {/* 2. Source Excel & Templates Card */}
@@ -1077,6 +1216,14 @@ export function ExportExcelSubTab({
             />
             <button type="button" className="btn btn-xs" onClick={() => void handlePickWorkbook()}>
               Chọn…
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={isRunning || loadingSheets || !sanitizeLocalFilePath(settings.sharedWorkbookPath)}
+              onClick={() => setWorkbookReloadNonce((n) => n + 1)}
+            >
+              {loadingSheets ? 'Đang đọc…' : 'Đọc lại'}
             </button>
           </div>
           {sheetsError && <div className="muted" style={{ color: 'var(--fg-danger)' }}>{sheetsError}</div>}

@@ -1,5 +1,6 @@
 import React, { useCallback, useState } from 'react';
 import type { BrowserProfileDto } from '@new-shopee-tools/shared-contracts';
+import type { OrdersAccShopSelectionState } from '../components/acc-shop-selection';
 import { OrdersListSubTab } from './OrdersListSubTab';
 import { OrdersRunSubTab } from './OrdersRunSubTab';
 import { OrdersStatsSubTab } from './OrdersStatsSubTab';
@@ -8,10 +9,15 @@ import type { OrdersSubTabKey } from './types';
 interface OrdersPanelProps {
   profiles: BrowserProfileDto[];
   selectedProfile: BrowserProfileDto | null;
+  ordersSelection: OrdersAccShopSelectionState;
+  onOrdersSelectionChange: React.Dispatch<React.SetStateAction<OrdersAccShopSelectionState>>;
+  accountConfigVersion?: number;
+  onOpenAccountConfig?: (section: 'profile' | 'orders' | 'marketing') => void;
   flowRunning?: boolean;
   busyProfileIds?: number[];
   sidecarConnected: boolean;
   onError: (msg: string | null) => void;
+  onProfilesMutated?: () => void | Promise<void>;
 }
 
 const SUB_TABS: Array<{ id: OrdersSubTabKey; label: string }> = [
@@ -23,10 +29,15 @@ const SUB_TABS: Array<{ id: OrdersSubTabKey; label: string }> = [
 export function OrdersPanel({
   profiles,
   selectedProfile,
+  ordersSelection,
+  onOrdersSelectionChange,
+  accountConfigVersion,
+  onOpenAccountConfig,
   flowRunning,
   busyProfileIds,
   sidecarConnected,
-  onError
+  onError,
+  onProfilesMutated
 }: OrdersPanelProps): React.ReactElement {
   const [activeSubTab, setActiveSubTab] = useState<OrdersSubTabKey>('run');
   const [visitedSubTabs, setVisitedSubTabs] = useState<Set<OrdersSubTabKey>>(
@@ -68,11 +79,16 @@ export function OrdersPanel({
           <OrdersRunSubTab
             profiles={profiles}
             selectedProfile={selectedProfile}
+            ordersSelection={ordersSelection}
+            onOrdersSelectionChange={onOrdersSelectionChange}
+            accountConfigVersion={accountConfigVersion}
+            onOpenAccountConfig={onOpenAccountConfig}
             flowRunning={flowRunning}
             busyProfileIds={busyProfileIds}
             sidecarConnected={sidecarConnected}
             onDataUpdated={handleDataUpdated}
             onError={onError}
+            onProfilesMutated={onProfilesMutated}
           />
         </div>
       )}
@@ -81,6 +97,7 @@ export function OrdersPanel({
         <div className={activeSubTab === 'list' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
           <OrdersListSubTab
             profiles={profiles}
+            selectedProfile={selectedProfile}
             sidecarConnected={sidecarConnected}
             refreshToken={refreshToken}
             onError={onError}

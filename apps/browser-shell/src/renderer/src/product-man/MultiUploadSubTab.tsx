@@ -16,13 +16,14 @@ import {
   computeManualSheetToSave,
   mergeImportedSettingsPreservingCurrent,
   resolveEffectiveSheetMatch,
+  sanitizeLocalFilePath,
   type EffectiveSheetMatch
 } from './export-utils';
 
 interface MultiUploadSubTabProps {
-  profiles: BrowserProfileDto[];
   selectedProfile: BrowserProfileDto | null;
-  onSelectProfileId: (profileId: number | null) => void;
+  profilesVersion?: number;
+  isTabActive?: boolean;
   sharedSettings: PmExportSettingsDto | null;
   onSettingsUpdated: (next: PmExportSettingsDto) => void;
   onOpenSettings: () => void;
@@ -91,9 +92,9 @@ function statusPillLabel(status: PmAutoUploadShopStatus): string {
 }
 
 export function MultiUploadSubTab({
-  profiles,
   selectedProfile,
-  onSelectProfileId,
+  profilesVersion,
+  isTabActive,
   sharedSettings,
   onSettingsUpdated,
   onOpenSettings,
@@ -104,6 +105,7 @@ export function MultiUploadSubTab({
   const [settings, setSettings] = useState<PmExportSettingsDto>(DEFAULT_SETTINGS);
   const [hubConfig, setHubConfig] = useState<HubConfigDto | null>(null);
   const [allShops, setAllShops] = useState<PmExportShopDto[]>([]);
+  const [shopsHydrated, setShopsHydrated] = useState(false);
   const [hubShopNames, setHubShopNames] = useState<Map<number, string>>(() => new Map());
   const [loadingConfig, setLoadingConfig] = useState(false);
 
@@ -134,6 +136,7 @@ export function MultiUploadSubTab({
   const [restMaxSeconds, setRestMaxSeconds] = useState('300');
 
   const [workbookSheets, setWorkbookSheets] = useState<string[]>([]);
+  const [workbookReloadNonce, setWorkbookReloadNonce] = useState(0);
   const [loadingSheets, setLoadingSheets] = useState(false);
   const [sheetsError, setSheetsError] = useState<string | null>(null);
 
@@ -152,6 +155,8 @@ export function MultiUploadSubTab({
   const startingRef = useRef(false);
   const preStartRunIdRef = useRef<string | null>(null);
   const sheetsReqRef = useRef(0);
+  const lastWorkbookReloadNonceRef = useRef(0);
+  const prevTabActiveRef = useRef<boolean>(Boolean(isTabActive));
 
   const applySettingsToLocalState = useCallback((next: PmExportSettingsDto) => {
     setSettings(next);
@@ -174,7 +179,7 @@ export function MultiUploadSubTab({
     (overrides?: Partial<PmExportSettingsDto>): PmExportSettingsDto => {
       const base: PmExportSettingsDto = {
         ...settings,
-        sharedWorkbookPath: workbookPath.trim(),
+        sharedWorkbookPath: sanitizeLocalFilePath(workbookPath),
         exportDirectory: exportDirectory.trim(),
         sizeChartImagePath: sizeChartImagePath.trim(),
         skipMissingHubImages,
@@ -236,6 +241,7 @@ export function MultiUploadSubTab({
           api.hub.getConfig().catch(() => null)
         ]);
         setAllShops(bundle.shops);
+        setShopsHydrated(true);
         setLegacyAvailable(bundle.legacyConfigAvailable);
         setLegacyPath(bundle.legacyConfigPath);
         if (hub) setHubConfig(hub);
@@ -322,6 +328,21 @@ export function MultiUploadSubTab({
       .catch(() => undefined);
   }, [api, loadConfig, loadHubShopNames]);
 
+  // Refresh shop list silently when profiles change or shops are discovered/deleted
+  useEffect(() => {
+    if (!profilesVersion) return;
+    void loadConfig(true);
+  }, [profilesVersion, loadConfig]);
+
+  useEffect(() => {
+    const offShops = api.events.onShopsChanged(() => {
+      void loadConfig(true);
+    });
+    return () => {
+      offShops();
+    };
+  }, [api, loadConfig]);
+
   // Reset trạng thái stopping khi luồng đã dừng hẳn
   useEffect(() => {
     if (!starting && !status.running) {
@@ -356,23 +377,26 @@ export function MultiUploadSubTab({
     };
   }, [api, loadConfig, starting, status.running]);
 
-  // Tải danh sách sheet khi đường dẫn file Excel nguồn thay đổi
+  // Tải danh sách sheet khi đường dẫn file Excel nguồn thay đổi hoặc khi bấm Đọc lại
   useEffect(() => {
-    const trimmed = workbookPath.trim();
+    const trimmed = sanitizeLocalFilePath(workbookPath);
     const reqId = ++sheetsReqRef.current;
+    const isManualReload = workbookReloadNonce !== lastWorkbookReloadNonceRef.current;
+    lastWorkbookReloadNonceRef.current = workbookReloadNonce;
     if (!trimmed) {
       setWorkbookSheets([]);
       setSheetsError(null);
       setLoadingSheets(false);
       return;
     }
+    let cancelled = false;
     setLoadingSheets(true);
     setSheetsError(null);
-    const timer = window.setTimeout(() => {
+    const run = () => {
       void api.productMan
         .listWorkbookSheets(trimmed)
         .then((list) => {
-          if (sheetsReqRef.current !== reqId) return;
+          if (cancelled || sheetsReqRef.current !== reqId) return;
           setWorkbookSheets(list);
           setSheetsError(null);
           if (list.length > 0) {
@@ -380,18 +404,54 @@ export function MultiUploadSubTab({
           }
         })
         .catch((err) => {
-          if (sheetsReqRef.current !== reqId) return;
+          if (cancelled || sheetsReqRef.current !== reqId) return;
           setWorkbookSheets([]);
           setSheetsError(err instanceof Error ? err.message : String(err));
         })
         .finally(() => {
-          if (sheetsReqRef.current === reqId) setLoadingSheets(false);
+          if (!cancelled && sheetsReqRef.current === reqId) setLoadingSheets(false);
         });
-    }, 250);
+    };
+    if (isManualReload) {
+      run();
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setTimeout(run, 250);
     return () => {
+      cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [api, workbookPath]);
+  }, [api, workbookPath, workbookReloadNonce]);
+
+  // Tự thử đọc lại khi chuyển tab quay lại Upload nhiều shop nếu lần trước lỗi hoặc chưa có sheet
+  useEffect(() => {
+    const wasActive = prevTabActiveRef.current;
+    const nowActive = Boolean(isTabActive);
+    prevTabActiveRef.current = nowActive;
+    if (
+      !wasActive &&
+      nowActive &&
+      !loadingSheets &&
+      (Boolean(sheetsError) || workbookSheets.length === 0) &&
+      Boolean(sanitizeLocalFilePath(workbookPath))
+    ) {
+      setWorkbookReloadNonce((n) => n + 1);
+    }
+  }, [isTabActive, loadingSheets, sheetsError, workbookSheets.length, workbookPath]);
+
+  // Tự thử đọc lại khi quay lại cửa sổ nếu lần trước lỗi đọc file Excel nguồn
+  useEffect(() => {
+    if (!sheetsError || !sanitizeLocalFilePath(workbookPath)) return;
+    const handleFocus = () => {
+      setWorkbookReloadNonce((n) => n + 1);
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [sheetsError, workbookPath]);
 
   const profileShops = useMemo(() => {
     if (!selectedProfile) return [];
@@ -405,13 +465,29 @@ export function MultiUploadSubTab({
       setCheckedShopIds(new Set());
       return;
     }
-    if (profileShops.length === 0) return;
-    if (lastAutoSelectedProfileIdRef.current === selectedProfile.id) return;
-    lastAutoSelectedProfileIdRef.current = selectedProfile.id;
-    setCheckedShopIds(
-      new Set(profileShops.filter((s) => !s.isExcelExported).map((s) => s.discoveredShopId))
-    );
-  }, [profileShops, selectedProfile]);
+    if (!shopsHydrated) {
+      setCheckedShopIds(new Set());
+      return;
+    }
+    if (lastAutoSelectedProfileIdRef.current !== selectedProfile.id) {
+      lastAutoSelectedProfileIdRef.current = selectedProfile.id;
+      setCheckedShopIds(
+        new Set(profileShops.filter((s) => !s.isExcelExported).map((s) => s.discoveredShopId))
+      );
+      return;
+    }
+    // Same profile: prune any deleted/removed shops
+    const validIds = new Set(profileShops.map((s) => s.discoveredShopId));
+    setCheckedShopIds((prev) => {
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [profileShops, selectedProfile, shopsHydrated]);
 
   const filteredShops = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -559,11 +635,15 @@ export function MultiUploadSubTab({
 
   const handlePickWorkbook = async () => {
     try {
-      const picked = await api.productMan.pickWorkbook(workbookPath || undefined);
+      const picked = await api.productMan.pickWorkbook(
+        sanitizeLocalFilePath(workbookPath) || undefined
+      );
       if (picked) {
-        setWorkbookPath(picked);
+        const cleanPicked = sanitizeLocalFilePath(picked);
+        setWorkbookPath(cleanPicked);
+        setWorkbookReloadNonce((n) => n + 1);
         onError(null);
-        await saveSettingsNow(buildSettingsSnapshot({ sharedWorkbookPath: picked }), {
+        await saveSettingsNow(buildSettingsSnapshot({ sharedWorkbookPath: cleanPicked }), {
           syncInputs: false
         });
       }
@@ -620,6 +700,7 @@ export function MultiUploadSubTab({
       const res = await api.productMan.importLegacyConfig();
       const bundle = await api.productMan.getExportConfig();
       setAllShops(bundle.shops);
+      setShopsHydrated(true);
       setLegacyAvailable(bundle.legacyConfigAvailable);
       setLegacyPath(bundle.legacyConfigPath);
       const merged = mergeImportedSettingsPreservingCurrent(bundle.settings, currentSnapshot);
@@ -629,6 +710,9 @@ export function MultiUploadSubTab({
         lastSavedSettingsRef.current = bundle.settings;
         applySettingsToLocalState(bundle.settings);
         onSettingsUpdated(bundle.settings);
+      }
+      if (sanitizeLocalFilePath(merged.sharedWorkbookPath)) {
+        setWorkbookReloadNonce((n) => n + 1);
       }
       setNotice({ level: 'ok', text: res.message });
       onError(null);
@@ -641,7 +725,8 @@ export function MultiUploadSubTab({
 
   const handleStartAutoUpload = async () => {
     if (!selectedProfile) return;
-    if (!workbookPath.trim()) {
+    const cleanWorkbookPath = sanitizeLocalFilePath(workbookPath);
+    if (!cleanWorkbookPath) {
       onError('Vui lòng chọn file Excel nguồn (.xlsx) trước khi chạy Auto Upload.');
       return;
     }
@@ -678,7 +763,7 @@ export function MultiUploadSubTab({
 
     const payload: PmAutoUploadRunInput = {
       profileId: selectedProfile.id,
-      workbookPath: workbookPath.trim(),
+      workbookPath: cleanWorkbookPath,
       sheetMode,
       sharedSheet: sharedSheet.trim(),
       fromRow: parsedFrom,
@@ -764,46 +849,23 @@ export function MultiUploadSubTab({
   if (!selectedProfile) {
     return (
       <section className="card empty-profile-card">
-        <div className="empty-profile-notice">Vui lòng chọn acc trước.</div>
-        <select
-          className="select"
-          aria-label="Chọn acc"
-          value=""
-          onChange={(e) => onSelectProfileId(e.target.value ? Number(e.target.value) : null)}
-        >
-          <option value="">
-            {profiles.length === 0 ? '(Chưa có hồ sơ)' : '-- Vui lòng chọn acc --'}
-          </option>
-          {profiles.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name} [{p.lane}] ({p.shopCount} shop)
-            </option>
-          ))}
-        </select>
+        <div className="empty-profile-notice">
+          Chọn một tài khoản ở cột bên trái để chạy Upload nhiều shop.
+        </div>
       </section>
     );
   }
 
   return (
     <div className="pm-export-grid">
-      {/* Compact header + acc switcher */}
+      {/* Compact header + active account */}
       <section className="card">
         <div className="card-title-row">
           <span className="card-title">Upload nhiều shop (Auto Upload M3)</span>
           <div className="row" style={{ alignItems: 'center' }}>
-            <select
-              className="select pm-profile-select"
-              aria-label="Đổi acc"
-              value={String(selectedProfile.id)}
-              disabled={isBusy}
-              onChange={(e) => onSelectProfileId(e.target.value ? Number(e.target.value) : null)}
-            >
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} [{p.lane}] ({p.shopCount} shop)
-                </option>
-              ))}
-            </select>
+            <span className="badge badge-lane" title={`Tài khoản đang xem: ${selectedProfile.name}`}>
+              {selectedProfile.name}
+            </span>
             <button
               type="button"
               className="btn btn-xs"
@@ -811,6 +873,7 @@ export function MultiUploadSubTab({
               onClick={() => {
                 void loadConfig(false);
                 void loadHubShopNames();
+                setWorkbookReloadNonce((n) => n + 1);
               }}
             >
               {loadingConfig ? 'Đang tải…' : 'Làm mới'}
@@ -902,7 +965,7 @@ export function MultiUploadSubTab({
       <section className="card">
         <div className="card-title-row">
           <span className="card-title">
-            1. Danh sách shop ({checkedShopIds.size}/{profileShops.length} đã tick)
+            1. Danh sách shop ({selectedTargets.length}/{profileShops.length} đã tick)
           </span>
         </div>
 
@@ -1090,6 +1153,14 @@ export function MultiUploadSubTab({
               onClick={() => void handlePickWorkbook()}
             >
               Chọn…
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={isBusy || loadingSheets || !sanitizeLocalFilePath(workbookPath)}
+              onClick={() => setWorkbookReloadNonce((n) => n + 1)}
+            >
+              {loadingSheets ? 'Đang đọc…' : 'Đọc lại'}
             </button>
           </div>
           {loadingSheets && <span className="muted">Đang đọc danh sách sheet…</span>}
@@ -1382,11 +1453,10 @@ export function MultiUploadSubTab({
 
       {/* 4. Action footer & live status */}
       <section className="card">
-        <div className="row" style={{ alignItems: 'center' }}>
+        <div className="row-wrap" style={{ alignItems: 'center' }}>
           <button
             type="button"
             className="btn btn-primary"
-            style={{ flex: 1 }}
             disabled={
               isBusy ||
               selectedTargets.length === 0 ||

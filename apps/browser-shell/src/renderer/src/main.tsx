@@ -1,6 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { BrowserWindowApp } from './BrowserWindowApp';
 import { applyUiThemeToDocument, readStoredUiTheme } from './theme';
 import './styles.css';
 
@@ -17,8 +18,11 @@ if (!container) {
   throw new Error('Root container not found');
 }
 
+const isBrowserWindow =
+  new URLSearchParams(window.location.search).get('window') === 'browser';
+
 createRoot(container).render(
   <React.StrictMode>
-    <App />
+    {isBrowserWindow ? <BrowserWindowApp /> : <App />}
   </React.StrictMode>
 );

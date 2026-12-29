@@ -41,6 +41,19 @@ public static class OrdersPrepareRules
 {
     public const int TranDonMoiLuotShop = 50;
     public const int TranTaiLaiPhieuMoiShop = 20;
+    public const string DefaultPickupProvince = "Thanh Hóa";
+    public static readonly string[] AllowedPickupProvinces = ["Thanh Hóa", "Hà Nội", "TP Hồ Chí Minh"];
+
+    public static bool IsAllowedPickupProvince(string? province)
+    {
+        if (string.IsNullOrWhiteSpace(province))
+        {
+            return false;
+        }
+
+        var trimmed = province.Trim();
+        return AllowedPickupProvinces.Contains(trimmed, StringComparer.Ordinal);
+    }
 
     /// <summary>
     /// Captcha takes highest priority so a captcha failure is never misreported as a pickup-address failure.

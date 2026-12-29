@@ -1170,6 +1170,27 @@ public sealed class HubSyncClient : IDisposable
         return true;
     }
 
+    public async Task<bool> ReportOrdersAppAlertAsync(
+        string? baseUrl,
+        string? apiToken,
+        OrdersAppAlertRequest payload,
+        string? machineCode = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        var normalizedBaseUrl = RequireBaseUrl(baseUrl);
+        using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(15));
+        using var httpReq = CreateJsonRequest(
+            HttpMethod.Post,
+            normalizedBaseUrl + HubRoutes.OrdersAppAlert,
+            apiToken,
+            machineCode,
+            payload);
+        using var resp = await _http.SendAsync(httpReq, timeoutCts.Token).ConfigureAwait(false);
+        await EnsureSuccessOrThrowAsync(resp, "Report orders app alert", timeoutCts.Token).ConfigureAwait(false);
+        return true;
+    }
+
     public async Task<OrdersSlipPushResult> UploadOrderSlipsAsync(
         string? baseUrl,
         string? apiToken,
@@ -1356,75 +1377,6 @@ public sealed class HubSyncClient : IDisposable
         return JsonSerializer.Deserialize<List<OrdersPickupAlertItem>>(bodyText, SidecarJson.HubJsonOptions) ?? [];
     }
 
-    public async Task<AccountReserveResponse> ReserveAccountsAsync(
-        string? baseUrl,
-        string? apiToken,
-        AccountReserveRequest req,
-        string? machineCode = null,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(req);
-        var normalizedBaseUrl = RequireBaseUrl(baseUrl);
-        using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(15));
-        using var httpReq = CreateJsonRequest(
-            HttpMethod.Post,
-            normalizedBaseUrl + HubRoutes.AccountsReserve,
-            apiToken,
-            machineCode,
-            req);
-        using var resp = await _http.SendAsync(httpReq, timeoutCts.Token).ConfigureAwait(false);
-        await EnsureSuccessOrThrowAsync(resp, "Reserve accounts", timeoutCts.Token).ConfigureAwait(false);
-
-        var bodyText = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(bodyText))
-        {
-            return new AccountReserveResponse([], []);
-        }
-
-        return JsonSerializer.Deserialize<AccountReserveResponse>(bodyText, SidecarJson.HubJsonOptions)
-            ?? new AccountReserveResponse([], []);
-    }
-
-    public async Task HeartbeatAccountsAsync(
-        string? baseUrl,
-        string? apiToken,
-        AccountReleaseRequest req,
-        string? machineCode = null,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(req);
-        var normalizedBaseUrl = RequireBaseUrl(baseUrl);
-        using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(15));
-        using var httpReq = CreateJsonRequest(
-            HttpMethod.Post,
-            normalizedBaseUrl + HubRoutes.AccountsHeartbeat,
-            apiToken,
-            machineCode,
-            req);
-        using var resp = await _http.SendAsync(httpReq, timeoutCts.Token).ConfigureAwait(false);
-        await EnsureSuccessOrThrowAsync(resp, "Heartbeat accounts", timeoutCts.Token).ConfigureAwait(false);
-    }
-
-    public async Task ReleaseAccountsAsync(
-        string? baseUrl,
-        string? apiToken,
-        AccountReleaseRequest req,
-        string? machineCode = null,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(req);
-        var normalizedBaseUrl = RequireBaseUrl(baseUrl);
-        using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(15));
-        using var httpReq = CreateJsonRequest(
-            HttpMethod.Post,
-            normalizedBaseUrl + HubRoutes.AccountsRelease,
-            apiToken,
-            machineCode,
-            req);
-        using var resp = await _http.SendAsync(httpReq, timeoutCts.Token).ConfigureAwait(false);
-        await EnsureSuccessOrThrowAsync(resp, "Release accounts", timeoutCts.Token).ConfigureAwait(false);
-    }
-
     public async Task<SharedOrderStatisticsDto?> GetOrderStatisticsAsync(
         string? baseUrl,
         string? apiToken,
@@ -1530,6 +1482,47 @@ public sealed class HubSyncClient : IDisposable
             }
 
             return JsonSerializer.Deserialize<List<OrdersDirectoryAccountDto>>(bodyText, SidecarJson.HubJsonOptions);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<List<HubPrepareStatItem>?> GetPrepareStatsAsync(
+        string? baseUrl,
+        string? apiToken,
+        string dayKey,
+        string? machineCode = null,
+        CancellationToken ct = default)
+    {
+        if (!TryNormalizeBaseUrl(baseUrl, out var normalizedBaseUrl, out _))
+        {
+            return null;
+        }
+
+        using var timeoutCts = CreateTimeoutCts(ct, TimeSpan.FromSeconds(15));
+        try
+        {
+            var url = $"{normalizedBaseUrl}{HubRoutes.PrepareStats}?day={Uri.EscapeDataString(dayKey ?? string.Empty)}";
+            using var httpReq = CreateRequest(HttpMethod.Get, url, apiToken, machineCode);
+            using var resp = await _http.SendAsync(httpReq, timeoutCts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var bodyText = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(bodyText))
+            {
+                return null;
+            }
+
+            return JsonSerializer.Deserialize<List<HubPrepareStatItem>>(bodyText, SidecarJson.HubJsonOptions);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

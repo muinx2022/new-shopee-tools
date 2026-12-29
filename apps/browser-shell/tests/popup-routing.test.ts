@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decidePopupAction } from '../src/main/popup-policy';
+import { decidePopupAction, isBackgroundDownloadPopupUrl } from '../src/main/popup-policy';
 
 describe('decidePopupAction', () => {
   it('allows http/https URLs to be adopted as native WebContentsView tabs', () => {
@@ -41,5 +41,29 @@ describe('decidePopupAction', () => {
       mode: 'deny',
       response: { action: 'deny' }
     });
+  });
+});
+
+describe('isBackgroundDownloadPopupUrl', () => {
+  it('recognizes Shopee download_template popup URLs', () => {
+    expect(
+      isBackgroundDownloadPopupUrl(
+        'https://banhang.shopee.vn/api/tool/mass_product/download_template/?category_id=100017'
+      )
+    ).toBe(true);
+    expect(isBackgroundDownloadPopupUrl('https://banhang.shopee.vn/download-template/')).toBe(true);
+    expect(isBackgroundDownloadPopupUrl('https://banhang.shopee.vn/download_template')).toBe(true);
+  });
+
+  it('rejects non-download pages, blank, empty, and non-http schemes', () => {
+    expect(isBackgroundDownloadPopupUrl('https://banhang.shopee.vn/portal/shop')).toBe(false);
+    expect(isBackgroundDownloadPopupUrl('https://subaccount.shopee.com/login')).toBe(false);
+    expect(isBackgroundDownloadPopupUrl('about:blank')).toBe(false);
+    expect(isBackgroundDownloadPopupUrl('')).toBe(false);
+    expect(
+      isBackgroundDownloadPopupUrl(
+        'javascript:https://banhang.shopee.vn/api/tool/mass_product/download_template/'
+      )
+    ).toBe(false);
   });
 });

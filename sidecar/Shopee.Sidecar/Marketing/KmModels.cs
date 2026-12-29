@@ -49,7 +49,6 @@ public sealed record KmConfig(
     public const int MacDinhFlashCheDo = FlashCheDoDoanhSo;
 
     public DateTime? CfgUpdatedAt { get; init; }
-    public string OwnerMachine { get; init; } = string.Empty;
 
     public bool ComboBat { get; init; }
     public string ComboGioBatDau { get; init; } = MacDinhComboGioBatDau;
@@ -94,9 +93,9 @@ public sealed record KmConfig(
         => cheDo == FlashCheDoSku ? FlashCheDoSku : FlashCheDoDoanhSo;
 
     /// <summary>
-    /// Compares only user-intent config fields and <see cref="OwnerMachine"/>.
+    /// Compares only user-intent config fields.
     /// Deliberately ignores <see cref="CfgUpdatedAt"/>, the 6 run timestamps, UI selection flags,
-    /// and daily attempt counters so opening/closing unchanged settings never bumps timestamps or steals ownership.
+    /// and daily attempt counters so opening/closing unchanged settings never bumps timestamps.
     /// </summary>
     public static bool CungCauHinh(KmConfig a, KmConfig b)
         => a.TuDong == b.TuDong
@@ -104,7 +103,6 @@ public sealed record KmConfig(
            && a.PhanTram == b.PhanTram
            && string.Equals(a.GioBatDau ?? string.Empty, b.GioBatDau ?? string.Empty, StringComparison.Ordinal)
            && string.Equals(a.GioKetThuc ?? string.Empty, b.GioKetThuc ?? string.Empty, StringComparison.Ordinal)
-           && string.Equals(a.OwnerMachine ?? string.Empty, b.OwnerMachine ?? string.Empty, StringComparison.Ordinal)
            && a.ComboBat == b.ComboBat
            && string.Equals(a.ComboGioBatDau ?? string.Empty, b.ComboGioBatDau ?? string.Empty, StringComparison.Ordinal)
            && string.Equals(a.ComboGioKetThuc ?? string.Empty, b.ComboGioKetThuc ?? string.Empty, StringComparison.Ordinal)
@@ -290,8 +288,6 @@ public sealed record MktSaveConfigRequest(
     bool? ChonKm = null,
     bool? ChonCombo = null,
     bool? ChonFlash = null,
-    bool? ClaimOwner = null,
-    bool? KeepOwnerMachine = null,
     DateTime? NowLocal = null);
 
 public sealed record MktSaveConfigResponseDto(
@@ -397,4 +393,5 @@ public sealed record MktSyncHubProfilesResponseDto(
     int Merged,
     int Pushed,
     string? Error,
-    List<string> Warnings);
+    List<string> Warnings,
+    int Created = 0);

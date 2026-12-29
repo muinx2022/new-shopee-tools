@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Shopee.Core.MassUpload.Export;
@@ -36,7 +37,7 @@ public static partial class BulkExportSheetMatcher
     public static string Normalize(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return "";
-        return MultiSpace().Replace(value.Trim(), " ");
+        return MultiSpace().Replace(value.Normalize(NormalizationForm.FormC).Trim(), " ");
     }
 
     [GeneratedRegex(@"\s+")]

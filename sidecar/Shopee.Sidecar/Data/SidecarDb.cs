@@ -22,6 +22,7 @@ public sealed partial class SidecarDb
 {
     public const int DefaultSampleItemLimit = 50;
     public const string DefaultAutoUploadCategory = "Thời Trang Nữ";
+    public const string SettingKeySchemaUnifiedAccountsV1 = "schema.unifiedAccountsV1";
 
     private static readonly HashSet<string> ValidLanes = new(StringComparer.Ordinal)
     {
@@ -75,7 +76,11 @@ public sealed partial class SidecarDb
                 p.notes,
                 p.created_at,
                 p.updated_at,
-                COUNT(s.id) AS shop_count
+                COUNT(s.id) AS shop_count,
+                p.shopee_password,
+                p.phone,
+                p.verify_email,
+                p.verify_email_password
             FROM browser_profiles p
             LEFT JOIN discovered_shops s ON s.profile_id = p.id
             GROUP BY p.id
@@ -102,12 +107,6 @@ public sealed partial class SidecarDb
             throw new SidecarValidationException("Profile name is required.");
         }
 
-        var lane = (input.Lane ?? string.Empty).Trim().ToLowerInvariant();
-        if (!ValidLanes.Contains(lane))
-        {
-            throw new SidecarValidationException("Invalid lane. Allowed values: xem, orders, marketing, harvest.");
-        }
-
         var loginType = (input.LoginType ?? string.Empty).Trim().ToLowerInvariant();
         if (!ValidLoginTypes.Contains(loginType))
         {
@@ -120,11 +119,72 @@ public sealed partial class SidecarDb
         var now = UtcNowIso();
 
         using var conn = OpenConnection();
+        string lane;
+        string? existingPassword = null;
+        string? existingPhone = null;
+        string? existingVerifyEmail = null;
+        string? existingVerifyEmailPassword = null;
+
+        if (input.Id is > 0)
+        {
+            using var existingCmd = conn.CreateCommand();
+            existingCmd.CommandText = """
+                SELECT lane, shopee_password, phone, verify_email, verify_email_password
+                FROM browser_profiles
+                WHERE id = @id
+                LIMIT 1;
+                """;
+            existingCmd.Parameters.AddWithValue("@id", input.Id.Value);
+            using var reader = existingCmd.ExecuteReader();
+            if (!reader.Read())
+            {
+                throw new SidecarValidationException($"Profile id {input.Id.Value} was not found.");
+            }
+
+            var existingLane = reader.IsDBNull(0) ? "xem" : reader.GetString(0);
+            existingPassword = reader.IsDBNull(1) ? null : reader.GetString(1);
+            existingPhone = reader.IsDBNull(2) ? null : reader.GetString(2);
+            existingVerifyEmail = reader.IsDBNull(3) ? null : reader.GetString(3);
+            existingVerifyEmailPassword = reader.IsDBNull(4) ? null : reader.GetString(4);
+
+            if (input.Lane is null)
+            {
+                lane = existingLane;
+            }
+            else
+            {
+                lane = input.Lane.Trim().ToLowerInvariant();
+                if (!ValidLanes.Contains(lane))
+                {
+                    throw new SidecarValidationException("Invalid lane. Allowed values: xem, orders, marketing, harvest.");
+                }
+            }
+        }
+        else if (input.Lane is null)
+        {
+            lane = "xem";
+        }
+        else
+        {
+            lane = input.Lane.Trim().ToLowerInvariant();
+            if (!ValidLanes.Contains(lane))
+            {
+                throw new SidecarValidationException("Invalid lane. Allowed values: xem, orders, marketing, harvest.");
+            }
+        }
+
         long id;
 
         if (input.Id is > 0)
         {
             id = input.Id.Value;
+            var nextPassword = input.Password is null ? existingPassword : NullIfEmpty(input.Password);
+            var nextPhone = input.Phone is null ? existingPhone : NullIfEmpty(input.Phone);
+            var nextVerifyEmail = input.VerifyEmail is null ? existingVerifyEmail : NullIfEmpty(input.VerifyEmail);
+            var nextVerifyEmailPassword = input.VerifyEmailPassword is null
+                ? existingVerifyEmailPassword
+                : NullIfEmpty(input.VerifyEmailPassword);
+
             using var updateCmd = conn.CreateCommand();
             updateCmd.CommandText = """
                 UPDATE browser_profiles
@@ -134,6 +194,10 @@ public sealed partial class SidecarDb
                     subaccount_user = @subaccountUser,
                     proxy_url = @proxyUrl,
                     notes = @notes,
+                    shopee_password = @shopeePassword,
+                    phone = @phone,
+                    verify_email = @verifyEmail,
+                    verify_email_password = @verifyEmailPassword,
                     updated_at = @now
                 WHERE id = @id;
                 """;
@@ -144,6 +208,10 @@ public sealed partial class SidecarDb
             updateCmd.Parameters.AddWithValue("@subaccountUser", DbValue(subaccountUser));
             updateCmd.Parameters.AddWithValue("@proxyUrl", DbValue(proxyUrl));
             updateCmd.Parameters.AddWithValue("@notes", DbValue(notes));
+            updateCmd.Parameters.AddWithValue("@shopeePassword", DbValue(nextPassword));
+            updateCmd.Parameters.AddWithValue("@phone", DbValue(nextPhone));
+            updateCmd.Parameters.AddWithValue("@verifyEmail", DbValue(nextVerifyEmail));
+            updateCmd.Parameters.AddWithValue("@verifyEmailPassword", DbValue(nextVerifyEmailPassword));
             updateCmd.Parameters.AddWithValue("@now", now);
 
             if (updateCmd.ExecuteNonQuery() == 0)
@@ -156,10 +224,14 @@ public sealed partial class SidecarDb
             using var insertCmd = conn.CreateCommand();
             insertCmd.CommandText = """
                 INSERT INTO browser_profiles (
-                    name, lane, login_type, subaccount_user, proxy_url, notes, created_at, updated_at
+                    name, lane, login_type, subaccount_user, proxy_url, notes,
+                    shopee_password, phone, verify_email, verify_email_password,
+                    created_at, updated_at
                 )
                 VALUES (
-                    @name, @lane, @loginType, @subaccountUser, @proxyUrl, @notes, @now, @now
+                    @name, @lane, @loginType, @subaccountUser, @proxyUrl, @notes,
+                    @shopeePassword, @phone, @verifyEmail, @verifyEmailPassword,
+                    @now, @now
                 );
                 SELECT last_insert_rowid();
                 """;
@@ -169,9 +241,20 @@ public sealed partial class SidecarDb
             insertCmd.Parameters.AddWithValue("@subaccountUser", DbValue(subaccountUser));
             insertCmd.Parameters.AddWithValue("@proxyUrl", DbValue(proxyUrl));
             insertCmd.Parameters.AddWithValue("@notes", DbValue(notes));
+            insertCmd.Parameters.AddWithValue("@shopeePassword", DbValue(NullIfEmpty(input.Password)));
+            insertCmd.Parameters.AddWithValue("@phone", DbValue(NullIfEmpty(input.Phone)));
+            insertCmd.Parameters.AddWithValue("@verifyEmail", DbValue(NullIfEmpty(input.VerifyEmail)));
+            insertCmd.Parameters.AddWithValue("@verifyEmailPassword", DbValue(NullIfEmpty(input.VerifyEmailPassword)));
             insertCmd.Parameters.AddWithValue("@now", now);
 
             id = Convert.ToInt64(insertCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
+
+        using (var initMktCmd = conn.CreateCommand())
+        {
+            initMktCmd.CommandText = "INSERT OR IGNORE INTO marketing_configs (profile_id) VALUES (@id);";
+            initMktCmd.Parameters.AddWithValue("@id", id);
+            initMktCmd.ExecuteNonQuery();
         }
 
         return GetProfileById(conn, id);
@@ -189,6 +272,140 @@ public sealed partial class SidecarDb
         cmd.CommandText = "DELETE FROM browser_profiles WHERE id = @id;";
         cmd.Parameters.AddWithValue("@id", id);
         return cmd.ExecuteNonQuery() > 0;
+    }
+
+    public DiscoveredShopDto AddManualShop(AddManualShopInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        if (input.ProfileId <= 0)
+        {
+            throw new SidecarValidationException("profileId must be greater than 0.");
+        }
+
+        var shopLogin = (input.ShopLogin ?? string.Empty).Trim();
+        if (shopLogin.Length == 0)
+        {
+            throw new SidecarValidationException("shopLogin is required.");
+        }
+
+        if (input.ShopId is <= 0)
+        {
+            throw new SidecarValidationException("shopId must be greater than 0 when specified.");
+        }
+
+        var rowKey = shopLogin;
+        if (TryParseNumericRowKey(rowKey, out var numericRowKey)
+            && input.ShopId is > 0
+            && input.ShopId.Value != numericRowKey)
+        {
+            throw new SidecarValidationException(
+                $"shopId {input.ShopId.Value} does not match numeric rowKey '{rowKey}'.");
+        }
+
+        var shopName = NullIfEmpty(input.ShopName);
+        var now = UtcNowIso();
+
+        using var conn = OpenConnection();
+        EnsureProfileExists(conn, input.ProfileId);
+
+        using var tx = conn.BeginTransaction();
+        if (input.ShopId is > 0)
+        {
+            ValidateRowKeyAndShopIdOwnership(conn, tx, input.ProfileId, rowKey, input.ShopId.Value);
+        }
+
+        using (var upsertCmd = conn.CreateCommand())
+        {
+            upsertCmd.Transaction = tx;
+            upsertCmd.CommandText = """
+                INSERT INTO discovered_shops (profile_id, row_key, shop_id, shop_name, shop_login, last_seen_at)
+                VALUES (@profileId, @rowKey, @shopId, @shopName, @shopLogin, @now)
+                ON CONFLICT(profile_id, row_key) DO UPDATE SET
+                    shop_id = COALESCE(excluded.shop_id, discovered_shops.shop_id),
+                    shop_name = COALESCE(excluded.shop_name, discovered_shops.shop_name),
+                    shop_login = COALESCE(excluded.shop_login, discovered_shops.shop_login),
+                    last_seen_at = excluded.last_seen_at;
+                """;
+            upsertCmd.Parameters.AddWithValue("@profileId", input.ProfileId);
+            upsertCmd.Parameters.AddWithValue("@rowKey", rowKey);
+            upsertCmd.Parameters.AddWithValue("@shopId", input.ShopId.HasValue ? input.ShopId.Value : DBNull.Value);
+            upsertCmd.Parameters.AddWithValue("@shopName", DbValue(shopName));
+            upsertCmd.Parameters.AddWithValue("@shopLogin", shopLogin);
+            upsertCmd.Parameters.AddWithValue("@now", now);
+            upsertCmd.ExecuteNonQuery();
+        }
+
+        DiscoveredShopDto result;
+        using (var readCmd = conn.CreateCommand())
+        {
+            readCmd.Transaction = tx;
+            readCmd.CommandText = """
+                SELECT id, profile_id, row_key, shop_id, shop_name, shop_login,
+                       last_seen_at, last_sync_at, live_count, draft_count, violation_count, reviewing_count
+                FROM discovered_shops
+                WHERE profile_id = @profileId AND row_key = @rowKey
+                LIMIT 1;
+                """;
+            readCmd.Parameters.AddWithValue("@profileId", input.ProfileId);
+            readCmd.Parameters.AddWithValue("@rowKey", rowKey);
+            using var reader = readCmd.ExecuteReader();
+            if (!reader.Read())
+            {
+                throw new InvalidOperationException($"Failed to reload manually added shop '{rowKey}'.");
+            }
+
+            result = new DiscoveredShopDto(
+                Id: reader.GetInt64(0),
+                ProfileId: reader.GetInt64(1),
+                RowKey: reader.GetString(2),
+                ShopId: reader.IsDBNull(3) ? null : reader.GetInt64(3),
+                ShopName: reader.IsDBNull(4) ? null : reader.GetString(4),
+                ShopLogin: reader.IsDBNull(5) ? null : reader.GetString(5),
+                LastSeenAt: reader.GetString(6),
+                LastSyncAt: reader.IsDBNull(7) ? null : reader.GetString(7),
+                LiveCount: reader.GetInt32(8),
+                DraftCount: reader.GetInt32(9),
+                ViolationCount: reader.GetInt32(10),
+                ReviewingCount: reader.GetInt32(11));
+        }
+
+        tx.Commit();
+        return result;
+    }
+
+    public bool DeleteShop(long profileId, long discoveredShopId)
+    {
+        if (profileId <= 0)
+        {
+            throw new SidecarValidationException("profileId must be greater than 0.");
+        }
+
+        if (discoveredShopId <= 0)
+        {
+            throw new SidecarValidationException("discoveredShopId must be greater than 0.");
+        }
+
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM discovered_shops WHERE id = @id AND profile_id = @profileId;";
+        cmd.Parameters.AddWithValue("@id", discoveredShopId);
+        cmd.Parameters.AddWithValue("@profileId", profileId);
+        return cmd.ExecuteNonQuery() > 0;
+    }
+
+    public int ForgetPinnedShops(long profileId)
+    {
+        if (profileId <= 0)
+        {
+            throw new SidecarValidationException("profileId must be greater than 0.");
+        }
+
+        using var conn = OpenConnection();
+        EnsureProfileExists(conn, profileId);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM discovered_shops WHERE profile_id = @profileId;";
+        cmd.Parameters.AddWithValue("@profileId", profileId);
+        return cmd.ExecuteNonQuery();
     }
 
     public List<DiscoveredShopDto> ListShops(long? profileId = null)
@@ -1503,10 +1720,451 @@ public sealed partial class SidecarDb
         EnsurePmExportSettingsColumn(conn, "local_video_directory", "TEXT NOT NULL DEFAULT ''");
         EnsurePmExportSettingsColumn(conn, "video_source_path", "TEXT NOT NULL DEFAULT ''");
         EnsurePmExportSettingsColumn(conn, "video_source_sheet", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumnExists(conn, "browser_profiles", "shopee_password", "TEXT NULL");
+        EnsureColumnExists(conn, "browser_profiles", "phone", "TEXT NULL");
+        EnsureColumnExists(conn, "browser_profiles", "verify_email", "TEXT NULL");
+        EnsureColumnExists(conn, "browser_profiles", "verify_email_password", "TEXT NULL");
         RepairMismatchedNumericShopRows(conn);
         InitializeOrdersSchema(conn);
         InitMarketingSchema(conn);
         InitHarvestSchema(conn);
+        MigrateUnifiedAccountsV1(conn);
+    }
+
+    private sealed record ProfileMigrationRow(
+        long Id,
+        string Name,
+        string Lane,
+        string LoginType,
+        string? SubaccountUser,
+        string? ProxyUrl,
+        string? Notes,
+        string? ShopeePassword,
+        string? Phone,
+        string? VerifyEmail,
+        string? VerifyEmailPassword,
+        string CreatedAt,
+        string UpdatedAt);
+
+    private sealed record ShopMigrationRow(
+        long Id,
+        string RowKey,
+        long? ShopId,
+        string? ShopName,
+        string? ShopLogin,
+        string? LastSyncAt,
+        int LiveCount,
+        int DraftCount,
+        int ViolationCount,
+        int ReviewingCount);
+
+    private static void MigrateUnifiedAccountsV1(SqliteConnection conn)
+    {
+        if (string.Equals(GetAppSettingCore(conn, null, SettingKeySchemaUnifiedAccountsV1), "1", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var now = UtcNowIso();
+        using var tx = conn.BeginTransaction();
+
+        // 1. Backfill subaccount_user when name is a subaccount login like "owner:staff" with no whitespace.
+        var toBackfill = new List<(long Id, string SubaccountUser)>();
+        using (var selCmd = conn.CreateCommand())
+        {
+            selCmd.Transaction = tx;
+            selCmd.CommandText = """
+                SELECT id, name
+                FROM browser_profiles
+                WHERE LOWER(TRIM(login_type)) = 'subaccount'
+                  AND (subaccount_user IS NULL OR TRIM(subaccount_user) = '');
+                """;
+            using var reader = selCmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var id = reader.GetInt64(0);
+                var trimmed = (reader.IsDBNull(1) ? string.Empty : reader.GetString(1)).Trim();
+                var colonIdx = trimmed.IndexOf(':');
+                if (colonIdx > 0 && colonIdx < trimmed.Length - 1 && !trimmed.Any(char.IsWhiteSpace))
+                {
+                    toBackfill.Add((id, trimmed));
+                }
+            }
+        }
+
+        foreach (var (id, subUser) in toBackfill)
+        {
+            using var updCmd = conn.CreateCommand();
+            updCmd.Transaction = tx;
+            updCmd.CommandText = "UPDATE browser_profiles SET subaccount_user = @sub WHERE id = @id;";
+            updCmd.Parameters.AddWithValue("@sub", subUser);
+            updCmd.Parameters.AddWithValue("@id", id);
+            updCmd.ExecuteNonQuery();
+        }
+
+        // 2. Load all browser_profiles ordered by id ASC.
+        var allProfiles = new List<ProfileMigrationRow>();
+        using (var readAllCmd = conn.CreateCommand())
+        {
+            readAllCmd.Transaction = tx;
+            readAllCmd.CommandText = """
+                SELECT id, name, lane, login_type, subaccount_user, proxy_url, notes,
+                       shopee_password, phone, verify_email, verify_email_password,
+                       created_at, updated_at
+                FROM browser_profiles
+                ORDER BY id ASC;
+                """;
+            using var reader = readAllCmd.ExecuteReader();
+            while (reader.Read())
+            {
+                allProfiles.Add(new ProfileMigrationRow(
+                    Id: reader.GetInt64(0),
+                    Name: reader.GetString(1),
+                    Lane: reader.GetString(2),
+                    LoginType: reader.GetString(3),
+                    SubaccountUser: reader.IsDBNull(4) ? null : reader.GetString(4),
+                    ProxyUrl: reader.IsDBNull(5) ? null : reader.GetString(5),
+                    Notes: reader.IsDBNull(6) ? null : reader.GetString(6),
+                    ShopeePassword: reader.IsDBNull(7) ? null : reader.GetString(7),
+                    Phone: reader.IsDBNull(8) ? null : reader.GetString(8),
+                    VerifyEmail: reader.IsDBNull(9) ? null : reader.GetString(9),
+                    VerifyEmailPassword: reader.IsDBNull(10) ? null : reader.GetString(10),
+                    CreatedAt: reader.GetString(11),
+                    UpdatedAt: reader.GetString(12)));
+            }
+        }
+
+        // 3. Group by canonical identity.
+        var groups = allProfiles.GroupBy(p =>
+            !string.IsNullOrWhiteSpace(p.SubaccountUser)
+                ? "sub:" + p.SubaccountUser.Trim().ToLowerInvariant()
+                : "name:" + p.LoginType.Trim().ToLowerInvariant() + "|" + p.Name.Trim().ToLowerInvariant(),
+            StringComparer.Ordinal);
+
+        // 4. Deduplicate groups with > 1 profile.
+        var idRemap = new Dictionary<long, long>();
+        foreach (var group in groups)
+        {
+            var members = group.ToList();
+            if (members.Count <= 1)
+            {
+                continue;
+            }
+
+            var keeper = members
+                .OrderBy(p => (p.Lane ?? string.Empty).Trim().ToLowerInvariant() switch
+                {
+                    "xem" => 0,
+                    "orders" => 1,
+                    "marketing" => 2,
+                    _ => 3,
+                })
+                .ThenBy(p => p.Id)
+                .First();
+            var dups = members.Where(p => p.Id != keeper.Id).OrderBy(p => p.Id).ToList();
+            var mergeOrder = new List<ProfileMigrationRow>(members.Count) { keeper };
+            mergeOrder.AddRange(dups);
+
+            var mergedSub = mergeOrder.Select(p => NullIfEmpty(p.SubaccountUser)).FirstOrDefault(v => v is not null);
+            var mergedProxy = mergeOrder.Select(p => NullIfEmpty(p.ProxyUrl)).FirstOrDefault(v => v is not null);
+            var mergedNotes = mergeOrder.Select(p => NullIfEmpty(p.Notes)).FirstOrDefault(v => v is not null);
+            var mergedPassword = mergeOrder.Select(p => NullIfEmpty(p.ShopeePassword)).FirstOrDefault(v => v is not null);
+            var mergedPhone = mergeOrder.Select(p => NullIfEmpty(p.Phone)).FirstOrDefault(v => v is not null);
+            var mergedVerifyEmail = mergeOrder.Select(p => NullIfEmpty(p.VerifyEmail)).FirstOrDefault(v => v is not null);
+            var mergedVerifyEmailPassword = mergeOrder.Select(p => NullIfEmpty(p.VerifyEmailPassword)).FirstOrDefault(v => v is not null);
+
+            using (var updKeeperCmd = conn.CreateCommand())
+            {
+                updKeeperCmd.Transaction = tx;
+                updKeeperCmd.CommandText = """
+                    UPDATE browser_profiles
+                    SET lane = 'xem',
+                        subaccount_user = @sub,
+                        proxy_url = @proxy,
+                        notes = @notes,
+                        shopee_password = @shopeePassword,
+                        phone = @phone,
+                        verify_email = @verifyEmail,
+                        verify_email_password = @verifyEmailPassword
+                    WHERE id = @keeperId;
+                    """;
+                updKeeperCmd.Parameters.AddWithValue("@sub", DbValue(mergedSub));
+                updKeeperCmd.Parameters.AddWithValue("@proxy", DbValue(mergedProxy));
+                updKeeperCmd.Parameters.AddWithValue("@notes", DbValue(mergedNotes));
+                updKeeperCmd.Parameters.AddWithValue("@shopeePassword", DbValue(mergedPassword));
+                updKeeperCmd.Parameters.AddWithValue("@phone", DbValue(mergedPhone));
+                updKeeperCmd.Parameters.AddWithValue("@verifyEmail", DbValue(mergedVerifyEmail));
+                updKeeperCmd.Parameters.AddWithValue("@verifyEmailPassword", DbValue(mergedVerifyEmailPassword));
+                updKeeperCmd.Parameters.AddWithValue("@keeperId", keeper.Id);
+                updKeeperCmd.ExecuteNonQuery();
+            }
+
+            var keeperShops = LoadShopsForMigration(conn, tx, keeper.Id)
+                .ToDictionary(s => s.RowKey, StringComparer.Ordinal);
+
+            foreach (var dup in dups)
+            {
+                idRemap[dup.Id] = keeper.Id;
+
+                // discovered_shops & pm_shop_export_configs
+                var dupShops = LoadShopsForMigration(conn, tx, dup.Id);
+                foreach (var dupShop in dupShops)
+                {
+                    if (keeperShops.TryGetValue(dupShop.RowKey, out var keeperShop))
+                    {
+                        using (var mergeShopCmd = conn.CreateCommand())
+                        {
+                            mergeShopCmd.Transaction = tx;
+                            mergeShopCmd.CommandText = """
+                                UPDATE discovered_shops
+                                SET shop_id = COALESCE(shop_id, @dupShopId),
+                                    shop_name = COALESCE(NULLIF(shop_name, ''), @dupShopName),
+                                    shop_login = COALESCE(NULLIF(shop_login, ''), @dupShopLogin),
+                                    last_sync_at = COALESCE(last_sync_at, @dupLastSyncAt),
+                                    live_count = MAX(live_count, @dupLive),
+                                    draft_count = MAX(draft_count, @dupDraft),
+                                    violation_count = MAX(violation_count, @dupViolation),
+                                    reviewing_count = MAX(reviewing_count, @dupReviewing)
+                                WHERE id = @keeperShopRowId;
+                                """;
+                            mergeShopCmd.Parameters.AddWithValue("@dupShopId", dupShop.ShopId.HasValue ? dupShop.ShopId.Value : DBNull.Value);
+                            mergeShopCmd.Parameters.AddWithValue("@dupShopName", DbValue(dupShop.ShopName));
+                            mergeShopCmd.Parameters.AddWithValue("@dupShopLogin", DbValue(dupShop.ShopLogin));
+                            mergeShopCmd.Parameters.AddWithValue("@dupLastSyncAt", DbValue(dupShop.LastSyncAt));
+                            mergeShopCmd.Parameters.AddWithValue("@dupLive", dupShop.LiveCount);
+                            mergeShopCmd.Parameters.AddWithValue("@dupDraft", dupShop.DraftCount);
+                            mergeShopCmd.Parameters.AddWithValue("@dupViolation", dupShop.ViolationCount);
+                            mergeShopCmd.Parameters.AddWithValue("@dupReviewing", dupShop.ReviewingCount);
+                            mergeShopCmd.Parameters.AddWithValue("@keeperShopRowId", keeperShop.Id);
+                            mergeShopCmd.ExecuteNonQuery();
+                        }
+
+                        if (!HasShopExportConfig(conn, tx, keeperShop.Id) && HasShopExportConfig(conn, tx, dupShop.Id))
+                        {
+                            using var moveExportCfgCmd = conn.CreateCommand();
+                            moveExportCfgCmd.Transaction = tx;
+                            moveExportCfgCmd.CommandText = """
+                                UPDATE pm_shop_export_configs
+                                SET discovered_shop_id = @keeperShopRowId
+                                WHERE discovered_shop_id = @dupShopRowId;
+                                """;
+                            moveExportCfgCmd.Parameters.AddWithValue("@keeperShopRowId", keeperShop.Id);
+                            moveExportCfgCmd.Parameters.AddWithValue("@dupShopRowId", dupShop.Id);
+                            moveExportCfgCmd.ExecuteNonQuery();
+                        }
+                    }
+                    else
+                    {
+                        using var moveShopCmd = conn.CreateCommand();
+                        moveShopCmd.Transaction = tx;
+                        moveShopCmd.CommandText = "UPDATE discovered_shops SET profile_id = @keeperId WHERE id = @dupShopRowId;";
+                        moveShopCmd.Parameters.AddWithValue("@keeperId", keeper.Id);
+                        moveShopCmd.Parameters.AddWithValue("@dupShopRowId", dupShop.Id);
+                        moveShopCmd.ExecuteNonQuery();
+                        keeperShops[dupShop.RowKey] = dupShop;
+                    }
+                }
+
+                // Remap child tables referencing profile_id.
+                ExecuteProfileMigrationSql(conn, tx, keeper.Id, dup.Id, """
+                    UPDATE sync_snapshots SET profile_id = @keeperId WHERE profile_id = @dupId;
+
+                    INSERT OR IGNORE INTO pm_video_round_shops (profile_id, row_key, shop_id, shop_name, status, summary, updated_at)
+                    SELECT @keeperId, row_key, shop_id, shop_name, status, summary, updated_at
+                    FROM pm_video_round_shops
+                    WHERE profile_id = @dupId;
+                    DELETE FROM pm_video_round_shops WHERE profile_id = @dupId;
+
+                    UPDATE orders SET profile_id = @keeperId WHERE profile_id = @dupId;
+                    UPDATE orders_shop_return_state SET profile_id = @keeperId WHERE profile_id = @dupId;
+
+                    INSERT OR IGNORE INTO orders_profile_settings (profile_id, pickup_province, invoice_dir, auto_prepare, auto_redownload_missing_slips, updated_at)
+                    SELECT @keeperId, pickup_province, invoice_dir, auto_prepare, auto_redownload_missing_slips, updated_at
+                    FROM orders_profile_settings
+                    WHERE profile_id = @dupId;
+                    DELETE FROM orders_profile_settings WHERE profile_id = @dupId;
+
+                    INSERT OR IGNORE INTO pickup_address_alerts (profile_id, shop_login, province, created_at, dismissed_at, hub_rev, cho_day)
+                    SELECT @keeperId, shop_login, province, created_at, dismissed_at, hub_rev, cho_day
+                    FROM pickup_address_alerts
+                    WHERE profile_id = @dupId;
+                    DELETE FROM pickup_address_alerts WHERE profile_id = @dupId;
+                    """);
+
+                // marketing_configs: prefer customized config or marketing-lane row over default row.
+                var dupMktState = GetMarketingConfigMigrationState(conn, tx, dup.Id);
+                if (dupMktState.Exists)
+                {
+                    var keeperMktState = GetMarketingConfigMigrationState(conn, tx, keeper.Id);
+                    if (!keeperMktState.Exists)
+                    {
+                        ExecuteProfileMigrationSql(conn, tx, keeper.Id, dup.Id,
+                            "UPDATE marketing_configs SET profile_id = @keeperId WHERE profile_id = @dupId;");
+                    }
+                    else if (!keeperMktState.IsCustomized
+                             && (dupMktState.IsCustomized
+                                 || string.Equals(dup.Lane, "marketing", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        ExecuteProfileMigrationSql(conn, tx, keeper.Id, dup.Id, """
+                            DELETE FROM marketing_configs WHERE profile_id = @keeperId;
+                            UPDATE marketing_configs SET profile_id = @keeperId WHERE profile_id = @dupId;
+                            """);
+                    }
+                }
+
+                // Remaining marketing tables (DELETE handled by FK ON DELETE CASCADE when dup profile is deleted).
+                ExecuteProfileMigrationSql(conn, tx, keeper.Id, dup.Id, """
+                    INSERT OR IGNORE INTO marketing_shop_results (
+                        profile_id, day_key, shop_key, loai, shop_name, shop_login, status,
+                        so_san_pham, so_khung_da_tao, so_tai_che, da_tao, bo_qua, ngay_mai_khong_do, loi, canh_bao_json, updated_at
+                    )
+                    SELECT
+                        @keeperId, day_key, shop_key, loai, shop_name, shop_login, status,
+                        so_san_pham, so_khung_da_tao, so_tai_che, da_tao, bo_qua, ngay_mai_khong_do, loi, canh_bao_json, updated_at
+                    FROM marketing_shop_results
+                    WHERE profile_id = @dupId;
+
+                    INSERT OR IGNORE INTO marketing_progress_km_combo (profile_id, loai, shop_key, updated_at)
+                    SELECT @keeperId, loai, shop_key, updated_at
+                    FROM marketing_progress_km_combo
+                    WHERE profile_id = @dupId;
+
+                    INSERT OR IGNORE INTO marketing_progress_flash (profile_id, ngay_dich, shop_key, updated_at)
+                    SELECT @keeperId, ngay_dich, shop_key, updated_at
+                    FROM marketing_progress_flash
+                    WHERE profile_id = @dupId;
+
+                    INSERT OR IGNORE INTO marketing_progress_flash_meta (profile_id, ngay_dich, so_shop_tung_thay, updated_at)
+                    SELECT @keeperId, ngay_dich, so_shop_tung_thay, updated_at
+                    FROM marketing_progress_flash_meta
+                    WHERE profile_id = @dupId;
+
+                    INSERT OR IGNORE INTO marketing_flash_sku_progress (profile_id, shop_key, da_chay_item_ids_json, updated_at)
+                    SELECT @keeperId, shop_key, da_chay_item_ids_json, updated_at
+                    FROM marketing_flash_sku_progress
+                    WHERE profile_id = @dupId;
+
+                    DELETE FROM browser_profiles WHERE id = @dupId;
+                    """);
+            }
+        }
+
+        // 5. Remap profileIds inside orders_auto_loop_settings if any profiles were merged.
+        if (idRemap.Count > 0)
+        {
+            var autoLoopJson = GetAppSettingCore(conn, tx, SettingKeyOrdersAutoLoop);
+            if (!string.IsNullOrWhiteSpace(autoLoopJson))
+            {
+                try
+                {
+                    var parsed = JsonSerializer.Deserialize<Orders.OrdersAutoLoopSettingsDto>(autoLoopJson, SidecarJson.Options);
+                    if (parsed?.ProfileIds is { Count: > 0 })
+                    {
+                        var remappedIds = parsed.ProfileIds
+                            .Select(pid => idRemap.TryGetValue(pid, out var mapped) ? mapped : pid)
+                            .Distinct()
+                            .ToList();
+                        var updatedLoop = parsed with { ProfileIds = remappedIds };
+                        SetAppSettingCore(
+                            conn,
+                            tx,
+                            SettingKeyOrdersAutoLoop,
+                            JsonSerializer.Serialize(updatedLoop, SidecarJson.Options),
+                            now);
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Ignore malformed settings JSON during migration.
+                }
+            }
+        }
+
+        // 6. Ensure every unified profile has a marketing_configs row.
+        using (var ensureMktCmd = conn.CreateCommand())
+        {
+            ensureMktCmd.Transaction = tx;
+            ensureMktCmd.CommandText = "INSERT OR IGNORE INTO marketing_configs (profile_id) SELECT id FROM browser_profiles;";
+            ensureMktCmd.ExecuteNonQuery();
+        }
+
+        // 7. Record migration completion flag.
+        SetAppSettingCore(conn, tx, SettingKeySchemaUnifiedAccountsV1, "1", now);
+        tx.Commit();
+    }
+
+    private static List<ShopMigrationRow> LoadShopsForMigration(SqliteConnection conn, SqliteTransaction tx, long profileId)
+    {
+        var list = new List<ShopMigrationRow>();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT id, row_key, shop_id, shop_name, shop_login, last_sync_at,
+                   live_count, draft_count, violation_count, reviewing_count
+            FROM discovered_shops
+            WHERE profile_id = @profileId
+            ORDER BY id ASC;
+            """;
+        cmd.Parameters.AddWithValue("@profileId", profileId);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new ShopMigrationRow(
+                Id: reader.GetInt64(0),
+                RowKey: reader.GetString(1),
+                ShopId: reader.IsDBNull(2) ? null : reader.GetInt64(2),
+                ShopName: reader.IsDBNull(3) ? null : reader.GetString(3),
+                ShopLogin: reader.IsDBNull(4) ? null : reader.GetString(4),
+                LastSyncAt: reader.IsDBNull(5) ? null : reader.GetString(5),
+                LiveCount: reader.GetInt32(6),
+                DraftCount: reader.GetInt32(7),
+                ViolationCount: reader.GetInt32(8),
+                ReviewingCount: reader.GetInt32(9)));
+        }
+
+        return list;
+    }
+
+    private static bool HasShopExportConfig(SqliteConnection conn, SqliteTransaction tx, long discoveredShopId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT 1 FROM pm_shop_export_configs WHERE discovered_shop_id = @id LIMIT 1;";
+        cmd.Parameters.AddWithValue("@id", discoveredShopId);
+        return cmd.ExecuteScalar() is not null;
+    }
+
+    private static (bool Exists, bool IsCustomized) GetMarketingConfigMigrationState(
+        SqliteConnection conn, SqliteTransaction tx, long profileId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT cfg_updated_at, lan_chay_cuoi, combo_lan_chay_cuoi, flash_lan_chay_cuoi
+            FROM marketing_configs
+            WHERE profile_id = @id
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@id", profileId);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+        {
+            return (false, false);
+        }
+
+        var customized = !reader.IsDBNull(0) || !reader.IsDBNull(1) || !reader.IsDBNull(2) || !reader.IsDBNull(3);
+        return (true, customized);
+    }
+
+    private static void ExecuteProfileMigrationSql(
+        SqliteConnection conn, SqliteTransaction tx, long keeperId, long dupId, string sql)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("@keeperId", keeperId);
+        cmd.Parameters.AddWithValue("@dupId", dupId);
+        cmd.ExecuteNonQuery();
     }
 
     private static void EnsurePmExportSettingsColumn(SqliteConnection conn, string columnName, string columnDef)
@@ -1686,7 +2344,11 @@ public sealed partial class SidecarDb
                 p.notes,
                 p.created_at,
                 p.updated_at,
-                COUNT(s.id) AS shop_count
+                COUNT(s.id) AS shop_count,
+                p.shopee_password,
+                p.phone,
+                p.verify_email,
+                p.verify_email_password
             FROM browser_profiles p
             LEFT JOIN discovered_shops s ON s.profile_id = p.id
             WHERE p.id = @id
@@ -1717,7 +2379,11 @@ public sealed partial class SidecarDb
             PartitionKey: $"persist:profile-{id}",
             ShopCount: reader.GetInt32(9),
             CreatedAt: reader.GetString(7),
-            UpdatedAt: reader.GetString(8));
+            UpdatedAt: reader.GetString(8),
+            Password: reader.IsDBNull(10) ? null : reader.GetString(10),
+            Phone: reader.IsDBNull(11) ? null : reader.GetString(11),
+            VerifyEmail: reader.IsDBNull(12) ? null : reader.GetString(12),
+            VerifyEmailPassword: reader.IsDBNull(13) ? null : reader.GetString(13));
     }
 
     private static (int Live, int Draft, int Violation, int Reviewing) ComputeStatusCounts(

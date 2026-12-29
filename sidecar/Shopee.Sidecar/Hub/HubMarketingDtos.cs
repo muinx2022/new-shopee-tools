@@ -46,7 +46,6 @@ public sealed class KmProfileItemDto
         PhanTram = cfg.PhanTram,
         GioBatDau = cfg.GioBatDau ?? KmConfig.MacDinhGioBatDau,
         GioKetThuc = cfg.GioKetThuc ?? KmConfig.MacDinhGioKetThuc,
-        OwnerMachine = cfg.OwnerMachine ?? string.Empty,
         CfgUpdatedAt = KmMocThoiGian.LenDay(cfg.CfgUpdatedAt),
         ComboBat = cfg.ComboBat,
         ComboGioBatDau = cfg.ComboGioBatDau ?? KmConfig.MacDinhComboGioBatDau,
@@ -106,7 +105,7 @@ public static class KmMocThoiGian
 /// <summary>
 /// Pure cross-machine merge rule for Marketing profiles matching <c>Shopee.Core.Coordination.KmHoSoGop</c>:
 /// <list type="bullet">
-/// <item>Config fields + <c>OwnerMachine</c>: last-writer-wins by <c>CfgUpdatedAt</c> (<c>null</c> loses to non-null; ties keep local).</item>
+/// <item>Config fields: last-writer-wins by <c>CfgUpdatedAt</c> (<c>null</c> loses to non-null; ties keep local).</item>
 /// <item>All 6 run timestamps: max non-null independently so run milestones are never rolled back.</item>
 /// </list>
 /// </summary>
@@ -186,7 +185,6 @@ public static class KmHoSoGop
             PhanTram = remote.PhanTram,
             GioBatDau = !string.IsNullOrWhiteSpace(remote.GioBatDau) ? remote.GioBatDau.Trim() : local.GioBatDau,
             GioKetThuc = !string.IsNullOrWhiteSpace(remote.GioKetThuc) ? remote.GioKetThuc.Trim() : local.GioKetThuc,
-            OwnerMachine = remote.OwnerMachine ?? string.Empty,
             CfgUpdatedAt = KmMocThoiGian.VeMay(remoteCfgUtc),
             ComboBat = remote.ComboBat,
             ComboGioBatDau = !string.IsNullOrWhiteSpace(remote.ComboGioBatDau) ? remote.ComboGioBatDau.Trim() : local.ComboGioBatDau,

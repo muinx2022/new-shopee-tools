@@ -22,6 +22,11 @@ import {
   type Point
 } from './page-scripts';
 import { parseExpectedShopId, readShopInfoOnly } from './seller-sync-runner';
+import {
+  PORTAL_SHOP_URL,
+  SELLER_HOME_URL,
+  isBanhang404OrPickerUrl
+} from './subaccount-entry-flow';
 
 export interface ShopPickerFlowDeps {
   sidecar: SidecarClient;
@@ -233,14 +238,81 @@ async function goToFirstPickerPage(
 }
 
 const SUBACCOUNT_ACCOUNT_URL = 'https://subaccount.shopee.com/account';
-const PORTAL_SHOP_URL = 'https://banhang.shopee.vn/portal/shop';
 const SSO_URL_RE = /sso|token|ticket|code|callback|subaccount/i;
+
+export async function readDirectShopFromTab(
+  deps: ShopPickerFlowDeps,
+  profile: BrowserProfileDto,
+  tabId: string,
+  signal?: AbortSignal,
+  opts?: { background?: boolean }
+): Promise<FlowActionResult> {
+  const wc = deps.tabManager.getWebContents(tabId);
+  if (!wc) return { ok: false, message: 'Không tìm thấy tab Kênh Người bán.' };
+
+  if (!isBanhangUrl(wc.getURL()) || isBanhang404OrPickerUrl(wc.getURL())) {
+    deps.onLog(
+      'info',
+      'picker',
+      `[${profile.name}] Điều hướng về trang chủ Kênh Người bán (${SELLER_HOME_URL})...`
+    );
+    await wc.loadURL(SELLER_HOME_URL).catch(() => undefined);
+    await deps.tabManager.waitForTabFinishLoad(tabId, 25_000, signal);
+  }
+
+  const attn0 = checkAttention(deps, tabId);
+  if (attn0) return attn0;
+
+  if (!opts?.background) {
+    deps.tabManager.activateTab(tabId);
+  }
+
+  const info = await readShopInfoOnly(wc, deps.sessionManager, profile.partitionKey, {
+    signal,
+    onLog: deps.onLog,
+    logPrefix: `[${profile.name}] `,
+    settleWaitsMs: [0, 800]
+  });
+
+  if (!info.ok || !info.shopId) {
+    const attn = checkAttention(deps, tabId);
+    if (attn) return attn;
+    return {
+      ok: false,
+      tabId,
+      message: info.error ?? 'Chưa đọc được thông tin shop từ tài khoản trực tiếp.'
+    };
+  }
+
+  const rowKey = String(info.shopId);
+  const shopName = info.shopName?.trim() || profile.name;
+  await deps.sidecar.upsertShopsFromPicker(
+    profile.id,
+    [{ rowKey, name: shopName, login: profile.name }],
+    true
+  );
+  await deps.sidecar.updateShopInfo({
+    profileId: profile.id,
+    rowKey,
+    shopId: info.shopId,
+    shopName
+  });
+  deps.onShopsChanged(profile.id);
+  return {
+    ok: true,
+    tabId,
+    shopCount: 1,
+    complete: true,
+    message: `Đã nhận diện shop trực tiếp ${shopName} (#${info.shopId}).`
+  };
+}
 
 export async function ensureShopPickerAfterSso(
   deps: ShopPickerFlowDeps,
   profile: BrowserProfileDto,
   tabId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  _opts?: { background?: boolean }
 ): Promise<FlowActionResult> {
   const start = Date.now();
   const deadline = start + 35_000;
@@ -337,14 +409,28 @@ export async function gotoSellerCentreFromSubaccount(
   deps: ShopPickerFlowDeps,
   profile: BrowserProfileDto,
   tabId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts?: { background?: boolean }
 ): Promise<FlowActionResult> {
   const wc = deps.tabManager.getWebContents(tabId);
   if (!wc) return { ok: false, message: 'Không tìm thấy tab Subaccount đang mở.' };
 
+  if (profile.loginType !== 'subaccount') {
+    if (!isBanhangUrl(wc.getURL()) || isBanhang404OrPickerUrl(wc.getURL())) {
+      await wc.loadURL(SELLER_HOME_URL).catch(() => undefined);
+      await deps.tabManager.waitForTabFinishLoad(tabId, 25_000, signal);
+    }
+    const attn = checkAttention(deps, tabId);
+    if (attn) return attn;
+    if (!opts?.background) {
+      deps.tabManager.activateTab(tabId);
+    }
+    return { ok: true, tabId, message: 'Đã mở Kênh Người bán (banhang.shopee.vn).' };
+  }
+
   // Nếu tab hiện tại đã ở banhang.shopee.vn -> chờ ổn định /portal/shop trực tiếp
   if (isBanhangUrl(wc.getURL())) {
-    return ensureShopPickerAfterSso(deps, profile, tabId, signal);
+    return ensureShopPickerAfterSso(deps, profile, tabId, signal, opts);
   }
 
   if (classifyShopeeTabAlert(wc.getURL()) === 'verify') {
@@ -508,14 +594,21 @@ export async function gotoSellerCentreFromSubaccount(
       };
     }
 
-    const beforeTabIds = deps.tabManager.getTabIdsForProfile(profile.id);
+    const beforeTabIds = deps.tabManager.getTabIdsForProfile(profile.id, profile.lane);
     deps.onLog('info', 'sso', `[${profile.name}] Bấm trustedClick vào SSO "Kênh bán hàng" (${target.x}, ${target.y})...`);
     await trustedClick(wc, target.x, target.y);
 
     // Bước C: Nhả debugger trên tab Subaccount trước khi chờ tab SSO mới
     detachTrustedDebugger(wc);
 
-    const jumped = await deps.tabManager.waitForNewBanhangTab(profile.id, beforeTabIds, tabId, 90_000, signal);
+    const jumped = await deps.tabManager.waitForNewBanhangTab(
+      profile.id,
+      beforeTabIds,
+      tabId,
+      90_000,
+      signal,
+      profile.lane
+    );
     if (!jumped) {
       if (wc.isDestroyed() || !deps.tabManager.getTab(tabId)) {
         return { ok: false, tabId, message: 'Tab trình duyệt đã đóng khi đang mở Kênh Bán Hàng.' };
@@ -527,16 +620,27 @@ export async function gotoSellerCentreFromSubaccount(
     detachTrustedDebugger(wc);
   }
 
-  deps.tabManager.activateTab(jumpedTabId);
+  if (!opts?.background) {
+    deps.tabManager.activateTab(jumpedTabId);
+  }
   await deps.tabManager.waitForTabFinishLoad(jumpedTabId, 25_000, signal);
-  const pickerRes = await ensureShopPickerAfterSso(deps, profile, jumpedTabId, signal);
+  const pickerRes = await ensureShopPickerAfterSso(deps, profile, jumpedTabId, signal, opts);
   if (pickerRes.ok) {
     const finalTabId = pickerRes.tabId ?? jumpedTabId;
     if (tabId !== finalTabId && deps.tabManager.getTab(tabId)) {
       deps.tabManager.closeTab(tabId);
     }
-    deps.tabManager.closeSubaccountAndLoginTabs(profile.id, finalTabId);
-    deps.tabManager.activateTab(finalTabId);
+    deps.tabManager.closeSubaccountAndLoginTabs(
+      profile.id,
+      finalTabId,
+      {
+        activate: !opts?.background
+      },
+      profile.lane
+    );
+    if (!opts?.background) {
+      deps.tabManager.activateTab(finalTabId);
+    }
   }
   return pickerRes;
 }
@@ -545,8 +649,12 @@ export async function readShopListFromPicker(
   deps: ShopPickerFlowDeps,
   profile: BrowserProfileDto,
   pickerTabId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts?: { background?: boolean }
 ): Promise<FlowActionResult> {
+  if (profile.loginType !== 'subaccount') {
+    return readDirectShopFromTab(deps, profile, pickerTabId, signal, opts);
+  }
   const wc = deps.tabManager.getWebContents(pickerTabId);
   if (!wc) return { ok: false, message: 'Không tìm thấy tab /portal/shop.' };
 
@@ -559,7 +667,9 @@ export async function readShopListFromPicker(
   const attn0 = checkAttention(deps, pickerTabId);
   if (attn0) return attn0;
 
-  deps.tabManager.activateTab(pickerTabId);
+  if (!opts?.background) {
+    deps.tabManager.activateTab(pickerTabId);
+  }
   const ready = await waitForPickerRows(deps, pickerTabId, 20_000, signal);
   if (!ready) {
     const attn = checkAttention(deps, pickerTabId);
@@ -674,8 +784,28 @@ export async function openShopFromPicker(
   profile: BrowserProfileDto,
   pickerTabId: string,
   rowKey: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts?: { background?: boolean }
 ): Promise<FlowActionResult> {
+  if (profile.loginType !== 'subaccount') {
+    const wc = deps.tabManager.getWebContents(pickerTabId);
+    if (!wc) return { ok: false, message: 'Không tìm thấy tab Kênh Người bán.' };
+    if (!isBanhangUrl(wc.getURL()) || isBanhang404OrPickerUrl(wc.getURL())) {
+      await wc.loadURL(SELLER_HOME_URL).catch(() => undefined);
+      await deps.tabManager.waitForTabFinishLoad(pickerTabId, 25_000, signal);
+    }
+    const attn = checkAttention(deps, pickerTabId);
+    if (attn) return attn;
+    if (!opts?.background) {
+      deps.tabManager.activateTab(pickerTabId);
+    }
+    return {
+      ok: true,
+      tabId: pickerTabId,
+      sameTab: true,
+      message: 'Đã mở Kênh Người bán (tài khoản trực tiếp).'
+    };
+  }
   const wc = deps.tabManager.getWebContents(pickerTabId);
   if (!wc) return { ok: false, message: 'Không tìm thấy tab /portal/shop.' };
 
@@ -687,7 +817,9 @@ export async function openShopFromPicker(
   const attn0 = checkAttention(deps, pickerTabId);
   if (attn0) return attn0;
 
-  deps.tabManager.activateTab(pickerTabId);
+  if (!opts?.background) {
+    deps.tabManager.activateTab(pickerTabId);
+  }
   const ready = await waitForPickerRows(deps, pickerTabId, 20_000, signal);
   if (!ready) {
     return { ok: false, tabId: pickerTabId, message: 'Chưa thấy bảng chọn shop trên /portal/shop.' };
@@ -741,14 +873,21 @@ export async function openShopFromPicker(
       return { ok: false, tabId: pickerTabId, message: `Không đo được tọa độ nút "Chi tiết" của shop "${rowKey}".` };
     }
 
-    beforeTabIds = deps.tabManager.getTabIdsForProfile(profile.id);
+    beforeTabIds = deps.tabManager.getTabIdsForProfile(profile.id, profile.lane);
     deps.onLog('info', 'picker', `[${profile.name}] Bấm "Chi tiết" shop ${rowKey} (${rect.x}, ${rect.y})...`);
     await trustedClick(wc, rect.x, rect.y);
   } finally {
     detachTrustedDebugger(wc);
   }
 
-  const jumped = await deps.tabManager.waitForNewBanhangTab(profile.id, beforeTabIds, pickerTabId, 30_000, signal);
+  const jumped = await deps.tabManager.waitForNewBanhangTab(
+    profile.id,
+    beforeTabIds,
+    pickerTabId,
+    30_000,
+    signal,
+    profile.lane
+  );
   if (!jumped) {
     if (wc.isDestroyed() || !deps.tabManager.getTab(pickerTabId)) {
       return { ok: false, tabId: pickerTabId, message: 'Tab trình duyệt đã đóng khi đang mở shop.' };
@@ -756,7 +895,9 @@ export async function openShopFromPicker(
     return { ok: false, tabId: pickerTabId, message: `Hết 30s chưa thấy tab shop "${rowKey}" mở ra.` };
   }
 
-  deps.tabManager.activateTab(jumped.tabId);
+  if (!opts?.background) {
+    deps.tabManager.activateTab(jumped.tabId);
+  }
   await deps.tabManager.waitForTabFinishLoad(jumped.tabId, 25_000, signal);
 
   const attnAfter = checkAttention(deps, jumped.tabId);

@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import type {
-  BrowserProfileDto,
+  HarvestBuyerAccountDto,
   HarvestDownloadVideoInput,
   HarvestPlanRunResultDto,
   HarvestSaveItemResultDto,
@@ -60,7 +60,6 @@ function makeMktProfile(id: number, name: string, subaccountUser: string): MktPr
       lanChayCuoi: null,
       lanThuTuDong: null,
       cfgUpdatedAt: null,
-      ownerMachine: 'DEV',
       comboBat: false,
       comboGioBatDau: '09:00',
       comboGioKetThuc: '23:00',
@@ -120,14 +119,51 @@ describe('FlowCoordinator (Stage 6 multi-lane)', () => {
     expect(retry.ok).toBe(true);
   });
 
-  it('blocks same profileId across lanes', () => {
+  it('allows same profileId concurrently across independent module lanes and blocks within same module', () => {
     const fc = new FlowCoordinator();
-    const first = fc.tryStart({ lane: 'orders', action: 'orders:startCheck', profileIds: [42] });
-    expect(first.ok).toBe(true);
+    const orders = fc.tryStart({ lane: 'orders', action: 'orders:startCheck', profileIds: [42] });
+    const marketing = fc.tryStart({ lane: 'marketing', action: 'marketing:run', profileIds: [42] });
+    const harvest = fc.tryStart({ lane: 'harvest', action: 'harvest:run', profileIds: [42] });
+    const xem = fc.tryStart({ lane: 'xem', action: 'flows:syncSelectedShops', profileIds: [42] });
 
-    const conflict = fc.tryStart({ lane: 'harvest', action: 'harvest:run', profileIds: [42] });
-    expect(conflict.ok).toBe(false);
-    expect(conflict.ok ? '' : conflict.message).toContain('#42');
+    expect(orders.ok).toBe(true);
+    expect(marketing.ok).toBe(true);
+    expect(harvest.ok).toBe(true);
+    expect(xem.ok).toBe(true);
+
+    expect(fc.getBusyProfileIdsByModule()).toEqual({
+      xem: [42],
+      orders: [42],
+      marketing: [42],
+      harvest: [42]
+    });
+    expect(fc.isProfileBusy(42, 'orders')).toBe(true);
+    expect(fc.getActionForProfile(42, 'harvest')).toBe('harvest:run');
+
+    // Same module (xem <-> xem_upload <-> xem_video) MUST still block duplicate profileId
+    const uploadConflict = fc.tryStart({
+      lane: 'xem_upload',
+      action: 'productMan:startAutoUpload',
+      profileIds: [42]
+    });
+    const videoConflict = fc.tryStart({
+      lane: 'xem_video',
+      action: 'productMan:startAttachVideo',
+      profileIds: [42]
+    });
+    expect(uploadConflict.ok).toBe(false);
+    expect(videoConflict.ok).toBe(false);
+    expect(uploadConflict.ok ? '' : uploadConflict.message).toContain('#42');
+
+    if (!orders.ok || !marketing.ok || !harvest.ok || !xem.ok) return;
+
+    // abortProfile with moduleLane only aborts that module's entry
+    expect(fc.abortProfile(42, 'verify', 'orders')).toBe(true);
+    expect(orders.handle.signal.aborted).toBe(true);
+    expect(fc.getAbortReason(orders.handle)).toBe('verify');
+    expect(harvest.handle.signal.aborted).toBe(false);
+    expect(marketing.handle.signal.aborted).toBe(false);
+    expect(xem.handle.signal.aborted).toBe(false);
   });
 
   it('blocks bidirectional xem <-> marketing subaccount conflict (case-insensitive)', () => {
@@ -308,6 +344,128 @@ describe('FlowCoordinator (Stage 6 multi-lane)', () => {
     expect(o.handle.signal.aborted).toBe(false);
     expect(m.handle.signal.aborted).toBe(false);
     expect(h.handle.signal.aborted).toBe(false);
+  });
+
+  it('supports per-profile abort in multi-profile orders lane without aborting siblings until last profile aborts', () => {
+    const fc = new FlowCoordinator();
+    const started = fc.tryStart({
+      lane: 'orders',
+      action: 'orders:startMultiCheck',
+      profileIds: [10, 20, 30]
+    });
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+
+    const { handle } = started;
+    const sig10 = handle.getProfileSignal(10);
+    const sig20 = handle.getProfileSignal(20);
+    const sig30 = handle.getProfileSignal(30);
+
+    // Abort only profile 20 with 'verify'
+    expect(fc.abortProfile(20, 'verify')).toBe(true);
+    expect(sig20.aborted).toBe(true);
+    expect(handle.getProfileAbortReason(20)).toBe('verify');
+    expect(sig10.aborted).toBe(false);
+    expect(sig30.aborted).toBe(false);
+    expect(handle.getProfileAbortReason(10)).toBeNull();
+    expect(handle.getProfileAbortReason(30)).toBeNull();
+    expect(handle.signal.aborted).toBe(false);
+    expect(fc.getAbortReason(handle)).toBeNull();
+
+    // Abort lane -> aborts all remaining profile signals and handle.signal
+    expect(fc.abortLane('orders')).toBe(true);
+    expect(sig10.aborted).toBe(true);
+    expect(sig30.aborted).toBe(true);
+    expect(handle.signal.aborted).toBe(true);
+  });
+
+  it('aborts handle.signal when the last remaining profile in a multi-profile lane aborts', () => {
+    const fc = new FlowCoordinator();
+    const started = fc.tryStart({
+      lane: 'orders',
+      action: 'orders:startMultiCheck',
+      profileIds: [10, 20]
+    });
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+
+    const { handle } = started;
+    expect(fc.abortProfile(10, 'login')).toBe(true);
+    expect(handle.getProfileSignal(10).aborted).toBe(true);
+    expect(handle.getProfileAbortReason(10)).toBe('login');
+    expect(handle.getProfileSignal(20).aborted).toBe(false);
+    expect(handle.signal.aborted).toBe(false);
+
+    expect(fc.abortProfile(20, 'verify')).toBe(true);
+    expect(handle.getProfileSignal(20).aborted).toBe(true);
+    expect(handle.getProfileAbortReason(20)).toBe('verify');
+    expect(handle.signal.aborted).toBe(true);
+    expect(fc.getAbortReason(handle)).toBe('verify');
+  });
+
+  it('lazily creates profile abort signals and wakes them on abortSubaccount', () => {
+    const fc = new FlowCoordinator();
+    const started = fc.tryStart({
+      lane: 'marketing',
+      action: 'marketing:run',
+      profileIds: [50],
+      subaccountUsers: ['MKT@shop.vn']
+    });
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+
+    const { handle } = started;
+    const lazySig = handle.getProfileSignal(999);
+    expect(lazySig.aborted).toBe(false);
+
+    expect(fc.abortSubaccount('mkt@shop.vn', 'verify')).toBe(true);
+    expect(handle.signal.aborted).toBe(true);
+    expect(handle.getProfileSignal(50).aborted).toBe(true);
+    expect(lazySig.aborted).toBe(true);
+    expect(handle.getProfileAbortReason(50)).toBe('verify');
+  });
+
+  it('does not overwrite abortReason when abortProfile is called after abortAll or abortLane without a reason', () => {
+    const fc = new FlowCoordinator();
+    const s1 = fc.tryStart({
+      lane: 'xem',
+      action: 'flows:syncSelectedShops',
+      profileIds: [7]
+    });
+    expect(s1.ok).toBe(true);
+    if (!s1.ok) return;
+
+    const sig7 = s1.handle.getProfileSignal(7);
+    fc.abortAll();
+    expect(s1.handle.signal.aborted).toBe(true);
+    expect(sig7.aborted).toBe(true);
+    expect(fc.getAbortReason(s1.handle)).toBeNull();
+    expect(s1.handle.getProfileAbortReason(7)).toBeNull();
+
+    expect(fc.abortProfile(7, 'login', 'xem')).toBe(false);
+    expect(fc.getAbortReason(s1.handle)).toBeNull();
+    expect(s1.handle.getProfileAbortReason(7)).toBeNull();
+
+    fc.finish(s1.handle);
+
+    const s2 = fc.tryStart({
+      lane: 'xem',
+      action: 'flows:syncSelectedShops',
+      profileIds: [8]
+    });
+    expect(s2.ok).toBe(true);
+    if (!s2.ok) return;
+
+    const sig8 = s2.handle.getProfileSignal(8);
+    expect(fc.abortLane('xem')).toBe(true);
+    expect(s2.handle.signal.aborted).toBe(true);
+    expect(sig8.aborted).toBe(true);
+    expect(fc.getAbortReason(s2.handle)).toBeNull();
+    expect(s2.handle.getProfileAbortReason(8)).toBeNull();
+
+    expect(fc.abortProfile(8, 'login', 'xem')).toBe(false);
+    expect(fc.getAbortReason(s2.handle)).toBeNull();
+    expect(s2.handle.getProfileAbortReason(8)).toBeNull();
   });
 });
 
@@ -496,16 +654,27 @@ describe('AsyncLocalStorage parallel Marketing (vendor core.js)', () => {
 
 describe('Harvest video download routing', () => {
   it('calls harvestDownloadVideo for video tasks and NOT fetchImageInTab', async () => {
-    const profile: BrowserProfileDto = {
+    const account: HarvestBuyerAccountDto = {
       id: 7,
-      name: 'Harvest #7',
-      lane: 'harvest',
-      loginType: 'direct',
-      subaccountUser: null,
-      proxyUrl: null,
-      notes: null,
-      partitionKey: 'persist:harvest-7',
-      shopCount: 0,
+      label: 'Buyer #7',
+      shopeeAccountLogin: 'buyer7|pass',
+      username: 'buyer7',
+      displayName: 'Buyer #7',
+      hasPassword: true,
+      hasSpcF: false,
+      openWithShopeeAccount: false,
+      kiotProxyKey: '',
+      region: 'random',
+      proxyType: 'http',
+      manualProxy: '',
+      requireProxy: false,
+      ownProxySummary: 'IP trực tiếp',
+      effectiveProxySummary: 'IP trực tiếp',
+      disabled: false,
+      lastError: null,
+      captchaUrl: null,
+      lastUsedTick: 0,
+      partitionKey: 'persist:harvest-buyer-7',
       createdAt: '2026-12-24T00:00:00Z',
       updatedAt: '2026-12-24T00:00:00Z'
     };
@@ -613,14 +782,39 @@ describe('Harvest video download routing', () => {
         pending: 0,
         failed: 0,
         lastError: null
+      })),
+      harvestGetAccountsBundle: vi.fn(async () => ({
+        accounts: [account],
+        proxyPool: {
+          entries: [],
+          rawText: '',
+          region: 'random' as const,
+          proxyType: 'http' as const,
+          overrideAccountProxy: true,
+          kiotCount: 0,
+          staticCount: 0,
+          warnings: []
+        },
+        legacyAvailable: false,
+        legacySourceSummary: null
+      })),
+      harvestMarkAccountState: vi.fn(async () => account),
+      harvestResolveAccountProxy: vi.fn(async () => ({
+        ok: true,
+        source: 'direct' as const,
+        proxyUrl: null,
+        maskedProxy: 'IP trực tiếp',
+        realIp: null,
+        ttlSeconds: null,
+        isKeyFatal: false,
+        error: null
       }))
     };
 
     const res = await runHarvestScrapeFlow(
-      { profileIds: [7] },
+      { accountIds: [7] },
       {
         sidecar,
-        listProfiles: async () => [profile],
         openTabForProfile: async () => ({ tabId: 'tab-h7' }),
         navigateTab: async (_tabId, url) => {
           captures.push({
@@ -642,6 +836,7 @@ describe('Harvest video download routing', () => {
         }),
         fetchImageInTab,
         markTabAttention: () => undefined,
+        ensureBuyerLoggedIn: async () => ({ outcome: 'logged_in', alreadyLoggedIn: true }),
         sleep: async () => undefined,
         pdpWaitMs: 500,
         pdpPollMs: 10

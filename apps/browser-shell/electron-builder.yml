@@ -1,16 +1,38 @@
 appId: com.newshopeetools.browser
 productName: New Shopee Tools
+npmRebuild: false
 directories:
   output: release
 files:
   - out/**/*
   - package.json
+  - "!node_modules/**/*"
 extraResources:
-  - from: ../../sidecar/Shopee.Sidecar/bin/Release/net8.0
+  - from: ../../sidecar/Shopee.Sidecar/bin/Publish/win-x64
     to: sidecar
     filter:
       - "**/*"
+      - "!**/*.pdb"
+  - from: ../../assets/new-shopee-tools.ico
+    to: new-shopee-tools.ico
 win:
   icon: ../../assets/new-shopee-tools.ico
+  artifactName: New-Shopee-Tools-Setup-${version}.${ext}
   target:
-    - dir
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  oneClick: true
+  perMachine: false
+  allowToChangeInstallationDirectory: false
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: New Shopee Tools
+  runAfterFinish: true
+publish:
+  provider: github
+  owner: muinx2022
+  repo: new-shopee-tools
+  releaseType: release

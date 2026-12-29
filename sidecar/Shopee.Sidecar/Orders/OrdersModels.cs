@@ -316,7 +316,8 @@ public sealed record OrdersListReturnCodesRequest(
     string? ShopRowKey = null,
     string? Search = null,
     int? Limit = null,
-    int? Offset = null);
+    int? Offset = null,
+    long? ProfileId = null);
 
 public sealed record ReturnCodeRowDto(
     string ReturnCode,
@@ -455,7 +456,11 @@ public sealed record OrdersDecideAddressStepResult(
 public sealed record OrdersRecordPickupAlertRequest(
     long ProfileId,
     string ShopLogin,
-    string? Province = null);
+    string? Province = null,
+    string? ShopName = null,
+    string? Reason = null,
+    bool? NotifySlack = null,
+    bool? ThrottleRepeat = null);
 
 public sealed record PickupAlertDto(
     long ProfileId,
@@ -469,7 +474,37 @@ public sealed record PickupAlertDto(
 public sealed record OrdersRecordPickupAlertResult(
     PickupAlertDto Alert,
     bool HubPushed,
-    string? HubError);
+    string? HubError,
+    bool SlackSent = false,
+    bool SlackThrottled = false,
+    string? SlackError = null);
+
+public sealed record OrdersNotifyConfigDto(
+    string WebhookLoiApp,
+    string WebhookDonMoi,
+    string WebhookDonTra,
+    string? UpdatedAt);
+
+public sealed record OrdersSaveNotifyConfigRequest(
+    string? WebhookLoiApp = null,
+    string? WebhookDonMoi = null,
+    string? WebhookDonTra = null,
+    [property: JsonIgnore] bool HasWebhookLoiApp = false,
+    [property: JsonIgnore] bool HasWebhookDonMoi = false,
+    [property: JsonIgnore] bool HasWebhookDonTra = false);
+
+public sealed record OrdersSaveNotifyConfigResult(
+    bool Saved,
+    OrdersNotifyConfigDto Config);
+
+public sealed record OrdersTestNotifyWebhookRequest(
+    string WebhookUrl,
+    string? ChannelLabel = null);
+
+public sealed record OrdersTestNotifyWebhookResult(
+    bool Ok,
+    string Channel,
+    string Message);
 
 public sealed record OrdersDismissPickupAlertRequest(
     long ProfileId,
@@ -656,25 +691,6 @@ public sealed record OrdersSyncPickupAlertsResult(
     int ActiveCount,
     string? Error);
 
-public sealed record OrdersLeaseRequest(long ProfileId);
-
-public sealed record OrdersLeaseReserveResult(
-    bool Granted,
-    bool Blocked,
-    string AccountKey,
-    string Mode,
-    string? Error);
-
-public sealed record OrdersLeaseHeartbeatResult(
-    bool Ok,
-    string AccountKey,
-    string? Error);
-
-public sealed record OrdersLeaseReleaseResult(
-    bool Released,
-    string AccountKey,
-    string? Error);
-
 internal sealed record DashboardOrderRecord(
     string? ShopLogin,
     string? Status,
@@ -740,7 +756,8 @@ public sealed record OrdersAutoLoopSettingsDto(
     int IntervalMinutes = 15,
     List<long>? ProfileIds = null,
     bool AutoPushDirectory = true,
-    bool EnableHubCommands = false);
+    bool EnableHubCommands = false,
+    int ParallelCount = 1);
 
 public sealed record OrdersSyncDirectoryRequest(
     bool? PullFromHub = null,
@@ -771,3 +788,30 @@ public sealed record OrdersPollHeartbeatResult(
 public sealed record OrdersAckCommandResult(
     bool Ok,
     string? Error);
+
+public sealed record OrdersGetPreparedByDayRequest(
+    long ProfileId,
+    string? DayKey = null,
+    bool? PreferHub = null);
+
+public sealed record OrdersShopPreparedDayRowDto(
+    long? DiscoveredShopId,
+    string RowKey,
+    string ShopLogin,
+    string ShopName,
+    long? ShopId,
+    int LiveCount,
+    int DraftCount,
+    int ViolationCount,
+    int ReviewingCount,
+    string? LastSyncAt,
+    int PreparedCount,
+    bool HasAddressAlert);
+
+public sealed record OrdersPreparedByDayResult(
+    long ProfileId,
+    string DayKey,
+    string Source,
+    bool UsedHub,
+    int TotalPrepared,
+    List<OrdersShopPreparedDayRowDto> Rows);

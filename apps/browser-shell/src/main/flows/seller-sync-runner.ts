@@ -13,11 +13,11 @@ import type { SessionManager } from '../session-manager';
 import type { SidecarClient } from '../sidecar-client';
 import type { TabManager } from '../tab-manager';
 import { classifyShopeeTabAlert, isBanhangUrl } from '../shopee-url-classifier';
+import { getSellerReturnUrl } from './subaccount-entry-flow';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-const PORTAL_SHOP_URL = 'https://banhang.shopee.vn/portal/shop';
 let cachedCoreSource: string | null = null;
 
 export function resolveVendorSyncCorePath(): string {
@@ -252,7 +252,14 @@ export interface SyncShopProductsOptions {
   signal?: AbortSignal;
 }
 
-export async function syncShopProductsReadOnly(opts: SyncShopProductsOptions): Promise<FlowActionResult> {
+export interface SyncShopReadOnlyResult extends FlowActionResult {
+  draftCount?: number;
+  liveCount?: number;
+  violationCount?: number;
+  reviewingCount?: number;
+}
+
+export async function syncShopProductsReadOnly(opts: SyncShopProductsOptions): Promise<SyncShopReadOnlyResult> {
   const {
     sidecar,
     sessionManager,
@@ -532,7 +539,11 @@ export async function syncShopProductsReadOnly(opts: SyncShopProductsOptions): P
       message: msg,
       shopId: snap.shopId,
       shopName: snap.shopName,
-      snapshotId: rec.snapshotId
+      snapshotId: rec.snapshotId,
+      draftCount: snap.stats.draft,
+      liveCount: snap.stats.live,
+      violationCount: snap.stats.violation,
+      reviewingCount: snap.stats.reviewing
     };
   } catch (err) {
     const msg = `Đã đọc ${snap.items.length} SP nhưng lưu Sidecar lỗi: ${err instanceof Error ? err.message : String(err)}`;
@@ -675,7 +686,7 @@ export async function syncMultipleShopsSequential(opts: BatchSyncOptions): Promi
           // Shop mở ngay trên tab picker -> quay về /portal/shop thay vì đóng tab picker
           const wc = opts.tabManager.getWebContents(openedTabId);
           if (wc && !signal.aborted) {
-            await wc.loadURL(PORTAL_SHOP_URL).catch(() => undefined);
+            await wc.loadURL(getSellerReturnUrl(opts.profile.loginType)).catch(() => undefined);
             await opts.tabManager.waitForTabFinishLoad(openedTabId, 20_000, signal).catch(() => undefined);
           }
         } else if (tab.state.role !== 'picker') {

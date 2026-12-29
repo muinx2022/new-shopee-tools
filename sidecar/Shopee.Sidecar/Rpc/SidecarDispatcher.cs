@@ -229,6 +229,9 @@ public sealed class SidecarDispatcher
             "shops.list" => HandleShopsList(paramsEl),
             "shops.upsertFromPicker" => HandleShopsUpsertFromPicker(paramsEl),
             "shops.updateShopInfo" => HandleShopsUpdateShopInfo(paramsEl),
+            "shops.addManual" => HandleShopsAddManual(paramsEl),
+            "shops.delete" => HandleShopsDelete(paramsEl),
+            "shops.forgetPinned" => HandleShopsForgetPinned(paramsEl),
             "hub.getConfig" => _db.GetHubConfigView(),
             "hub.saveConfig" => HandleHubSaveConfig(paramsEl),
             "hub.testConnection" => await HandleHubTestConnectionAsync(ct).ConfigureAwait(false),
@@ -284,7 +287,7 @@ public sealed class SidecarDispatcher
             "orders.getReturnCheckState" => HandleOrdersGetReturnCheckState(paramsEl),
             "orders.listShopStates" => HandleOrdersListShopStates(paramsEl),
             "orders.evalReturnPage" => HandleOrdersEvalReturnPage(paramsEl),
-            "orders.commitReturnCheck" => HandleOrdersCommitReturnCheck(paramsEl),
+            "orders.commitReturnCheck" => await HandleOrdersCommitReturnCheckAsync(paramsEl, ct).ConfigureAwait(false),
             "orders.query" => HandleOrdersQuery(paramsEl),
             "orders.getStats" => HandleOrdersGetStats(paramsEl),
             "orders.listReturnCodes" => HandleOrdersListReturnCodes(paramsEl),
@@ -304,13 +307,14 @@ public sealed class SidecarDispatcher
             "orders.getGsheetConfig" => OrdersManager.GetGsheetConfig(),
             "orders.saveGsheetConfig" => await HandleOrdersSaveGsheetConfigAsync(paramsEl, ct).ConfigureAwait(false),
             "orders.pullGsheetConfigFromHub" => await OrdersManager.PullGsheetConfigFromHubAsync(ct).ConfigureAwait(false),
+            "orders.getNotifyConfig" => OrdersManager.GetNotifyConfig(),
+            "orders.saveNotifyConfig" => HandleOrdersSaveNotifyConfig(paramsEl),
+            "orders.testNotifyWebhook" => await HandleOrdersTestNotifyWebhookAsync(paramsEl, ct).ConfigureAwait(false),
             "orders.pushToGsheet" => await HandleOrdersPushToGsheetAsync(paramsEl, ct).ConfigureAwait(false),
             "orders.resetGsheetFlags" => HandleOrdersResetGsheetFlags(paramsEl),
             "orders.syncPickupAlerts" => await HandleOrdersSyncPickupAlertsAsync(paramsEl, ct).ConfigureAwait(false),
-            "orders.leaseReserve" => await HandleOrdersLeaseReserveAsync(paramsEl, ct).ConfigureAwait(false),
-            "orders.leaseHeartbeat" => await HandleOrdersLeaseHeartbeatAsync(paramsEl, ct).ConfigureAwait(false),
-            "orders.leaseRelease" => await HandleOrdersLeaseReleaseAsync(paramsEl, ct).ConfigureAwait(false),
             "orders.getDashboardStats" => await HandleOrdersGetDashboardStatsAsync(paramsEl, ct).ConfigureAwait(false),
+            "orders.getPreparedByDay" => await HandleOrdersGetPreparedByDayAsync(paramsEl, ct).ConfigureAwait(false),
             "orders.getAutoLoopSettings" => OrdersManager.GetAutoLoopSettings(),
             "orders.saveAutoLoopSettings" => HandleOrdersSaveAutoLoopSettings(paramsEl),
             "orders.syncAccountsDirectory" => await HandleOrdersSyncAccountsDirectoryAsync(paramsEl, ct).ConfigureAwait(false),
@@ -343,6 +347,24 @@ public sealed class SidecarDispatcher
             "harvest.requeueFailed" => HarvestManager.RequeueFailed(),
             "harvest.resetSheets" => await HandleHarvestResetSheetsAsync(paramsEl, ct).ConfigureAwait(false),
             "harvest.retrySkipped" => await HandleHarvestRetrySkippedAsync(paramsEl, ct).ConfigureAwait(false),
+            "harvest.getAccountsBundle" => HarvestManager.GetAccountsBundle(),
+            "harvest.saveAccount" => HandleHarvestSaveAccount(paramsEl),
+            "harvest.deleteAccounts" => HandleHarvestDeleteAccounts(paramsEl),
+            "harvest.reenableAccounts" => HandleHarvestReenableAccounts(paramsEl),
+            "harvest.markAccountState" => HandleHarvestMarkAccountState(paramsEl),
+            "harvest.bulkImportAccounts" => HandleHarvestBulkImportAccounts(paramsEl),
+            "harvest.importLegacyAccounts" => HandleHarvestImportLegacyAccounts(paramsEl),
+            "harvest.readLegacyProfileCookies" => HandleHarvestReadLegacyProfileCookies(paramsEl),
+            "harvest.saveProxyPool" => HandleHarvestSaveProxyPool(paramsEl),
+            "harvest.testProxies" => await HandleHarvestTestProxiesAsync(paramsEl, ct).ConfigureAwait(false),
+            "harvest.resolveAccountProxy" => await HandleHarvestResolveAccountProxyAsync(paramsEl, ct).ConfigureAwait(false),
+            "harvest.acquireFreshCheckProxy" => await HandleHarvestAcquireFreshCheckProxyAsync(paramsEl, ct).ConfigureAwait(false),
+            "harvest.getCheckSettings" => _db.GetHarvestCheckSettings(),
+            "harvest.saveCheckSettings" => HandleHarvestSaveCheckSettings(paramsEl),
+            "harvest.listCheckOk" => new { rows = _db.ListHarvestCheckOkRows() },
+            "harvest.recordCheckOk" => HandleHarvestRecordCheckOk(paramsEl),
+            "harvest.deleteCheckOk" => HandleHarvestDeleteCheckOk(paramsEl),
+            "harvest.promoteCheckOk" => HandleHarvestPromoteCheckOk(paramsEl),
 
             _ => throw new SidecarMethodNotFoundException($"Unknown method: {method}"),
         };
@@ -401,6 +423,36 @@ public sealed class SidecarDispatcher
         var shopName = ReadOptionalString(p, "shopName");
         var updated = _db.UpdateShopInfo(profileId, rowKey, shopId, shopName);
         return new { updated };
+    }
+
+    private object HandleShopsAddManual(JsonElement? paramsEl)
+    {
+        var input = DeserializeRequiredParams<AddManualShopInput>(paramsEl, "shops.addManual");
+        var shop = _db.AddManualShop(input);
+        return new { shop };
+    }
+
+    private object HandleShopsDelete(JsonElement? paramsEl)
+    {
+        var p = RequireObject(paramsEl, "shops.delete");
+        var profileId = RequireInt64(p, "profileId");
+        var discoveredShopId = RequireInt64(p, "discoveredShopId");
+        var deleted = _db.DeleteShop(profileId, discoveredShopId);
+        return new { deleted };
+    }
+
+    private object HandleShopsForgetPinned(JsonElement? paramsEl)
+    {
+        var p = RequireObject(paramsEl, "shops.forgetPinned");
+        var profileId = RequireInt64(p, "profileId");
+        var deletedCount = _db.ForgetPinnedShops(profileId);
+        return new { deletedCount };
+    }
+
+    private async Task<object> HandleOrdersGetPreparedByDayAsync(JsonElement? paramsEl, CancellationToken ct)
+    {
+        var req = DeserializeRequiredParams<OrdersGetPreparedByDayRequest>(paramsEl, "orders.getPreparedByDay");
+        return await OrdersManager.GetPreparedByDayAsync(req, ct).ConfigureAwait(false);
     }
 
     private object HandleHubSaveConfig(JsonElement? paramsEl)
@@ -1167,10 +1219,10 @@ public sealed class SidecarDispatcher
         return OrdersManager.EvalReturnPage(input);
     }
 
-    private object HandleOrdersCommitReturnCheck(JsonElement? paramsEl)
+    private async Task<object> HandleOrdersCommitReturnCheckAsync(JsonElement? paramsEl, CancellationToken ct)
     {
         var input = DeserializeRequiredParams<OrdersCommitReturnCheckRequest>(paramsEl, "orders.commitReturnCheck");
-        return OrdersManager.CommitReturnCheck(input);
+        return await OrdersManager.CommitReturnCheckAndNotifyStandaloneAsync(input, ct).ConfigureAwait(false);
     }
 
     private object HandleOrdersQuery(JsonElement? paramsEl)
@@ -1230,15 +1282,21 @@ public sealed class SidecarDispatcher
 
         var hasPickupProvince = false;
         string? pickupProvince = null;
-        if (p.TryGetProperty("pickupProvince", out var provEl) && provEl.ValueKind != JsonValueKind.Null)
+        if (p.TryGetProperty("pickupProvince", out var provEl))
         {
-            if (provEl.ValueKind != JsonValueKind.String)
+            hasPickupProvince = true;
+            if (provEl.ValueKind == JsonValueKind.Null)
+            {
+                pickupProvince = null;
+            }
+            else if (provEl.ValueKind == JsonValueKind.String)
+            {
+                pickupProvince = provEl.GetString();
+            }
+            else
             {
                 throw new SidecarValidationException("pickupProvince must be a string or null.");
             }
-
-            hasPickupProvince = true;
-            pickupProvince = provEl.GetString();
         }
 
         var hasInvoiceDir = false;
@@ -1391,6 +1449,83 @@ public sealed class SidecarDispatcher
         return await OrdersManager.SaveGsheetConfigAsync(input, ct).ConfigureAwait(false);
     }
 
+    private object HandleOrdersSaveNotifyConfig(JsonElement? paramsEl)
+    {
+        var p = RequireObject(paramsEl, "orders.saveNotifyConfig");
+
+        var hasLoiApp = false;
+        string? loiApp = null;
+        if (p.TryGetProperty("webhookLoiApp", out var loiEl))
+        {
+            hasLoiApp = true;
+            if (loiEl.ValueKind == JsonValueKind.Null)
+            {
+                loiApp = string.Empty;
+            }
+            else if (loiEl.ValueKind == JsonValueKind.String)
+            {
+                loiApp = loiEl.GetString();
+            }
+            else
+            {
+                throw new SidecarValidationException("webhookLoiApp must be a string or null.");
+            }
+        }
+
+        var hasDonMoi = false;
+        string? donMoi = null;
+        if (p.TryGetProperty("webhookDonMoi", out var dmEl))
+        {
+            hasDonMoi = true;
+            if (dmEl.ValueKind == JsonValueKind.Null)
+            {
+                donMoi = string.Empty;
+            }
+            else if (dmEl.ValueKind == JsonValueKind.String)
+            {
+                donMoi = dmEl.GetString();
+            }
+            else
+            {
+                throw new SidecarValidationException("webhookDonMoi must be a string or null.");
+            }
+        }
+
+        var hasDonTra = false;
+        string? donTra = null;
+        if (p.TryGetProperty("webhookDonTra", out var dtEl))
+        {
+            hasDonTra = true;
+            if (dtEl.ValueKind == JsonValueKind.Null)
+            {
+                donTra = string.Empty;
+            }
+            else if (dtEl.ValueKind == JsonValueKind.String)
+            {
+                donTra = dtEl.GetString();
+            }
+            else
+            {
+                throw new SidecarValidationException("webhookDonTra must be a string or null.");
+            }
+        }
+
+        var input = new OrdersSaveNotifyConfigRequest(
+            WebhookLoiApp: loiApp,
+            WebhookDonMoi: donMoi,
+            WebhookDonTra: donTra,
+            HasWebhookLoiApp: hasLoiApp,
+            HasWebhookDonMoi: hasDonMoi,
+            HasWebhookDonTra: hasDonTra);
+        return OrdersManager.SaveNotifyConfig(input);
+    }
+
+    private async Task<object> HandleOrdersTestNotifyWebhookAsync(JsonElement? paramsEl, CancellationToken ct)
+    {
+        var input = DeserializeRequiredParams<OrdersTestNotifyWebhookRequest>(paramsEl, "orders.testNotifyWebhook");
+        return await OrdersManager.TestNotifyWebhookAsync(input, ct).ConfigureAwait(false);
+    }
+
     private async Task<object> HandleOrdersPushToGsheetAsync(JsonElement? paramsEl, CancellationToken ct)
     {
         var input = paramsEl is { } p
@@ -1411,24 +1546,6 @@ public sealed class SidecarDispatcher
     {
         var input = DeserializeRequiredParams<OrdersSyncPickupAlertsRequest>(paramsEl, "orders.syncPickupAlerts");
         return await OrdersManager.SyncPickupAlertsAsync(input, ct).ConfigureAwait(false);
-    }
-
-    private async Task<object> HandleOrdersLeaseReserveAsync(JsonElement? paramsEl, CancellationToken ct)
-    {
-        var input = DeserializeRequiredParams<OrdersLeaseRequest>(paramsEl, "orders.leaseReserve");
-        return await OrdersManager.LeaseReserveAsync(input, ct).ConfigureAwait(false);
-    }
-
-    private async Task<object> HandleOrdersLeaseHeartbeatAsync(JsonElement? paramsEl, CancellationToken ct)
-    {
-        var input = DeserializeRequiredParams<OrdersLeaseRequest>(paramsEl, "orders.leaseHeartbeat");
-        return await OrdersManager.LeaseHeartbeatAsync(input, ct).ConfigureAwait(false);
-    }
-
-    private async Task<object> HandleOrdersLeaseReleaseAsync(JsonElement? paramsEl, CancellationToken ct)
-    {
-        var input = DeserializeRequiredParams<OrdersLeaseRequest>(paramsEl, "orders.leaseRelease");
-        return await OrdersManager.LeaseReleaseAsync(input, ct).ConfigureAwait(false);
     }
 
     private async Task<object> HandleOrdersGetDashboardStatsAsync(JsonElement? paramsEl, CancellationToken ct)
@@ -1606,6 +1723,114 @@ public sealed class SidecarDispatcher
             ? p.Deserialize<HarvestRetrySkippedRequest>(SidecarJson.Options)
             : null;
         return await HarvestManager.RetrySkippedAsync(input, ct).ConfigureAwait(false);
+    }
+
+    private object HandleHarvestSaveAccount(JsonElement? paramsEl)
+    {
+        var input = DeserializeRequiredParams<HarvestSaveBuyerAccountInput>(paramsEl, "harvest.saveAccount");
+        return _db.SaveHarvestBuyerAccount(input);
+    }
+
+    private object HandleHarvestDeleteAccounts(JsonElement? paramsEl)
+    {
+        var p = RequireObject(paramsEl, "harvest.deleteAccounts");
+        var ids = ReadOptionalInt64Array(p, "accountIds")
+                  ?? ReadOptionalInt64Array(p, "ids")
+                  ?? throw new SidecarValidationException("accountIds must be an array of integers.");
+        return new { deleted = _db.DeleteHarvestBuyerAccounts(ids) };
+    }
+
+    private object HandleHarvestReenableAccounts(JsonElement? paramsEl)
+    {
+        var p = RequireObject(paramsEl, "harvest.reenableAccounts");
+        var ids = ReadOptionalInt64Array(p, "accountIds")
+                  ?? ReadOptionalInt64Array(p, "ids")
+                  ?? throw new SidecarValidationException("accountIds must be an array of integers.");
+        return new { updated = _db.ReenableHarvestBuyerAccounts(ids) };
+    }
+
+    private object HandleHarvestMarkAccountState(JsonElement? paramsEl)
+    {
+        var input = DeserializeRequiredParams<HarvestMarkAccountStateInput>(paramsEl, "harvest.markAccountState");
+        return _db.MarkHarvestBuyerAccountState(input);
+    }
+
+    private object HandleHarvestBulkImportAccounts(JsonElement? paramsEl)
+    {
+        var input = DeserializeRequiredParams<HarvestBulkImportAccountsInput>(paramsEl, "harvest.bulkImportAccounts");
+        return _db.BulkImportHarvestBuyerAccounts(input);
+    }
+
+    private object HandleHarvestImportLegacyAccounts(JsonElement? paramsEl)
+    {
+        string? customFilePath = null;
+        if (paramsEl is { } p)
+        {
+            customFilePath = ReadOptionalString(p, "customFilePath");
+        }
+        return _db.ImportLegacyHarvestAccounts(customFilePath);
+    }
+
+    private object HandleHarvestReadLegacyProfileCookies(JsonElement? paramsEl)
+    {
+        var input = paramsEl is { } p
+            ? p.Deserialize<HarvestReadLegacyProfileCookiesInput>(SidecarJson.Options)
+            : null;
+        return _db.ReadLegacyProfileCookies(input?.AccountIds);
+    }
+
+    private object HandleHarvestSaveProxyPool(JsonElement? paramsEl)
+    {
+        var input = DeserializeRequiredParams<HarvestSaveProxyPoolInput>(paramsEl, "harvest.saveProxyPool");
+        return _db.SaveHarvestProxyPoolConfig(input);
+    }
+
+    private async Task<object> HandleHarvestTestProxiesAsync(JsonElement? paramsEl, CancellationToken ct)
+    {
+        var input = paramsEl is { } p
+            ? p.Deserialize<HarvestTestProxiesInput>(SidecarJson.Options)
+            : null;
+        return await HarvestManager.TestProxiesAsync(input, ct).ConfigureAwait(false);
+    }
+
+    private async Task<object> HandleHarvestResolveAccountProxyAsync(JsonElement? paramsEl, CancellationToken ct)
+    {
+        var input = DeserializeRequiredParams<HarvestResolveAccountProxyInput>(paramsEl, "harvest.resolveAccountProxy");
+        return await HarvestManager.ResolveAccountProxyAsync(input, ct).ConfigureAwait(false);
+    }
+
+    private async Task<object> HandleHarvestAcquireFreshCheckProxyAsync(JsonElement? paramsEl, CancellationToken ct)
+    {
+        var input = paramsEl is { } p
+            ? p.Deserialize<HarvestAcquireCheckProxyInput>(SidecarJson.Options)
+            : null;
+        return await HarvestManager.AcquireFreshCheckProxyAsync(input, ct).ConfigureAwait(false);
+    }
+
+    private object HandleHarvestSaveCheckSettings(JsonElement? paramsEl)
+    {
+        var input = DeserializeRequiredParams<HarvestCheckSettingsDto>(paramsEl, "harvest.saveCheckSettings");
+        return _db.SaveHarvestCheckSettings(input);
+    }
+
+    private object HandleHarvestRecordCheckOk(JsonElement? paramsEl)
+    {
+        var input = DeserializeRequiredParams<HarvestRecordCheckOkInput>(paramsEl, "harvest.recordCheckOk");
+        return _db.UpsertHarvestCheckOkRow(input);
+    }
+
+    private object HandleHarvestDeleteCheckOk(JsonElement? paramsEl)
+    {
+        var p = RequireObject(paramsEl, "harvest.deleteCheckOk");
+        var ids = RequireInt64Array(p, "ids");
+        return new { deleted = _db.DeleteHarvestCheckOkRows(ids) };
+    }
+
+    private object HandleHarvestPromoteCheckOk(JsonElement? paramsEl)
+    {
+        var p = RequireObject(paramsEl, "harvest.promoteCheckOk");
+        var ids = RequireInt64Array(p, "ids");
+        return new { items = _db.PromoteCheckOkRowsToAccounts(ids) };
     }
 
     private static long? ReadOptionalFlexibleInt64(JsonElement obj, string name)

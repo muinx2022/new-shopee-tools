@@ -237,35 +237,4 @@ public static class KmLichTuDong
 
     public static bool ConDuocBatDauShopMoi(DateTime bayGio, DateTime? hanChot)
         => hanChot is not DateTime han || bayGio < han;
-
-    public static bool LaMayChuTri(string? ownerMachine, string? mayNay)
-    {
-        var chuTri = ownerMachine?.Trim() ?? string.Empty;
-        var toi = mayNay?.Trim() ?? string.Empty;
-        if (chuTri.Length == 0)
-        {
-            return true;
-        }
-
-        if (toi.Length == 0)
-        {
-            return false;
-        }
-
-        return string.Equals(chuTri, toi, StringComparison.OrdinalIgnoreCase);
-    }
-
-    public static string NhanMay(string? machineId, string? tenMay)
-    {
-        var id = machineId?.Trim() ?? string.Empty;
-        if (id.Length == 0)
-        {
-            return string.Empty;
-        }
-
-        var loi = id.Split(':')[0];
-        var ngan = loi.Length <= 6 ? loi : loi[..6];
-        var ten = tenMay?.Trim() ?? string.Empty;
-        return ten.Length == 0 ? ngan : $"{ten} ({ngan})";
-    }
 }

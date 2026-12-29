@@ -396,7 +396,6 @@ public sealed class OrdersO4Tests : IDisposable
         _db.MarkPickupAlertPushed(profile.Id, "shop.stale", 2, pushedDismissed: false);
 
         var hubRequests = new List<(HttpMethod Method, string PathAndQuery, string Body)>();
-        var leaseBlocked = false;
         var hubHandler = new StubHandler(req =>
         {
             var body = req.Content is null ? string.Empty : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
@@ -436,23 +435,6 @@ public sealed class OrdersO4Tests : IDisposable
             if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath == HubRoutes.OrdersPickupAlertsDismiss)
             {
                 return JsonResp(HttpStatusCode.OK, """{"rev":102}""");
-            }
-
-            if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath == HubRoutes.AccountsReserve)
-            {
-                return leaseBlocked
-                    ? JsonResp(HttpStatusCode.OK, """{"granted":[],"blocked":["orders:acc.o4@shop"]}""")
-                    : JsonResp(HttpStatusCode.OK, """{"granted":["orders:acc.o4@shop"],"blocked":[]}""");
-            }
-
-            if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath == HubRoutes.AccountsHeartbeat)
-            {
-                return JsonResp(HttpStatusCode.OK, "{}");
-            }
-
-            if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath == HubRoutes.AccountsRelease)
-            {
-                return JsonResp(HttpStatusCode.OK, "{}");
             }
 
             return JsonResp(HttpStatusCode.NotFound, """{"error":"not-found"}""");
@@ -524,14 +506,7 @@ public sealed class OrdersO4Tests : IDisposable
             Assert.Equal(-32602, d.RootElement.GetProperty("error").GetProperty("code").GetInt32());
         }
 
-        // 2. orders.leaseReserve local fallback (before Hub URL is configured)
-        var localLease = await CallAsync(dispatcher, 4, "orders.leaseReserve", new { profileId = profile.Id });
-        Assert.True(localLease.GetProperty("granted").GetBoolean());
-        Assert.False(localLease.GetProperty("blocked").GetBoolean());
-        Assert.Equal("local", localLease.GetProperty("mode").GetString());
-        Assert.Equal("orders:acc.o4@shop", localLease.GetProperty("accountKey").GetString());
-
-        // 3. orders.pushToGsheet skips when URL missing
+        // 2. orders.pushToGsheet skips when URL missing
         var skippedPush = await CallAsync(dispatcher, 5, "orders.pushToGsheet", new { profileId = profile.Id });
         Assert.True(skippedPush.GetProperty("skipped").GetBoolean());
         Assert.Equal("missing_gsheet_url", skippedPush.GetProperty("skipReason").GetString());
@@ -634,29 +609,7 @@ public sealed class OrdersO4Tests : IDisposable
         Assert.Equal("Hải Phòng", newAfter.Province);
         Assert.Equal(0, newAfter.HubRev);
 
-        // 9. orders.leaseReserve (granted & blocked), orders.leaseHeartbeat, orders.leaseRelease
-        var grantedLease = await CallAsync(dispatcher, 16, "orders.leaseReserve", new { profileId = profile.Id });
-        Assert.True(grantedLease.GetProperty("granted").GetBoolean());
-        Assert.False(grantedLease.GetProperty("blocked").GetBoolean());
-        Assert.Equal("hub", grantedLease.GetProperty("mode").GetString());
-
-        leaseBlocked = true;
-        var blockedLease = await CallAsync(dispatcher, 17, "orders.leaseReserve", new { profileId = profile.Id });
-        Assert.False(blockedLease.GetProperty("granted").GetBoolean());
-        Assert.True(blockedLease.GetProperty("blocked").GetBoolean());
-
-        var hbLease = await CallAsync(dispatcher, 18, "orders.leaseHeartbeat", new { profileId = profile.Id });
-        Assert.True(hbLease.GetProperty("ok").GetBoolean());
-        Assert.Equal("orders:acc.o4@shop", hbLease.GetProperty("accountKey").GetString());
-
-        var relLease = await CallAsync(dispatcher, 19, "orders.leaseRelease", new { profileId = profile.Id });
-        Assert.True(relLease.GetProperty("released").GetBoolean());
-        Assert.Equal("orders:acc.o4@shop", relLease.GetProperty("accountKey").GetString());
-
         foreach (var d in gsheetCalls) d.Dispose();
-        Assert.Contains(hubRequests, r => r.PathAndQuery == HubRoutes.AccountsReserve);
-        Assert.Contains(hubRequests, r => r.PathAndQuery == HubRoutes.AccountsHeartbeat);
-        Assert.Contains(hubRequests, r => r.PathAndQuery == HubRoutes.AccountsRelease);
     }
 
     private static async Task<JsonElement> CallAsync(SidecarDispatcher dispatcher, int id, string method, object? @params = null)

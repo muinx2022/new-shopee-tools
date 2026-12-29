@@ -18,16 +18,86 @@ export interface BrowserProfileDto {
   shopCount: number;
   createdAt: string;
   updatedAt: string;
+  password?: string | null;
+  phone?: string | null;
+  verifyEmail?: string | null;
+  verifyEmailPassword?: string | null;
 }
 
 export interface SaveProfileInput {
   id?: number | null;
   name: string;
-  lane: ProfileLane;
+  lane?: ProfileLane;
   loginType: LoginType;
   subaccountUser?: string | null;
   proxyUrl?: string | null;
   notes?: string | null;
+  password?: string | null;
+  phone?: string | null;
+  verifyEmail?: string | null;
+  verifyEmailPassword?: string | null;
+}
+
+export interface ProfileLaneSessionDto {
+  lane: ProfileLane;
+  partitionKey: string;
+  hasSellerCookie: boolean;
+  hasSubaccountCookie: boolean;
+  hasBuyerCookie: boolean;
+  cookieCount: number;
+  openTabCount: number;
+  attentionRequired: TabAttention;
+}
+
+export interface ProfileSessionInfoDto {
+  profileId: number;
+  hasCookie: boolean;
+  totalCookieCount: number;
+  lanes: ProfileLaneSessionDto[];
+}
+
+export interface ClearProfileCookiesResultDto {
+  profileId: number;
+  clearedLanes: ProfileLane[];
+  clearedCookies: number;
+  closedTabs: number;
+}
+
+export interface AddManualShopInput {
+  profileId: number;
+  shopLogin: string;
+  shopName?: string | null;
+  shopId?: number | null;
+}
+
+export interface OrdersShopPreparedDayRowDto {
+  discoveredShopId: number | null;
+  rowKey: string;
+  shopLogin: string;
+  shopName: string;
+  shopId: number | null;
+  liveCount: number;
+  draftCount: number;
+  violationCount: number;
+  reviewingCount: number;
+  lastSyncAt: string | null;
+  preparedCount: number;
+  hasAddressAlert: boolean;
+}
+
+export interface OrdersPreparedByDayInput {
+  profileId: number;
+  dayKey?: string | null;
+  preferHub?: boolean | null;
+}
+
+export interface OrdersPreparedByDayResultDto {
+  profileId: number;
+  dayKey: string;
+  source: 'hub' | 'local' | string;
+  usedHub: boolean;
+  totalPrepared: number;
+  rows: OrdersShopPreparedDayRowDto[];
 }
 
 export interface DiscoveredShopDto {
@@ -200,12 +270,14 @@ export interface FlowProgressState {
   running: boolean;
   action: string | null;
   message: string;
+  profileId?: number | null;
   currentShop?: string;
   currentIndex?: number;
   total?: number;
   needsHuman?: boolean;
   activeSlots?: FlowSlot[];
   busyProfileIds?: number[];
+  busyModuleProfiles?: Partial<Record<ProfileLane, number[]>>;
 }
 
 export interface ViewportBounds {
@@ -213,6 +285,18 @@ export interface ViewportBounds {
   y: number;
   width: number;
   height: number;
+}
+
+export interface BrowserWindowStateDto {
+  visible: boolean;
+  focused: boolean;
+  minimized: boolean;
+}
+
+export interface BrowserStopAndCloseResultDto {
+  stoppedFlows: boolean;
+  closedTabs: number;
+  windowState: BrowserWindowStateDto;
 }
 
 export interface FlowActionResult {
@@ -1207,6 +1291,7 @@ export interface OrdersListReturnCodesInput {
   search?: string | null;
   limit?: number | null;
   offset?: number | null;
+  profileId?: number | null;
 }
 
 export interface OrdersReturnCodeRowDto {
@@ -1288,7 +1373,7 @@ export interface OrdersCheckRunInput {
   invoiceDir?: string | null;
   redownloadMissingSlips?: boolean;
   pushToGsheet?: boolean;
-  useHubLease?: boolean;
+  isAutoLoop?: boolean;
 }
 
 export type OrdersPickupAddressStatus =
@@ -1304,6 +1389,8 @@ export interface OrdersCheckShopResultDto {
   shopId: number | null;
   shopName: string | null;
   shopLogin: string | null;
+  profileId?: number | null;
+  profileName?: string | null;
   ok: boolean;
   error?: string | null;
   scannedCount: number;
@@ -1326,6 +1413,27 @@ export interface OrdersCheckShopResultDto {
   warnings: string[];
 }
 
+export type OrdersProfileRunState =
+  | 'pending'
+  | 'running'
+  | 'done'
+  | 'needs_human'
+  | 'failed'
+  | 'stopped';
+
+export interface OrdersCheckProfileProgressDto {
+  profileId: number;
+  profileName: string;
+  status: OrdersProfileRunState;
+  currentShopIndex: number;
+  totalShops: number;
+  currentShopName: string | null;
+  okShops: number;
+  failedShops: number;
+  phaseText: string;
+  error?: string | null;
+}
+
 export interface OrdersCheckRunStatusDto {
   running: boolean;
   runId: string | null;
@@ -1339,6 +1447,27 @@ export interface OrdersCheckRunStatusDto {
   startedAt: string | null;
   finishedAt: string | null;
   error?: string | null;
+  parallelCount?: number;
+  totalProfiles?: number;
+  completedProfiles?: number;
+  activeProfileNames?: string[];
+  profileProgress?: OrdersCheckProfileProgressDto[];
+}
+
+export interface OrdersMultiCheckRunInput {
+  profileIds: number[];
+  shopRowKeysByProfile?: Record<number, string[]>;
+  parallelCount?: number;
+  onlyNewPrepare?: boolean;
+  readFinals?: boolean;
+  maxFinals?: number;
+  maxPages?: number;
+  checkReturns?: boolean;
+  reportVisit?: boolean;
+  prepareOrders?: boolean;
+  redownloadMissingSlips?: boolean;
+  pushToGsheet?: boolean;
+  isAutoLoop?: boolean;
 }
 
 export interface OrdersExportCsvRequestDto {
@@ -1406,16 +1535,101 @@ export interface OrdersPickupAlertDto {
   choDay: boolean;
 }
 
+export const PICKUP_PROVINCE_PRESETS = ['Thanh Hóa', 'Hà Nội', 'TP Hồ Chí Minh'] as const;
+export type PickupProvinceOption = (typeof PICKUP_PROVINCE_PRESETS)[number];
+export const DEFAULT_PICKUP_PROVINCE: PickupProvinceOption = 'Thanh Hóa';
+
+export function isAllowedPickupProvince(value: string | null | undefined): value is PickupProvinceOption {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return (PICKUP_PROVINCE_PRESETS as readonly string[]).includes(trimmed);
+}
+
+export function validateOrdersWebhookUrl(url: string | null | undefined): string | null {
+  if (!url || !url.trim()) return null;
+  const u = url.trim();
+  const lower = u.toLowerCase();
+
+  if (lower.includes('api.telegram.org')) {
+    if (!(lower.includes('api.telegram.org/bot') && lower.includes('/sendmessage'))) {
+      return 'URL Telegram phải đúng dạng https://api.telegram.org/bot<token>/sendMessage?chat_id=<id> (đừng dán URL getUpdates).';
+    }
+    const q = u.indexOf('?');
+    let chatId = '';
+    if (q >= 0) {
+      const query = u.slice(q + 1);
+      for (const pair of query.split('&')) {
+        const eq = pair.indexOf('=');
+        const key = eq < 0 ? pair : pair.slice(0, eq);
+        if (key.toLowerCase() === 'chat_id') {
+          chatId = eq < 0 ? '' : decodeURIComponent(pair.slice(eq + 1));
+          break;
+        }
+      }
+    }
+    if (!chatId.trim()) {
+      return 'URL Telegram thiếu ?chat_id=...';
+    }
+    return null;
+  }
+
+  if (
+    lower.includes('hooks.slack.com') ||
+    lower.includes('discord.com/api/webhooks') ||
+    lower.includes('discordapp.com/api/webhooks')
+  ) {
+    return null;
+  }
+
+  return 'URL phải là webhook Slack / Discord / Telegram.';
+}
+
+export interface OrdersNotifyConfigDto {
+  webhookLoiApp: string;
+  webhookDonMoi: string;
+  webhookDonTra: string;
+  updatedAt: string | null;
+}
+
+export interface OrdersSaveNotifyConfigInput {
+  webhookLoiApp?: string | null;
+  webhookDonMoi?: string | null;
+  webhookDonTra?: string | null;
+}
+
+export interface OrdersSaveNotifyConfigResultDto {
+  saved: boolean;
+  config: OrdersNotifyConfigDto;
+}
+
+export interface OrdersTestNotifyWebhookInput {
+  webhookUrl: string;
+  channelLabel?: string | null;
+}
+
+export interface OrdersTestNotifyWebhookResultDto {
+  ok: boolean;
+  channel: string;
+  message: string;
+}
+
 export interface OrdersRecordPickupAlertInput {
   profileId: number;
   shopLogin: string;
   province?: string | null;
+  shopName?: string | null;
+  reason?: string | null;
+  notifySlack?: boolean;
+  throttleRepeat?: boolean;
 }
 
 export interface OrdersRecordPickupAlertResultDto {
   alert: OrdersPickupAlertDto;
   hubPushed: boolean;
   hubError: string | null;
+  slackSent?: boolean;
+  slackThrottled?: boolean;
+  slackError?: string | null;
 }
 
 export interface OrdersDismissPickupAlertInput {
@@ -1597,26 +1811,6 @@ export interface OrdersSyncPickupAlertsResultDto {
   error: string | null;
 }
 
-export interface OrdersLeaseReserveResultDto {
-  granted: boolean;
-  blocked: boolean;
-  accountKey: string;
-  mode: 'hub' | 'local';
-  error: string | null;
-}
-
-export interface OrdersLeaseHeartbeatResultDto {
-  ok: boolean;
-  accountKey: string;
-  error: string | null;
-}
-
-export interface OrdersLeaseReleaseResultDto {
-  released: boolean;
-  accountKey: string;
-  error: string | null;
-}
-
 // ===== Stage 4 Marketing Contracts (v0.8.0, camelCase) =====
 
 export type MktProgramKind = 'km' | 'combo' | 'flash';
@@ -1639,7 +1833,6 @@ export interface MktConfigDto {
   lanChayCuoi: string | null;
   lanThuTuDong: string | null;
   cfgUpdatedAt: string | null;
-  ownerMachine: string;
   comboBat: boolean;
   comboGioBatDau: string;
   comboGioKetThuc: string;
@@ -1685,8 +1878,6 @@ export interface MktSaveConfigInput {
   chonKm?: boolean | null;
   chonCombo?: boolean | null;
   chonFlash?: boolean | null;
-  claimOwner?: boolean | null;
-  keepOwnerMachine?: boolean | null;
   nowLocal?: string | null;
 }
 
@@ -1804,6 +1995,7 @@ export interface MktSyncHubResultDto {
   ok: boolean;
   skipped: boolean;
   pulled: number;
+  created?: number;
   merged: number;
   pushed: number;
   error: string | null;
@@ -1981,6 +2173,7 @@ export interface HarvestSettingsDto {
   pushSourceImagesToHub: boolean;
   localImagesDir: string;
   localVideosDir: string;
+  parallelCount?: number;
 }
 
 export interface HarvestSheetSummaryDto {
@@ -2120,6 +2313,7 @@ export interface OrdersAutoLoopSettingsDto {
   profileIds: number[];
   autoPushDirectory: boolean;
   enableHubCommands: boolean;
+  parallelCount?: number;
 }
 
 export interface OrdersSyncDirectoryInput {
@@ -2265,6 +2459,20 @@ export interface HarvestRequeueFailedResultDto {
   requeued: number;
 }
 
+export interface HarvestSwitchErrorAccountInput {
+  accountId: number;
+  reason?: string;
+  currentUrl?: string | null;
+}
+
+export interface HarvestSwitchErrorAccountResultDto {
+  ok: boolean;
+  switchedAccountId: number;
+  nextAccountId?: number | null;
+  nextAccountName?: string | null;
+  message: string;
+}
+
 export interface HarvestResetSheetsInput {
   workbookPath?: string | null;
   sheetKeys?: string[] | null;
@@ -2276,11 +2484,265 @@ export interface HarvestResetSheetsResultDto {
   totalKeys: number;
 }
 
+export type HarvestProxyRegion = 'random' | 'bac' | 'trung' | 'nam';
+export type HarvestProxyType = 'http' | 'socks5';
+export type HarvestAccountFilter = 'usable' | 'errored' | 'all';
+
+export interface HarvestBuyerAccountDto {
+  id: number;
+  label: string;
+  shopeeAccountLogin: string;
+  username: string;
+  displayName: string;
+  hasPassword: boolean;
+  hasSpcF: boolean;
+  openWithShopeeAccount: boolean;
+  kiotProxyKey: string;
+  region: HarvestProxyRegion;
+  proxyType: HarvestProxyType;
+  manualProxy: string;
+  requireProxy: boolean;
+  ownProxySummary: string;
+  effectiveProxySummary: string;
+  disabled: boolean;
+  lastError: string | null;
+  captchaUrl: string | null;
+  lastUsedTick: number;
+  partitionKey: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HarvestSaveBuyerAccountInput {
+  id?: number | null;
+  label?: string | null;
+  shopeeAccountLogin: string;
+  openWithShopeeAccount?: boolean;
+  kiotProxyKey?: string | null;
+  region?: HarvestProxyRegion | null;
+  proxyType?: HarvestProxyType | null;
+  manualProxy?: string | null;
+  requireProxy?: boolean;
+  disabled?: boolean;
+}
+
+export interface HarvestBulkImportAccountsInput {
+  loginsText: string;
+  proxiesText?: string | null;
+  region?: HarvestProxyRegion | null;
+  proxyType?: HarvestProxyType | null;
+}
+
+export interface HarvestBulkImportAccountsResultDto {
+  addedAccounts: number;
+  updatedAccounts: number;
+  assignedProxies: number;
+  invalidLines: string[];
+  message: string;
+}
+
+export interface HarvestProxyPoolConfigDto {
+  entries: string[];
+  rawText: string;
+  region: HarvestProxyRegion;
+  proxyType: HarvestProxyType;
+  overrideAccountProxy: boolean;
+  kiotCount: number;
+  staticCount: number;
+  warnings: string[];
+}
+
+export interface HarvestSaveProxyPoolInput {
+  rawText: string;
+  region: HarvestProxyRegion;
+  proxyType: HarvestProxyType;
+  overrideAccountProxy: boolean;
+}
+
+export interface HarvestSaveProxyPoolResultDto {
+  ok: boolean;
+  config: HarvestProxyPoolConfigDto;
+  errors: string[];
+  message: string;
+}
+
+export interface HarvestTestProxiesInput {
+  rawText?: string | null;
+  region?: HarvestProxyRegion | null;
+  proxyType?: HarvestProxyType | null;
+}
+
+export interface HarvestProxyTestLineDto {
+  lineNumber: number;
+  kind: 'kiot' | 'static';
+  maskedLabel: string;
+  ok: boolean;
+  ip: string | null;
+  ttlSeconds: number | null;
+  message: string;
+}
+
+export interface HarvestTestProxiesResultDto {
+  ok: boolean;
+  results: HarvestProxyTestLineDto[];
+  errors: string[];
+  summaryText: string;
+}
+
+export interface HarvestResolveAccountProxyInput {
+  accountId: number;
+  preferFresh?: boolean;
+  avoidProxyUrl?: string | null;
+}
+
+export interface HarvestResolveAccountProxyResultDto {
+  ok: boolean;
+  source: 'kiot' | 'manual' | 'direct' | 'blocked';
+  proxyUrl: string | null;
+  maskedProxy: string;
+  realIp: string | null;
+  ttlSeconds: number | null;
+  isKeyFatal: boolean;
+  error: string | null;
+}
+
+export interface HarvestAcquireCheckProxyInput {
+  rawLines: string[];
+  region?: HarvestProxyRegion | null;
+  proxyType?: HarvestProxyType | null;
+}
+
+export interface HarvestAcquireCheckProxyResultDto {
+  ok: boolean;
+  source: 'kiot' | 'static' | 'none' | 'error';
+  proxyUrl: string | null;
+  maskedProxy: string;
+  ip: string | null;
+  cooldownWaitMs: number;
+  isKeyFatal: boolean;
+  error: string | null;
+}
+
+export interface HarvestMarkAccountStateInput {
+  accountId: number;
+  disabled?: boolean | null;
+  lastError?: string | null;
+  clearLastError?: boolean;
+  captchaUrl?: string | null;
+  clearCaptchaUrl?: boolean;
+  touchLastUsed?: boolean;
+}
+
+export interface HarvestAccountsBundleDto {
+  accounts: HarvestBuyerAccountDto[];
+  proxyPool: HarvestProxyPoolConfigDto;
+  legacyAvailable: boolean;
+  legacySourceSummary: string | null;
+}
+
+export interface HarvestImportLegacyResultDto {
+  ok: boolean;
+  importedAccounts: number;
+  updatedAccounts: number;
+  importedPoolProxies: number;
+  importedSessions?: number;
+  message: string;
+}
+
+export interface HarvestLegacyCookieDto {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  secure: boolean;
+  httpOnly: boolean;
+  sameSite: string;
+  expirationDate: number | null;
+}
+
+export interface HarvestLegacyAccountCookiesDto {
+  accountId: number;
+  legacyId: string;
+  cookies: HarvestLegacyCookieDto[];
+}
+
+export interface HarvestReadLegacyProfileCookiesInput {
+  accountIds?: number[];
+}
+
+export interface HarvestReadLegacyProfileCookiesResultDto {
+  accounts: HarvestLegacyAccountCookiesDto[];
+}
+
+export interface HarvestCheckSettingsDto {
+  accountsText: string;
+  proxyListText: string;
+  lanes: number;
+  holdSeconds: number;
+}
+
+export interface HarvestCheckOkRowDto {
+  id: number;
+  loginLine: string;
+  username: string;
+  partitionKey: string;
+  checkedAt: string;
+  statusText: string;
+}
+
+export interface HarvestRecordCheckOkInput {
+  loginLine: string;
+  username: string;
+  partitionKey: string;
+  statusText?: string | null;
+}
+
+export interface HarvestPromoteCheckOkItemDto {
+  checkOkId: number;
+  partitionKeyFrom: string;
+  buyerAccount: HarvestBuyerAccountDto;
+}
+
+export interface HarvestCheckRunInput {
+  accountsText: string;
+  proxyListText: string;
+  lanes: number;
+  holdSeconds?: number;
+  region?: HarvestProxyRegion;
+  proxyType?: HarvestProxyType;
+}
+
+export interface HarvestCheckRunStatusDto {
+  running: boolean;
+  runId: string | null;
+  lanes: number;
+  processed: number;
+  total: number;
+  okCount: number;
+  wrongPasswordCount: number;
+  needsManualCount: number;
+  errorCount: number;
+  remainingAccountsText: string;
+  phaseText: string;
+  message: string;
+  ok: boolean;
+}
+
+export interface HarvestSaveCheckedOkResultDto {
+  added: number;
+  updated: number;
+  copiedCookieAccounts: number;
+  missingSessionCount: number;
+  message: string;
+}
+
 export interface HarvestRunInput {
-  profileIds: number[];
+  accountIds?: number[] | null;
+  profileIds?: number[];
   sheetKeys?: string[];
   workbookPath?: string | null;
   maxAgeDays?: number | null;
+  parallelCount?: number;
 }
 
 export interface HarvestSheetProgressDto {
@@ -2300,6 +2762,13 @@ export interface HarvestRunStatusDto {
   runId: string | null;
   currentProfileId: number | null;
   currentProfileName: string | null;
+  currentAccountId?: number | null;
+  currentAccountName?: string | null;
+  currentProxyMasked?: string | null;
+  activeAccountCount?: number;
+  parallelCount?: number;
+  quarantinedAccountIds?: number[];
+  failedAccountIds?: number[];
   currentSheet: string | null;
   currentRow: number | null;
   currentUrl: string | null;
@@ -2338,19 +2807,75 @@ export interface JsonRpcResponse<T = unknown> {
   error?: JsonRpcErrorObject;
 }
 
+export const DEFAULT_UPDATER_GITHUB_REPO = 'muinx2022/new-shopee-tools';
+
+export type AppUpdaterStage =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'up-to-date'
+  | 'unsupported'
+  | 'error';
+
+export interface AppUpdateStatusDto {
+  stage: AppUpdaterStage;
+  isPackaged: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  releaseNotes: string | null;
+  releaseDate: string | null;
+  downloadPercent: number | null;
+  transferredBytes: number;
+  totalBytes: number;
+  downloadedFilePath: string | null;
+  githubRepo: string;
+  autoCheck: boolean;
+  autoDownload: boolean;
+  lastCheckedAt: string | null;
+  error: string | null;
+}
+
+export interface AppUpdateConfigDto {
+  githubRepo: string;
+  autoCheck: boolean;
+  autoDownload: boolean;
+}
+
+export interface SaveAppUpdateConfigInput {
+  githubRepo?: string;
+  autoCheck?: boolean;
+  autoDownload?: boolean;
+}
+
 export interface ShopeeShellApi {
   sidecar: {
     ping: () => Promise<SidecarPingResultDto>;
     getStatus: () => Promise<{ connected: boolean; lastError: string | null; info: SidecarPingResultDto | null }>;
   };
+  updater: {
+    getStatus: () => Promise<AppUpdateStatusDto>;
+    getConfig: () => Promise<AppUpdateConfigDto>;
+    saveConfig: (input: SaveAppUpdateConfigInput) => Promise<AppUpdateConfigDto>;
+    checkForUpdates: (opts?: { manual?: boolean }) => Promise<AppUpdateStatusDto>;
+    downloadUpdate: () => Promise<AppUpdateStatusDto>;
+    installAndRestart: () => Promise<{ ok: boolean; error: string | null }>;
+  };
   profiles: {
     list: () => Promise<BrowserProfileDto[]>;
     save: (input: SaveProfileInput) => Promise<BrowserProfileDto>;
     delete: (id: number) => Promise<{ deleted: boolean }>;
+    getSessionInfo: (profileId: number) => Promise<ProfileSessionInfoDto>;
+    clearCookies: (profileId: number, lane?: ProfileLane) => Promise<ClearProfileCookiesResultDto>;
   };
   shops: {
     list: (profileId?: number) => Promise<DiscoveredShopDto[]>;
     getLatestSnapshot: (shopId: number, sampleLimit?: number) => Promise<SyncLatestSnapshotResultDto>;
+    addManual: (input: AddManualShopInput) => Promise<DiscoveredShopDto>;
+    delete: (profileId: number, discoveredShopId: number) => Promise<{ deleted: boolean }>;
+    forgetPinned: (profileId: number) => Promise<{ deletedCount: number }>;
   };
   productMan: {
     publishDrafts: (
@@ -2451,12 +2976,13 @@ export interface ShopeeShellApi {
     testConnection: () => Promise<HubTestResultDto>;
   };
   browser: {
-    openSubaccount: (profileId: number) => Promise<TabStateDto>;
-    openPortalShop: (profileId: number) => Promise<TabStateDto>;
-    openUrl: (profileId: number, url: string) => Promise<TabStateDto>;
+    openSubaccount: (profileId: number, lane?: ProfileLane) => Promise<TabStateDto>;
+    openPortalShop: (profileId: number, lane?: ProfileLane) => Promise<TabStateDto>;
+    openUrl: (profileId: number, url: string, lane?: ProfileLane) => Promise<TabStateDto>;
     listTabs: () => Promise<{ tabs: TabStateDto[]; activeTabId: string | null }>;
     activateTab: (tabId: string) => Promise<void>;
     closeTab: (tabId: string) => Promise<void>;
+    closeAllTabs: () => Promise<number>;
     navigate: (tabId: string, url: string) => Promise<void>;
     goBack: (tabId: string) => Promise<void>;
     goForward: (tabId: string) => Promise<void>;
@@ -2464,6 +2990,10 @@ export interface ShopeeShellApi {
     toggleDevTools: (tabId: string) => Promise<void>;
     setViewportBounds: (bounds: ViewportBounds) => Promise<void>;
     setOverlayVisible: (visible: boolean) => Promise<void>;
+    getWindowState: () => Promise<BrowserWindowStateDto>;
+    showWindow: () => Promise<BrowserWindowStateDto>;
+    hideWindow: () => Promise<BrowserWindowStateDto>;
+    stopAndClose: () => Promise<BrowserStopAndCloseResultDto>;
   };
   flows: {
     gotoSellerCentre: (profileId: number) => Promise<FlowActionResult>;
@@ -2483,7 +3013,9 @@ export interface ShopeeShellApi {
     getProgress: () => Promise<FlowProgressState>;
   };
   orders: {
+    readShopList: (profileId: number) => Promise<FlowActionResult>;
     startCheck: (input: OrdersCheckRunInput) => Promise<FlowActionResult>;
+    startMultiCheck: (input: OrdersMultiCheckRunInput) => Promise<FlowActionResult>;
     getCheckStatus: () => Promise<OrdersCheckRunStatusDto>;
     stopCheck: () => Promise<FlowActionResult>;
     listShopStates: (profileId?: number | null) => Promise<{ states: OrdersShopStateDto[] }>;
@@ -2512,12 +3044,16 @@ export interface ShopeeShellApi {
       input: OrdersSaveGsheetConfigInput
     ) => Promise<OrdersSaveGsheetConfigResultDto>;
     pullGsheetConfigFromHub: () => Promise<OrdersPullGsheetConfigResultDto>;
+    getNotifyConfig: () => Promise<OrdersNotifyConfigDto>;
+    saveNotifyConfig: (input: OrdersSaveNotifyConfigInput) => Promise<OrdersSaveNotifyConfigResultDto>;
+    testNotifyWebhook: (input: OrdersTestNotifyWebhookInput) => Promise<OrdersTestNotifyWebhookResultDto>;
     pushToGsheet: (input?: OrdersPushToGsheetInput) => Promise<OrdersGsheetPushResultDto>;
     resetGsheetFlags: (
       input?: OrdersResetGsheetFlagsInput
     ) => Promise<OrdersResetGsheetFlagsResultDto>;
     syncPickupAlerts: (profileId: number) => Promise<OrdersSyncPickupAlertsResultDto>;
     getDashboardStats: (input: OrdersDashboardStatsInput) => Promise<OrdersDashboardStatsDto>;
+    getPreparedByDay: (input: OrdersPreparedByDayInput) => Promise<OrdersPreparedByDayResultDto>;
     getAutoLoopSettings: () => Promise<OrdersAutoLoopSettingsDto>;
     saveAutoLoopSettings: (
       input: OrdersAutoLoopSettingsDto
@@ -2532,6 +3068,7 @@ export interface ShopeeShellApi {
     saveSettings: (input: MktGlobalSettingsDto) => Promise<MktGlobalSettingsDto>;
     listProfiles: () => Promise<MktProfileSummaryDto[]>;
     importProfiles: () => Promise<MktImportProfilesResultDto>;
+    readShopList: (profileId: number) => Promise<FlowActionResult>;
     getConfig: (profileId: number) => Promise<MktConfigDto>;
     saveConfig: (input: MktSaveConfigInput) => Promise<MktConfigDto>;
     listShopResultsByDay: (input: MktListShopResultsByDayInput) => Promise<MktShopDayRowDto[]>;
@@ -2555,9 +3092,31 @@ export interface ShopeeShellApi {
     startRun: (input: HarvestRunInput) => Promise<HarvestRunStatusDto>;
     stopRun: () => Promise<FlowActionResult>;
     getRunStatus: () => Promise<HarvestRunStatusDto>;
+    switchErrorAccount: (input: HarvestSwitchErrorAccountInput) => Promise<HarvestSwitchErrorAccountResultDto>;
+    getAccountsBundle: () => Promise<HarvestAccountsBundleDto>;
+    saveAccount: (input: HarvestSaveBuyerAccountInput) => Promise<HarvestBuyerAccountDto>;
+    deleteAccounts: (accountIds: number[]) => Promise<{ deleted: number }>;
+    reenableAccounts: (accountIds: number[]) => Promise<{ updated: number }>;
+    bulkImportAccounts: (input: HarvestBulkImportAccountsInput) => Promise<HarvestBulkImportAccountsResultDto>;
+    importLegacyAccounts: (customFilePath?: string | null) => Promise<HarvestImportLegacyResultDto>;
+    pickLegacyJsonFile: () => Promise<string | null>;
+    saveProxyPool: (input: HarvestSaveProxyPoolInput) => Promise<HarvestSaveProxyPoolResultDto>;
+    testProxies: (input?: HarvestTestProxiesInput) => Promise<HarvestTestProxiesResultDto>;
+    openAccountBrowser: (input: { accountId: number; target?: 'login' | 'captcha' | 'home'; autoLogin?: boolean }) => Promise<FlowActionResult>;
+    clearAccountCookies: (accountId: number) => Promise<{ clearedCookies: number; closedTabs: number }>;
+    getAccountSessionStatuses: (accountIds?: number[]) => Promise<Record<number, { hasSessionCookie: boolean; cookieCount: number }>>;
+    getCheckSettings: () => Promise<HarvestCheckSettingsDto>;
+    saveCheckSettings: (input: HarvestCheckSettingsDto) => Promise<HarvestCheckSettingsDto>;
+    listCheckOkAccounts: () => Promise<HarvestCheckOkRowDto[]>;
+    deleteCheckOkAccounts: (ids: number[]) => Promise<{ deleted: number }>;
+    saveCheckedOkToPool: (ids: number[]) => Promise<HarvestSaveCheckedOkResultDto>;
+    startCheckAccounts: (input: HarvestCheckRunInput) => Promise<HarvestCheckRunStatusDto>;
+    stopCheckAccounts: () => Promise<FlowActionResult>;
+    getCheckAccountsStatus: () => Promise<HarvestCheckRunStatusDto>;
   };
   events: {
     onTabsChanged: (cb: (payload: { tabs: TabStateDto[]; activeTabId: string | null }) => void) => () => void;
+    onBrowserWindowState: (cb: (state: BrowserWindowStateDto) => void) => () => void;
     onLog: (cb: (entry: FlowLogEntry) => void) => () => void;
     onProgress: (cb: (state: FlowProgressState) => void) => () => void;
     onShopsChanged: (cb: (profileId: number) => void) => () => void;
@@ -2566,8 +3125,11 @@ export interface ShopeeShellApi {
     onMktLog: (cb: (entry: FlowLogEntry) => void) => () => void;
     onHarvestStatusChanged: (cb: (status: HarvestRunStatusDto) => void) => () => void;
     onHarvestLog: (cb: (entry: FlowLogEntry) => void) => () => void;
+    onHarvestCheckStatusChanged: (cb: (status: HarvestCheckRunStatusDto) => void) => () => void;
+    onHarvestCheckLog: (cb: (entry: FlowLogEntry) => void) => () => void;
     onOrdersAutoLoopStatus: (cb: (status: OrdersAutoLoopStatusDto) => void) => () => void;
     onPmAutoDeleteStatus: (cb: (status: PmAutoDeleteWorkerStatusDto) => void) => () => void;
+    onUpdaterStatus: (cb: (status: AppUpdateStatusDto) => void) => () => void;
   };
 }
 

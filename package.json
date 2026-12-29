@@ -1,7 +1,11 @@
 {
   "name": "new-shopee-tools",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.1.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/muinx2022/new-shopee-tools.git"
+  },
   "packageManager": "pnpm@9.15.4",
   "scripts": {
     "dev": "pnpm --filter @new-shopee-tools/shared-contracts build && pnpm --filter @new-shopee-tools/browser-shell dev",
@@ -9,7 +13,10 @@
     "typecheck": "pnpm --filter @new-shopee-tools/shared-contracts build && pnpm -r typecheck",
     "test": "pnpm --filter @new-shopee-tools/shared-contracts build && pnpm -r test",
     "smoke": "pnpm --filter @new-shopee-tools/browser-shell smoke",
-    "package:dir": "pnpm --filter @new-shopee-tools/browser-shell build && pnpm --filter @new-shopee-tools/browser-shell package:dir",
+    "package:dir": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 -DirOnly",
+    "sidecar:publish": "dotnet publish sidecar/Shopee.Sidecar/Shopee.Sidecar.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o sidecar/Shopee.Sidecar/bin/Publish/win-x64",
+    "dist:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1",
+    "release:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 -Publish",
     "shortcut": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/create-desktop-shortcut.ps1"
   },
   "pnpm": {

@@ -3,7 +3,10 @@ import { basename, extname, join } from 'node:path';
 import { app, session, type AuthInfo, type Session, type WebContents } from 'electron';
 import type { BrowserProfileDto } from '@new-shopee-tools/shared-contracts';
 import { buildCleanChromeUserAgent } from './chromium-flags';
+import { resolvePartitionKeyForLane, toRuntimeProfile } from './profile-partition';
 import { parseProxyUrl } from './proxy-utils';
+
+export { resolvePartitionKeyForLane, toRuntimeProfile };
 
 const ACCEPT_LANGUAGE = 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7';
 const PROXY_BYPASS_RULES = 'localhost;127.0.0.1;[::1];<local>';
@@ -73,16 +76,29 @@ export class SessionManager {
       this.downloadHookedPartitions.add(profile.partitionKey);
       ses.on('will-download', (_event, item) => {
         try {
-          const downloadDir = join(app.getPath('userData'), 'downloads', String(profile.id));
-          mkdirSync(downloadDir, { recursive: true });
-          const targetPath = uniqueDownloadPath(downloadDir, item.getFilename());
-          item.setSavePath(targetPath);
+          const existingSavePath = typeof item.getSavePath === 'function' ? item.getSavePath() : '';
+          let targetPath = existingSavePath;
+          if (!existingSavePath) {
+            const downloadDir = join(
+              app.getPath('userData'),
+              'downloads',
+              `profile-${profile.id}-${profile.lane}`
+            );
+            mkdirSync(downloadDir, { recursive: true });
+            targetPath = uniqueDownloadPath(downloadDir, item.getFilename());
+            item.setSavePath(targetPath);
+          }
           this.logger.info('download', `[${profile.name}] Bắt đầu tải: ${basename(targetPath)}`);
           item.once('done', (_e, state) => {
+            const finalPath =
+              (typeof item.getSavePath === 'function' && item.getSavePath()) || targetPath;
             if (state === 'completed') {
-              this.logger.info('download', `[${profile.name}] Đã tải xong: ${targetPath}`);
+              this.logger.info('download', `[${profile.name}] Đã tải xong: ${finalPath}`);
             } else {
-              this.logger.warn('download', `[${profile.name}] Tải kết thúc trạng thái ${state}: ${basename(targetPath)}`);
+              this.logger.warn(
+                'download',
+                `[${profile.name}] Tải kết thúc trạng thái ${state}: ${basename(finalPath)}`
+              );
             }
           });
         } catch (err) {
@@ -166,5 +182,63 @@ export class SessionManager {
     const domainMatches = await ses.cookies.get({ domain: 'shopee.vn', name });
     const preferred = domainMatches.find((c) => (c.domain ?? '').includes('banhang')) ?? domainMatches[0];
     return preferred?.value ?? '';
+  }
+
+  async inspectPartitionShopeeCookies(partitionKey: string): Promise<{
+    hasSellerCookie: boolean;
+    hasSubaccountCookie: boolean;
+    hasBuyerCookie: boolean;
+    cookieCount: number;
+  }> {
+    const ses = session.fromPartition(partitionKey, { cache: true });
+    const allCookies = await ses.cookies.get({});
+    const shopeeCookies = allCookies.filter((c) => {
+      const domain = (c.domain ?? '').toLowerCase();
+      return domain.includes('shopee.vn') || domain.includes('shopee.com');
+    });
+
+    let hasSellerCookie = false;
+    let hasSubaccountCookie = false;
+    let hasBuyerCookie = false;
+
+    for (const c of shopeeCookies) {
+      const domain = (c.domain ?? '').toLowerCase();
+      const name = (c.name ?? '').toUpperCase();
+      const hasValue = typeof c.value === 'string' && c.value.trim().length > 0;
+      if (!hasValue) continue;
+
+      if (
+        (name === 'SPC_CDS' || name === 'SPC_EC') &&
+        (domain.includes('banhang.shopee.vn') ||
+          (domain.includes('shopee.vn') && !domain.includes('subaccount')))
+      ) {
+        hasSellerCookie = true;
+      }
+
+      if (domain.includes('subaccount.shopee.com')) {
+        hasSubaccountCookie = true;
+      }
+
+      if (
+        domain.includes('shopee.vn') &&
+        (name === 'SPC_ST' || name === 'SPC_EC' || name === 'SPC_U')
+      ) {
+        hasBuyerCookie = true;
+      }
+    }
+
+    return {
+      hasSellerCookie,
+      hasSubaccountCookie,
+      hasBuyerCookie,
+      cookieCount: shopeeCookies.length
+    };
+  }
+
+  async clearPartitionCookies(partitionKey: string): Promise<number> {
+    const ses = session.fromPartition(partitionKey, { cache: true });
+    const existing = await ses.cookies.get({});
+    await ses.clearStorageData({ storages: ['cookies'] });
+    return existing.length;
   }
 }

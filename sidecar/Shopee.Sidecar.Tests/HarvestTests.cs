@@ -676,6 +676,29 @@ public sealed class HarvestTests : IDisposable
         Assert.Equal(1, reset.GetProperty("clearedDone").GetInt32());
     }
 
+    [Fact]
+    public void HarvestSettings_ParallelCount_PersistsAndClampsTo1Through5()
+    {
+        var defaults = _db.GetHarvestSettings();
+        Assert.Equal(1, defaults.ParallelCount);
+
+        var saved = _db.SaveHarvestSettings(defaults with { ParallelCount = 3 });
+        Assert.Equal(3, saved.ParallelCount);
+        Assert.Equal(3, _db.GetHarvestSettings().ParallelCount);
+
+        var clampedHigh = _db.SaveHarvestSettings(saved with { ParallelCount = 99 });
+        Assert.Equal(5, clampedHigh.ParallelCount);
+        Assert.Equal(5, _db.GetHarvestSettings().ParallelCount);
+
+        var clampedZero = _db.SaveHarvestSettings(saved with { ParallelCount = 0 });
+        Assert.Equal(1, clampedZero.ParallelCount);
+        Assert.Equal(1, _db.GetHarvestSettings().ParallelCount);
+
+        var clampedNeg = _db.SaveHarvestSettings(saved with { ParallelCount = -4 });
+        Assert.Equal(1, clampedNeg.ParallelCount);
+        Assert.Equal(1, _db.GetHarvestSettings().ParallelCount);
+    }
+
     private static async Task<JsonElement> CallRpcAsync(SidecarDispatcher dispatcher, string method, object? @params = null)
     {
         var reqJson = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method, @params }, SidecarJson.Options);

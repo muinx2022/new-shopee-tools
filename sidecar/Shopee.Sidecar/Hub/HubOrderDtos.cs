@@ -131,6 +131,18 @@ public sealed class OrdersPickupAlertItem
 }
 
 /// <summary>
+/// Body for <c>POST /api/orders/app-alert</c>.
+/// </summary>
+public sealed class OrdersAppAlertRequest
+{
+    public string Kind { get; set; } = string.Empty;
+    public string? MachineName { get; set; }
+    public string? AccountLabel { get; set; }
+    public string? ShopName { get; set; }
+    public string? Detail { get; set; }
+}
+
+/// <summary>
 /// Shared Orders module configuration (<c>GET/POST /orders-config</c>), matching
 /// <c>Shopee.Core.Coordination.OrdersSharedConfig</c>.
 /// </summary>
@@ -140,22 +152,6 @@ public sealed class OrdersSharedConfig
     public string? GsheetTabName { get; set; }
     public string? GsheetSheet2 { get; set; }
 }
-
-/// <summary>
-/// Body for <c>POST /accounts/reserve</c>, matching <c>Shopee.Core.Coordination.AccountReserveRequest</c>.
-/// </summary>
-public sealed record AccountReserveRequest(List<string> AccountIds, string MachineId, string Hostname);
-
-/// <summary>
-/// Response for <c>POST /accounts/reserve</c>, matching <c>Shopee.Core.Coordination.AccountReserveResponse</c>.
-/// </summary>
-public sealed record AccountReserveResponse(List<string> Granted, List<string> Blocked);
-
-/// <summary>
-/// Body for <c>POST /accounts/release</c> and <c>POST /accounts/heartbeat</c>, matching
-/// <c>Shopee.Core.Coordination.AccountReleaseRequest</c>.
-/// </summary>
-public sealed record AccountReleaseRequest(List<string> AccountIds, string MachineId);
 
 /// <summary>
 /// Breakdown row returned by Hub <c>GET /api/orders/stats</c>.
@@ -212,7 +208,12 @@ public sealed record OrdersAccountMirrorItemDto(
     string SessionState,
     List<OrdersShopMirrorItemDto> Shops,
     bool VerifyFailed,
-    DateTimeOffset? LastSyncAt);
+    DateTimeOffset? LastSyncAt)
+{
+    public string Password { get; init; } = string.Empty;
+    public string VerifyEmail { get; init; } = string.Empty;
+    public string VerifyEmailPassword { get; init; } = string.Empty;
+}
 
 /// <summary>Body for <c>POST /orders/accounts</c>.</summary>
 public sealed record OrdersAccountsPushRequest(
@@ -223,7 +224,19 @@ public sealed record OrdersAccountsPushRequest(
 /// <summary>Entry returned by <c>GET /orders/accounts/directory</c>.</summary>
 public sealed record OrdersDirectoryAccountDto(
     string Login,
-    List<OrdersShopMirrorItemDto> Shops);
+    List<OrdersShopMirrorItemDto> Shops)
+{
+    public string Password { get; init; } = string.Empty;
+    public string VerifyEmail { get; init; } = string.Empty;
+    public string VerifyEmailPassword { get; init; } = string.Empty;
+}
+
+/// <summary>Item returned by <c>GET /prepare-stats</c>.</summary>
+public sealed class HubPrepareStatItem
+{
+    public string ShopUsername { get; set; } = string.Empty;
+    public int Count { get; set; }
+}
 
 /// <summary>Body for <c>POST /machines/heartbeat</c>.</summary>
 public sealed record MachineHeartbeatRequest(

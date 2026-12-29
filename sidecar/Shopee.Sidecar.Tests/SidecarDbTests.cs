@@ -473,4 +473,202 @@ public sealed class SidecarDbTests : IDisposable
         Assert.Equal(555666777, shopsAgain.Single(s => s.RowKey == "555666777").ShopId);
         Assert.Equal("fallback_login_555", shopsAgain.Single(s => s.RowKey == "555666777").ShopName);
     }
+
+    [Fact]
+    public void MigrateUnifiedAccountsV1_DeduplicatesPerLaneProfilesPreservingShopsConfigsAndXemId()
+    {
+        var rawDir = Path.Combine(_tempDir, "migrate-raw-db");
+        Directory.CreateDirectory(rawDir);
+        var rawDbPath = Path.Combine(rawDir, "sidecar.db");
+        var now = DateTimeOffset.UtcNow.ToString("O");
+
+        using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = rawDbPath }.ToString()))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"""
+                PRAGMA foreign_keys=ON;
+
+                CREATE TABLE browser_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    lane TEXT NOT NULL,
+                    login_type TEXT NOT NULL,
+                    subaccount_user TEXT NULL,
+                    proxy_url TEXT NULL,
+                    notes TEXT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE discovered_shops (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL,
+                    row_key TEXT NOT NULL,
+                    shop_id INTEGER NULL,
+                    shop_name TEXT NULL,
+                    shop_login TEXT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    last_sync_at TEXT NULL,
+                    live_count INTEGER NOT NULL DEFAULT 0,
+                    draft_count INTEGER NOT NULL DEFAULT 0,
+                    violation_count INTEGER NOT NULL DEFAULT 0,
+                    reviewing_count INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(profile_id, row_key),
+                    FOREIGN KEY (profile_id) REFERENCES browser_profiles(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE pm_shop_export_configs (
+                    discovered_shop_id INTEGER PRIMARY KEY,
+                    image_key TEXT NOT NULL,
+                    stock_per_variation INTEGER NOT NULL DEFAULT 3369,
+                    weight_grams INTEGER NOT NULL DEFAULT 200,
+                    length_cm INTEGER NOT NULL DEFAULT 10,
+                    width_cm INTEGER NOT NULL DEFAULT 10,
+                    height_cm INTEGER NOT NULL DEFAULT 10,
+                    manual_sheet TEXT NOT NULL DEFAULT '',
+                    is_excel_exported INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (discovered_shop_id) REFERENCES discovered_shops(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE marketing_configs (
+                    profile_id INTEGER PRIMARY KEY,
+                    tu_dong INTEGER NOT NULL DEFAULT 0,
+                    so_ngay INTEGER NOT NULL DEFAULT 3,
+                    phan_tram INTEGER NOT NULL DEFAULT 5,
+                    gio_bat_dau TEXT NOT NULL DEFAULT '09:30',
+                    gio_ket_thuc TEXT NOT NULL DEFAULT '10:30',
+                    lan_chay_cuoi TEXT NULL,
+                    lan_thu_tu_dong TEXT NULL,
+                    cfg_updated_at TEXT NULL,
+                    owner_machine TEXT NOT NULL DEFAULT '',
+                    combo_bat INTEGER NOT NULL DEFAULT 0,
+                    combo_gio_bat_dau TEXT NOT NULL DEFAULT '11:00',
+                    combo_gio_ket_thuc TEXT NOT NULL DEFAULT '12:00',
+                    combo_loai INTEGER NOT NULL DEFAULT 3,
+                    combo_mua_sl INTEGER NOT NULL DEFAULT 2,
+                    combo_giam INTEGER NOT NULL DEFAULT 2000,
+                    combo_gioi_han INTEGER NOT NULL DEFAULT 3,
+                    combo_lan_chay_cuoi TEXT NULL,
+                    combo_lan_thu_tu_dong TEXT NULL,
+                    flash_bat INTEGER NOT NULL DEFAULT 0,
+                    flash_lan_chay_cuoi TEXT NULL,
+                    flash_lan_thu_tu_dong TEXT NULL,
+                    flash_phan_tram_giam INTEGER NOT NULL DEFAULT 5,
+                    flash_so_luong_tham_gia INTEGER NOT NULL DEFAULT 10,
+                    flash_che_do INTEGER NOT NULL DEFAULT 0,
+                    chon_km INTEGER NOT NULL DEFAULT 1,
+                    chon_combo INTEGER NOT NULL DEFAULT 0,
+                    chon_flash INTEGER NOT NULL DEFAULT 0,
+                    auto_attempt_day TEXT NULL,
+                    auto_attempts_km INTEGER NOT NULL DEFAULT 0,
+                    auto_attempts_combo INTEGER NOT NULL DEFAULT 0,
+                    auto_attempts_flash INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (profile_id) REFERENCES browser_profiles(id) ON DELETE CASCADE
+                );
+
+                INSERT INTO browser_profiles (id, name, lane, login_type, subaccount_user, proxy_url, notes, created_at, updated_at)
+                VALUES
+                    (2, 'hoangdh200392:muinx4', 'xem', 'subaccount', NULL, NULL, 'keeper-note', '{now}', '{now}'),
+                    (4, 'hoangdh200392:muinx4', 'marketing', 'subaccount', NULL, 'http://proxy-from-mkt', 'mkt-note', '{now}', '{now}');
+
+                INSERT INTO discovered_shops (id, profile_id, row_key, shop_id, shop_name, shop_login, last_seen_at, last_sync_at, live_count, draft_count, violation_count, reviewing_count)
+                VALUES
+                    (10, 2, 'rk-1', 101, 'Shop One', 'shop1', '{now}', NULL, 2, 0, 0, 0),
+                    (11, 2, 'rk-2', NULL, '', NULL, '{now}', NULL, 0, 0, 0, 0),
+                    (20, 4, 'rk-1', 101, 'Shop One', 'shop1', '{now}', '{now}', 9, 1, 0, 0),
+                    (21, 4, 'rk-2', 202, 'Shop Two', 'shop2', '{now}', NULL, 4, 0, 0, 0);
+
+                INSERT INTO pm_shop_export_configs (discovered_shop_id, image_key, stock_per_variation, weight_grams, length_cm, width_cm, height_cm, manual_sheet, is_excel_exported, updated_at)
+                VALUES (21, 'img-key-202', 500, 300, 12, 12, 12, 'Sheet2', 1, '{now}');
+
+                INSERT INTO marketing_configs (profile_id, tu_dong, phan_tram, cfg_updated_at, owner_machine)
+                VALUES
+                    (2, 0, 5, NULL, ''),
+                    (4, 1, 15, '2026-12-20T00:00:00Z', 'PC-MKT');
+
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES ('{SidecarDb.SettingKeyOrdersAutoLoop}', @autoLoopJson, '{now}');
+                """;
+            cmd.Parameters.AddWithValue(
+                "@autoLoopJson",
+                """{"enabled":true,"intervalMinutes":10,"profileIds":[4],"autoPushDirectory":true,"enableHubCommands":false,"parallelCount":1}""");
+            cmd.ExecuteNonQuery();
+        }
+
+        var migrated = new SidecarDb(rawDir);
+
+        var profiles = migrated.ListProfiles();
+        var single = Assert.Single(profiles);
+        Assert.Equal(2, single.Id);
+        Assert.Equal("xem", single.Lane);
+        Assert.Equal("hoangdh200392:muinx4", single.SubaccountUser);
+        Assert.Equal("http://proxy-from-mkt", single.ProxyUrl);
+        Assert.Equal("keeper-note", single.Notes);
+        Assert.Equal(2, single.ShopCount);
+
+        var shops = migrated.ListShops(2);
+        var s1 = shops.Single(s => s.RowKey == "rk-1");
+        Assert.Equal(101, s1.ShopId);
+        Assert.Equal(9, s1.LiveCount);
+        Assert.Equal(1, s1.DraftCount);
+        Assert.NotNull(s1.LastSyncAt);
+
+        var s2 = shops.Single(s => s.RowKey == "rk-2");
+        Assert.Equal(202, s2.ShopId);
+        Assert.Equal("Shop Two", s2.ShopName);
+        Assert.Equal("shop2", s2.ShopLogin);
+        Assert.Equal(4, s2.LiveCount);
+
+        var exportShop2 = migrated.ListPmExportShops().Single(s => s.DiscoveredShopId == s2.Id);
+        Assert.Equal("img-key-202", exportShop2.ImageKey);
+        Assert.Equal(500, exportShop2.StockPerVariation);
+        Assert.Equal("Sheet2", exportShop2.ManualSheet);
+
+        var autoLoop = migrated.GetOrdersAutoLoopSettings();
+        Assert.Equal([2L], autoLoop.ProfileIds);
+
+        var mktProfiles = migrated.ListMarketingProfiles();
+        var mktSingle = Assert.Single(mktProfiles);
+        Assert.Equal(2, mktSingle.ProfileId);
+        Assert.Equal("persist:profile-2-marketing", mktSingle.PartitionKey);
+        Assert.True(mktSingle.Config.TuDong);
+        Assert.Equal(15, mktSingle.Config.PhanTram);
+
+        Assert.Equal("1", migrated.GetAppSetting(SidecarDb.SettingKeySchemaUnifiedAccountsV1));
+
+        // Reopening is idempotent.
+        var reopened = new SidecarDb(rawDir);
+        Assert.Single(reopened.ListProfiles());
+        Assert.Equal(2, reopened.ListProfiles()[0].Id);
+        Assert.Equal(15, reopened.ListMarketingProfiles()[0].Config.PhanTram);
+    }
+
+    [Fact]
+    public void SaveProfile_WithNullLane_DefaultsToXemAndCreatesMarketingConfig()
+    {
+        var p = _db.SaveProfile(new ProfileSaveInput(
+            Id: null,
+            Name: "Unified Null Lane",
+            Lane: null,
+            LoginType: "subaccount",
+            SubaccountUser: "unified@test"));
+
+        Assert.Equal("xem", p.Lane);
+
+        var mkt = Assert.Single(_db.ListMarketingProfiles(), x => x.ProfileId == p.Id);
+        Assert.Equal($"persist:profile-{p.Id}-marketing", mkt.PartitionKey);
+
+        // Updating with Lane: null preserves existing lane on an existing row.
+        var ordersProf = _db.SaveProfile(new ProfileSaveInput(null, "Keep Lane", "orders", "subaccount", "keep@test"));
+        var updated = _db.SaveProfile(new ProfileSaveInput(ordersProf.Id, "Keep Lane Renamed", null, "subaccount", "keep@test"));
+        Assert.Equal("orders", updated.Lane);
+    }
 }

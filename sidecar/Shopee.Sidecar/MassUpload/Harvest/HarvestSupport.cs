@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using ClosedXML.Excel;
@@ -301,9 +302,50 @@ namespace Shopee.Core.Harvest
 
         internal sealed record SheetLayout(int LinkColumn, int FirstDataRow, List<IXLRow> Rows, string[] Headers, int LastColumn);
 
+        public static string ResolveWorkbookPath(string? workbookPath)
+        {
+            if (string.IsNullOrWhiteSpace(workbookPath)) return string.Empty;
+            var candidate = workbookPath.Trim();
+            if (candidate.Length >= 2 &&
+                ((candidate[0] == '"' && candidate[^1] == '"') ||
+                 (candidate[0] == '\'' && candidate[^1] == '\'')))
+            {
+                candidate = candidate[1..^1].Trim();
+            }
+            if (string.IsNullOrEmpty(candidate)) return string.Empty;
+            if (File.Exists(candidate)) return candidate;
+
+            var nfc = candidate.Normalize(NormalizationForm.FormC);
+            if (File.Exists(nfc)) return nfc;
+
+            var nfd = candidate.Normalize(NormalizationForm.FormD);
+            if (File.Exists(nfd)) return nfd;
+
+            var dir = Path.GetDirectoryName(candidate);
+            var name = Path.GetFileName(candidate);
+            if (!string.IsNullOrEmpty(dir) && !string.IsNullOrEmpty(name) && Directory.Exists(dir))
+            {
+                var targetNorm = name.Normalize(NormalizationForm.FormC);
+                foreach (var entry in Directory.EnumerateFiles(dir))
+                {
+                    if (string.Equals(
+                        Path.GetFileName(entry).Normalize(NormalizationForm.FormC),
+                        targetNorm,
+                        StringComparison.OrdinalIgnoreCase))
+                    {
+                        return entry;
+                    }
+                }
+            }
+
+            return candidate;
+        }
+
         public static bool IsUpdateLocked(string workbookPath)
         {
-            var lockPath = Path.GetFullPath(workbookPath) + ".lock";
+            var resolved = ResolveWorkbookPath(workbookPath);
+            if (resolved.Length == 0) return false;
+            var lockPath = Path.GetFullPath(resolved) + ".lock";
             if (!File.Exists(lockPath)) return false;
             try
             {
@@ -317,9 +359,10 @@ namespace Shopee.Core.Harvest
 
         public static byte[] ReadAllShared(string workbookPath)
         {
-            if (IsUpdateLocked(workbookPath)) throw new HarvestWorkbookLockedException(workbookPath);
+            var resolved = ResolveWorkbookPath(workbookPath);
+            if (IsUpdateLocked(resolved)) throw new HarvestWorkbookLockedException(resolved);
             var sw = Stopwatch.StartNew();
-            using var fs = new FileStream(workbookPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var fs = new FileStream(resolved, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var bytes = new byte[fs.Length];
             fs.ReadExactly(bytes);
             LastHandleHeld = sw.Elapsed;

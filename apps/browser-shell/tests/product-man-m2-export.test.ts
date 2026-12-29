@@ -8,7 +8,8 @@ import {
   matchBulkSheetForShop,
   mergeImportedSettingsPreservingCurrent,
   normalizeSheetToken,
-  resolveEffectiveSheetMatch
+  resolveEffectiveSheetMatch,
+  sanitizeLocalFilePath
 } from '../src/renderer/src/product-man/export-utils';
 
 describe('selectNewestCandidate', () => {
@@ -432,5 +433,52 @@ describe('mergeImportedSettingsPreservingCurrent & areExportSettingsEqual', () =
     expect(bothEmpty.localVideoDirectory).toBe('');
     expect(bothEmpty.videoSourcePath).toBe('');
     expect(bothEmpty.videoSourceSheet).toBe('');
+  });
+});
+
+describe('sanitizeLocalFilePath and Unicode NFC/NFD sheet matching', () => {
+  it('trims whitespace and strips matching outer quotes only', () => {
+    expect(sanitizeLocalFilePath('  D:\\docs\\file.xlsx  ')).toBe('D:\\docs\\file.xlsx');
+    expect(sanitizeLocalFilePath('  "D:\\docs\\file có dấu.xlsx"  ')).toBe('D:\\docs\\file có dấu.xlsx');
+    expect(sanitizeLocalFilePath("  'D:\\docs\\file.xlsx'  ")).toBe('D:\\docs\\file.xlsx');
+    expect(sanitizeLocalFilePath('"D:\\docs\\file.xlsx\'')).toBe('"D:\\docs\\file.xlsx\'');
+    expect(sanitizeLocalFilePath("'D:\\docs\\file.xlsx\"")).toBe("'D:\\docs\\file.xlsx\"");
+    expect(sanitizeLocalFilePath('"  "')).toBe('');
+    expect(sanitizeLocalFilePath(null)).toBe('');
+    expect(sanitizeLocalFilePath(undefined)).toBe('');
+    expect(sanitizeLocalFilePath('   ')).toBe('');
+  });
+
+  it('normalizes NFD and NFC sheet tokens identically in normalizeSheetToken and matchBulkSheetForShop', () => {
+    const nfcName = 'Thời Trang Nữ';
+    const nfdName = nfcName.normalize('NFD');
+    expect(nfdName).not.toBe(nfcName);
+
+    expect(normalizeSheetToken(`  ${nfdName.replace(/ /g, '   ')}  `)).toBe(nfcName);
+    expect(normalizeSheetToken(nfdName)).toBe(normalizeSheetToken(nfcName));
+
+    expect(
+      matchBulkSheetForShop(
+        [nfdName],
+        {
+          shopName: nfcName,
+          shopLogin: null,
+          rowKey: 'rk-1',
+          manualSheet: ''
+        }
+      )
+    ).toEqual({ sheet: nfdName, isManual: false, missingInput: null });
+
+    expect(
+      matchBulkSheetForShop(
+        [nfcName],
+        {
+          shopName: nfdName,
+          shopLogin: null,
+          rowKey: 'rk-2',
+          manualSheet: ''
+        }
+      )
+    ).toEqual({ sheet: nfcName, isManual: false, missingInput: null });
   });
 });

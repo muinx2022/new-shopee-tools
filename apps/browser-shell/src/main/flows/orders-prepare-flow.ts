@@ -1209,7 +1209,7 @@ export function createWebContentsPrepareTabOps(
     findPrintInCardBySn: (orderSn) => execPageFn(wc, pageFindPrintInCardBySn, [orderSn]),
     dumpClickables: () => execPageFn(wc, pageDumpClickables),
     getSelfTabId: () => tabId,
-    listTabIds: () => [...tabManager.getTabIdsForProfile(profileId)],
+    listTabIds: () => [...tabManager.getTabIdsForProfile(profileId, 'orders')],
     getTabUrl: (targetTabId) =>
       tabManager.getWebContents(targetTabId)?.getURL() ??
       tabManager.getTab(targetTabId)?.state.url ??

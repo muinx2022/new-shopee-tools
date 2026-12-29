@@ -257,7 +257,6 @@ public sealed class RemainingGapsTests : IDisposable
         {
             TuDong = true,
             CfgUpdatedAt = new DateTime(2026, 12, 24, 9, 0, 0, DateTimeKind.Local),
-            OwnerMachine = "MACHINE-Z",
         });
 
         string? pushedBody = null;
@@ -409,6 +408,7 @@ public sealed class RemainingGapsTests : IDisposable
         Assert.Empty(defaults.GetProperty("profileIds").EnumerateArray());
         Assert.True(defaults.GetProperty("autoPushDirectory").GetBoolean());
         Assert.False(defaults.GetProperty("enableHubCommands").GetBoolean());
+        Assert.Equal(1, defaults.GetProperty("parallelCount").GetInt32());
 
         var clampedLow = await CallRpcAsync(dispatcher, "orders.saveAutoLoopSettings", new
         {
@@ -417,12 +417,14 @@ public sealed class RemainingGapsTests : IDisposable
             profileIds = new[] { 3L, -1L, 1L, 3L },
             autoPushDirectory = false,
             enableHubCommands = true,
+            parallelCount = 0,
         });
         Assert.True(clampedLow.GetProperty("enabled").GetBoolean());
         Assert.Equal(1, clampedLow.GetProperty("intervalMinutes").GetInt32());
         Assert.Equal([1L, 3L], clampedLow.GetProperty("profileIds").EnumerateArray().Select(e => e.GetInt64()).ToArray());
         Assert.False(clampedLow.GetProperty("autoPushDirectory").GetBoolean());
         Assert.True(clampedLow.GetProperty("enableHubCommands").GetBoolean());
+        Assert.Equal(1, clampedLow.GetProperty("parallelCount").GetInt32());
 
         var clampedHigh = await CallRpcAsync(dispatcher, "orders.saveAutoLoopSettings", new
         {
@@ -431,11 +433,22 @@ public sealed class RemainingGapsTests : IDisposable
             profileIds = new[] { 2L },
             autoPushDirectory = true,
             enableHubCommands = true,
+            parallelCount = 9,
         });
         Assert.Equal(1440, clampedHigh.GetProperty("intervalMinutes").GetInt32());
+        Assert.Equal(4, clampedHigh.GetProperty("parallelCount").GetInt32());
 
         var reloaded = await CallRpcAsync(dispatcher, "orders.getAutoLoopSettings");
         Assert.Equal(1440, reloaded.GetProperty("intervalMinutes").GetInt32());
+        Assert.Equal(4, reloaded.GetProperty("parallelCount").GetInt32());
+
+        // Omitted parallelCount in persisted JSON defaults to 1.
+        _db.SetAppSetting(
+            SidecarDb.SettingKeyOrdersAutoLoop,
+            """{"enabled":true,"intervalMinutes":20,"profileIds":[2],"autoPushDirectory":true,"enableHubCommands":false}""");
+        var legacy = await CallRpcAsync(dispatcher, "orders.getAutoLoopSettings");
+        Assert.Equal(20, legacy.GetProperty("intervalMinutes").GetInt32());
+        Assert.Equal(1, legacy.GetProperty("parallelCount").GetInt32());
     }
 
     // ── 5. Sync Accounts Directory ───────────────────────────────────────────
@@ -491,17 +504,23 @@ public sealed class RemainingGapsTests : IDisposable
         Assert.Equal(2, _db.ListShops(existing.Id).Count);
 
         var created = profiles.Single(p => string.Equals(p.SubaccountUser, "new@test", StringComparison.Ordinal));
-        Assert.Equal("orders", created.Lane);
+        Assert.Equal("xem", created.Lane);
         Assert.Equal("subaccount", created.LoginType);
         Assert.Single(_db.ListShops(created.Id));
 
-        // Verify pushed payload format and absence of cookies/secrets
+        // Verify pushed payload format: NEVER carries cookies; login fields included (empty here).
         Assert.NotNull(pushedJson);
         Assert.DoesNotContain("cookie", pushedJson, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("password", pushedJson, StringComparison.OrdinalIgnoreCase);
         using var doc = JsonDocument.Parse(pushedJson!);
         Assert.Equal("PC-01:orders", doc.RootElement.GetProperty("machineId").GetString());
-        Assert.Equal(2, doc.RootElement.GetProperty("accounts").GetArrayLength());
+        var pushedAccounts = doc.RootElement.GetProperty("accounts");
+        Assert.Equal(2, pushedAccounts.GetArrayLength());
+        foreach (var acc in pushedAccounts.EnumerateArray())
+        {
+            Assert.Equal(string.Empty, acc.GetProperty("password").GetString());
+            Assert.Equal(string.Empty, acc.GetProperty("verifyEmail").GetString());
+            Assert.Equal(string.Empty, acc.GetProperty("verifyEmailPassword").GetString());
+        }
     }
 
     // ── 6. Heartbeat Command Dedup + Ack ─────────────────────────────────────
@@ -510,8 +529,7 @@ public sealed class RemainingGapsTests : IDisposable
     public async Task Orders_PollHubHeartbeat_DedupCommandsAcrossInstances_AndAck()
     {
         _db.SaveHubConfig(new HubConfigSaveInput("https://hub.example.test", "tok", false, "NODE-9", false));
-        var ordProf = _db.SaveProfile(new ProfileSaveInput(null, "Ord", "orders", "subaccount", "acc@test"));
-        var mktProf = _db.SaveProfile(new ProfileSaveInput(null, "Mkt", "marketing", "subaccount", "acc@test"));
+        var unifiedProf = _db.SaveProfile(new ProfileSaveInput(null, "Unified", "xem", "subaccount", "acc@test"));
 
         string? hbJson = null;
         string? ackJson = null;
@@ -552,8 +570,8 @@ public sealed class RemainingGapsTests : IDisposable
         var cmds1 = poll1.GetProperty("commands").EnumerateArray().ToList();
         Assert.Equal(2, cmds1.Count);
         Assert.Equal("cmd-1", cmds1[0].GetProperty("id").GetString());
-        Assert.Equal(ordProf.Id, cmds1[0].GetProperty("ordersProfileId").GetInt64());
-        Assert.Equal(mktProf.Id, cmds1[0].GetProperty("marketingProfileId").GetInt64());
+        Assert.Equal(unifiedProf.Id, cmds1[0].GetProperty("ordersProfileId").GetInt64());
+        Assert.Equal(unifiedProf.Id, cmds1[0].GetProperty("marketingProfileId").GetInt64());
         Assert.Equal("cmd-2", cmds1[1].GetProperty("id").GetString());
         Assert.Equal(JsonValueKind.Null, cmds1[1].GetProperty("ordersProfileId").ValueKind);
 

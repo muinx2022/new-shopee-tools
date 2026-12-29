@@ -1,48 +1,50 @@
 import { randomUUID } from 'node:crypto';
 import type { WebContents } from 'electron';
-import type {
-  BrowserProfileDto,
-  FlowActionResult,
-  LogLevel,
-  OrdersCheckRunInput,
-  OrdersCheckRunStatusDto,
-  OrdersCheckShopResultDto,
-  OrdersCommitReturnCheckInput,
-  OrdersCommitReturnCheckResultDto,
-  OrdersDecideAddressStepInput,
-  OrdersDecideAddressStepResultDto,
-  OrdersDismissPickupAlertInput,
-  OrdersDismissPickupAlertResultDto,
-  OrdersEvalReturnPageInput,
-  OrdersEvalReturnPageResultDto,
-  OrdersGetReturnCheckStateInput,
-  OrdersGsheetPushResultDto,
-  OrdersLeaseHeartbeatResultDto,
-  OrdersLeaseReleaseResultDto,
-  OrdersLeaseReserveResultDto,
-  OrdersListMissingSlipsInput,
-  OrdersMissingSlipsResultDto,
-  OrdersPersistSyncInput,
-  OrdersPersistSyncResultDto,
-  OrdersPrepareFinalsInput,
-  OrdersPrepareFinalsResultDto,
-  OrdersProfileSettingsDto,
-  OrdersPullGsheetConfigResultDto,
-  OrdersPushToGsheetInput,
-  OrdersRecordPickupAlertInput,
-  OrdersRecordPickupAlertResultDto,
-  OrdersRecordPreparedOrderInput,
-  OrdersRecordPreparedResultDto,
-  OrdersReportShopVisitInput,
-  OrdersReportShopVisitResultDto,
-  OrdersReturnCheckStateDto,
-  OrdersReturnRowRawInput,
-  OrdersReturnSotLyDo,
-  OrdersSaveSlipPdfInput,
-  OrdersSaveSlipResultDto,
-  OrdersSyncedInput,
-  OrdersSyncedItemInput,
-  OrdersSyncPickupAlertsResultDto
+import {
+  isAllowedPickupProvince,
+  validateOrdersWebhookUrl,
+  type BrowserProfileDto,
+  type FlowActionResult,
+  type LogLevel,
+  type OrdersCheckProfileProgressDto,
+  type OrdersCheckRunInput,
+  type OrdersCheckRunStatusDto,
+  type OrdersCheckShopResultDto,
+  type OrdersCommitReturnCheckInput,
+  type OrdersCommitReturnCheckResultDto,
+  type OrdersDecideAddressStepInput,
+  type OrdersDecideAddressStepResultDto,
+  type OrdersDismissPickupAlertInput,
+  type OrdersDismissPickupAlertResultDto,
+  type OrdersEvalReturnPageInput,
+  type OrdersEvalReturnPageResultDto,
+  type OrdersGetReturnCheckStateInput,
+  type OrdersGsheetConfigDto,
+  type OrdersGsheetPushResultDto,
+  type OrdersListMissingSlipsInput,
+  type OrdersMissingSlipsResultDto,
+  type OrdersNotifyConfigDto,
+  type OrdersPersistSyncInput,
+  type OrdersPersistSyncResultDto,
+  type OrdersPrepareFinalsInput,
+  type OrdersPrepareFinalsResultDto,
+  type OrdersProfileSettingsDto,
+  type OrdersPullGsheetConfigResultDto,
+  type OrdersPushToGsheetInput,
+  type OrdersRecordPickupAlertInput,
+  type OrdersRecordPickupAlertResultDto,
+  type OrdersRecordPreparedOrderInput,
+  type OrdersRecordPreparedResultDto,
+  type OrdersReportShopVisitInput,
+  type OrdersReportShopVisitResultDto,
+  type OrdersReturnCheckStateDto,
+  type OrdersReturnRowRawInput,
+  type OrdersReturnSotLyDo,
+  type OrdersSaveSlipPdfInput,
+  type OrdersSaveSlipResultDto,
+  type OrdersSyncedInput,
+  type OrdersSyncedItemInput,
+  type OrdersSyncPickupAlertsResultDto
 } from '@new-shopee-tools/shared-contracts';
 import type { SessionManager } from '../session-manager';
 import type { SidecarClient } from '../sidecar-client';
@@ -102,6 +104,7 @@ import {
   type SortButtonLocation
 } from './orders-page-scripts';
 import { readShopInfoOnly } from './seller-sync-runner';
+import { getSellerReturnUrl } from './subaccount-entry-flow';
 import {
   createWebContentsPrepareTabOps,
   prepareOneOrder,
@@ -112,7 +115,6 @@ import {
   type OrdersPrepareTimings
 } from './orders-prepare-flow';
 
-const PORTAL_SHOP_URL = 'https://banhang.shopee.vn/portal/shop';
 const TRAN_MODAL_CHAN = 6;
 const TRAN_O_TICK_MODAL = 3;
 const SO_LAN_MO_SAP_XEP = 3;
@@ -140,7 +142,6 @@ export interface OrdersCheckTimings {
   returnSortSettleMs: number;
   returnRowsTimeoutMs: number;
   betweenShopsDelayMs: number;
-  leaseHeartbeatMs?: number;
 }
 
 export const DEFAULT_ORDERS_CHECK_TIMINGS: Readonly<OrdersCheckTimings> = Object.freeze({
@@ -165,8 +166,7 @@ export const DEFAULT_ORDERS_CHECK_TIMINGS: Readonly<OrdersCheckTimings> = Object
   returnSortRetryGapMs: 700,
   returnSortSettleMs: 1_500,
   returnRowsTimeoutMs: 8_000,
-  betweenShopsDelayMs: 1_500,
-  leaseHeartbeatMs: 30_000
+  betweenShopsDelayMs: 1_500
 });
 
 export interface OrdersCheckTabOps {
@@ -234,9 +234,6 @@ export interface OrdersCheckSidecarOps {
   pullGsheetConfigFromHub?: () => Promise<OrdersPullGsheetConfigResultDto>;
   pushToGsheet?: (input: OrdersPushToGsheetInput) => Promise<OrdersGsheetPushResultDto>;
   syncPickupAlerts?: (input: { profileId: number }) => Promise<OrdersSyncPickupAlertsResultDto>;
-  leaseReserve?: (input: { profileId: number }) => Promise<OrdersLeaseReserveResultDto>;
-  leaseHeartbeat?: (input: { profileId: number }) => Promise<OrdersLeaseHeartbeatResultDto>;
-  leaseRelease?: (input: { profileId: number }) => Promise<OrdersLeaseReleaseResultDto>;
 }
 
 export interface OrdersCheckDeps {
@@ -258,10 +255,89 @@ export interface OrdersCheckDeps {
   sidecar: OrdersCheckSidecarOps;
   onLog?: (level: LogLevel, source: string, message: string) => void;
   onStatusChange?: (status: OrdersCheckRunStatusDto) => void;
+  onPickupAddressFailed?: (info: {
+    profileId: number;
+    profileName?: string | null;
+    shopName?: string | null;
+    shopLogin: string;
+    province: string;
+    reason: string;
+  }) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   now?: () => number;
   timings?: Partial<OrdersCheckTimings>;
   prepareTimings?: Partial<OrdersPrepareTimings>;
+}
+
+export interface OrdersPreRunProfileConfig {
+  profileId: number;
+  profileName: string;
+  pickupProvince?: string | null;
+  invoiceDir?: string | null;
+}
+
+export interface ValidateOrdersPreRunInput {
+  gsheetConfig?: Pick<OrdersGsheetConfigDto, 'webAppUrl'> | null;
+  notifyConfig?: Pick<OrdersNotifyConfigDto, 'webhookLoiApp'> | null;
+  profiles: OrdersPreRunProfileConfig[];
+}
+
+export interface ValidateOrdersPreRunResult {
+  ok: boolean;
+  errors: string[];
+  message: string;
+}
+
+export function validateOrdersCheckPreRunConfig(
+  input: ValidateOrdersPreRunInput
+): ValidateOrdersPreRunResult {
+  const errors: string[] = [];
+
+  const gsheetUrl = (input.gsheetConfig?.webAppUrl ?? '').trim();
+  if (!gsheetUrl) {
+    errors.push('Chưa cấu hình URL Google Sheet Web App (Apps Script).');
+  } else if (!gsheetUrl.toLowerCase().startsWith('https://script.google.com/')) {
+    errors.push(
+      'URL Google Sheet Web App không hợp lệ (phải bắt đầu bằng https://script.google.com/).'
+    );
+  }
+
+  const webhookUrl = (input.notifyConfig?.webhookLoiApp ?? '').trim();
+  if (!webhookUrl) {
+    errors.push('Chưa cấu hình Slack Webhook cảnh báo lỗi.');
+  } else {
+    const err = validateOrdersWebhookUrl(webhookUrl);
+    if (err) {
+      errors.push(`Slack Webhook cảnh báo lỗi không hợp lệ: ${err}`);
+    }
+  }
+
+  for (const p of input.profiles) {
+    const prov = (p.pickupProvince ?? '').trim();
+    if (!prov) {
+      errors.push(
+        `Hồ sơ "${p.profileName}": chưa chọn Tỉnh lấy hàng (Thanh Hóa / Hà Nội / TP Hồ Chí Minh).`
+      );
+    } else if (!isAllowedPickupProvince(prov)) {
+      errors.push(
+        `Hồ sơ "${p.profileName}": Tỉnh lấy hàng "${prov}" không hợp lệ (chỉ chấp nhận: Thanh Hóa, Hà Nội, TP Hồ Chí Minh).`
+      );
+    }
+
+    const invDir = (p.invoiceDir ?? '').trim();
+    if (!invDir) {
+      errors.push(`Hồ sơ "${p.profileName}": chưa cấu hình Thư mục lưu phiếu PDF.`);
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    message:
+      errors.length === 0
+        ? ''
+        : `Không thể chạy Check đơn — thiếu/sai cấu hình bắt buộc:\n- ${errors.join('\n- ')}`
+  };
 }
 
 export interface OrdersShopTarget {
@@ -273,6 +349,7 @@ export interface OrdersShopTarget {
 
 export interface RunCheckOrdersForShopParams {
   profileId: number;
+  profileName?: string | null;
   target: OrdersShopTarget;
   tabId: string;
   onlyNewPrepare?: boolean;
@@ -286,12 +363,33 @@ export interface RunCheckOrdersForShopParams {
   invoiceDir?: string | null;
   redownloadMissingSlips?: boolean;
   pushToGsheet?: boolean;
+  isAutoLoop?: boolean;
   signal?: AbortSignal;
 }
 
 export interface RunCheckOrdersForShopOutcome extends OrdersCheckShopResultDto {
   needsHuman?: boolean;
   aborted?: boolean;
+}
+
+export function resolveTargetShopRowKeysForProfile(
+  allRowKeys: readonly string[],
+  shopRowKeysByProfile?: Record<number, string[]> | null,
+  profileId?: number
+): string[] {
+  if (!shopRowKeysByProfile || profileId === undefined) {
+    return [...allRowKeys];
+  }
+  const custom = shopRowKeysByProfile[profileId];
+  if (!Array.isArray(custom)) {
+    return [...allRowKeys];
+  }
+  if (custom.length === 0) {
+    return [];
+  }
+  const allowed = new Set(custom);
+  const filtered = allRowKeys.filter((rk) => allowed.has(rk));
+  return filtered.length > 0 ? filtered : [...allRowKeys];
 }
 
 export function createIdleOrdersCheckStatus(): OrdersCheckRunStatusDto {
@@ -669,6 +767,8 @@ export async function runCheckOrdersForShop(
     shopId: target.shopId ?? null,
     shopName: target.shopName ?? null,
     shopLogin: target.shopLogin ?? null,
+    profileId: params.profileId,
+    profileName: params.profileName ?? null,
     ok: false,
     error: null,
     scannedCount: 0,
@@ -1007,19 +1107,124 @@ export async function runCheckOrdersForShop(
             effectiveInvoiceDir = decision.invoiceDir.trim() || null;
           }
 
+          const handlePickupAddressFailure = async (
+            reason: string,
+            status: 'failed' | 'retry_failed',
+            explicitError?: string
+          ): Promise<void> => {
+            result.ok = false;
+            result.pickupAddressStatus = status;
+            result.prepareBlocked = true;
+            const msg =
+              explicitError ??
+              `Không đặt được địa chỉ lấy hàng (${effectiveProvince}): ${reason} — đã dừng xử lý shop này.`;
+            result.error = msg;
+            result.warnings.push(msg);
+            deps.onLog?.('error', 'orders', `${logPrefix}⛔ ${msg}`);
+            if (typeof deps.sidecar.recordPickupAlert === 'function') {
+              try {
+                const alRes = await deps.sidecar.recordPickupAlert({
+                  profileId: params.profileId,
+                  shopLogin: alertShopLogin,
+                  shopName: target.shopName ?? null,
+                  province: effectiveProvince,
+                  reason,
+                  notifySlack: true,
+                  throttleRepeat: Boolean(params.isAutoLoop)
+                });
+                if (alRes?.slackSent) {
+                  deps.onLog?.(
+                    'info',
+                    'orders',
+                    `${logPrefix}Đã gửi cảnh báo lỗi địa chỉ tới Slack.`
+                  );
+                } else if (alRes?.slackThrottled) {
+                  deps.onLog?.(
+                    'info',
+                    'orders',
+                    `${logPrefix}Cảnh báo lỗi địa chỉ đã gửi Slack trước đó (chống lặp).`
+                  );
+                } else if (alRes?.slackError) {
+                  const slackWarn = `Không gửi được cảnh báo Slack: ${alRes.slackError}`;
+                  result.warnings.push(slackWarn);
+                  deps.onLog?.('warn', 'orders', `${logPrefix}${slackWarn}`);
+                }
+              } catch (alErr) {
+                deps.onLog?.(
+                  'warn',
+                  'orders',
+                  `${logPrefix}Không ghi được cảnh báo địa chỉ: ${alErr instanceof Error ? alErr.message : String(alErr)}`
+                );
+              }
+            }
+            deps.onPickupAddressFailed?.({
+              profileId: params.profileId,
+              profileName: params.profileName ?? null,
+              shopName: target.shopName ?? null,
+              shopLogin: alertShopLogin,
+              province: effectiveProvince,
+              reason
+            });
+          };
+
           if (decision.step === 'dat_roi_xu_don') {
-            if (!effectiveProvince) {
-              result.pickupAddressStatus = 'failed';
-              const msg = 'Chưa cấu hình tỉnh lấy hàng — bỏ qua đặt địa chỉ & chuẩn bị hàng.';
-              result.warnings.push(msg);
-              deps.onLog?.('warn', 'orders', `${logPrefix}${msg}`);
-            } else {
-              deps.onLog?.(
-                'info',
-                'orders',
-                `${logPrefix}Có ${toShip} đơn Chờ lấy hàng — đặt địa chỉ lấy hàng (${effectiveProvince}) rồi xử từng đơn...`
-              );
-              const addrRes = await setPickupAddressForShop(prepOps, effectiveProvince, {
+            if (!effectiveProvince || !isAllowedPickupProvince(effectiveProvince)) {
+              const reason = !effectiveProvince
+                ? 'Chưa cấu hình tỉnh lấy hàng — đã dừng xử lý shop này.'
+                : `Tỉnh lấy hàng "${effectiveProvince}" không hợp lệ — đã dừng xử lý shop này.`;
+              await handlePickupAddressFailure(reason, 'failed', reason);
+              return result;
+            }
+            deps.onLog?.(
+              'info',
+              'orders',
+              `${logPrefix}Có ${toShip} đơn Chờ lấy hàng — đặt địa chỉ lấy hàng (${effectiveProvince}) rồi xử từng đơn...`
+            );
+            const addrRes = await setPickupAddressForShop(prepOps, effectiveProvince, {
+              timings: deps.prepareTimings,
+              now,
+              sleep: sleepFn,
+              onLog: deps.onLog,
+              logPrefix,
+              signal
+            });
+            if (addrRes.captcha) {
+              pickupCaptcha = true;
+              result.ok = false;
+              result.pickupAddressStatus = 'captcha';
+              result.needsHuman = true;
+              result.error = 'Phát hiện trang xác minh (/verify) khi đặt địa chỉ lấy hàng.';
+              result.warnings.push(result.error);
+              deps.activateTab?.(tabId);
+              return result;
+            }
+            if (!addrRes.ok) {
+              await handlePickupAddressFailure(addrRes.reason, 'failed');
+              return result;
+            }
+
+            result.pickupAddressStatus = 'ok';
+            if (decision.hasActiveAlert && typeof deps.sidecar.dismissPickupAlert === 'function') {
+              await deps.sidecar
+                .dismissPickupAlert({
+                  profileId: params.profileId,
+                  shopLogin: alertShopLogin
+                })
+                .catch((dmErr) => {
+                  deps.onLog?.(
+                    'warn',
+                    'orders',
+                    `${logPrefix}Không gỡ được cảnh báo địa chỉ: ${dmErr instanceof Error ? dmErr.message : String(dmErr)}`
+                  );
+                });
+            }
+
+            const capturedTracking = new Map<string, string>();
+            let guard = 0;
+            while (guard < MAX_PREPARE_PER_SHOP) {
+              if (signal?.aborted) break;
+              guard++;
+              const prepRes = await prepareOneOrder(prepOps, {
                 timings: deps.prepareTimings,
                 now,
                 sleep: sleepFn,
@@ -1027,242 +1232,183 @@ export async function runCheckOrdersForShop(
                 logPrefix,
                 signal
               });
-              if (addrRes.captcha) {
+              if (prepRes.status === 'no_order') break;
+              if (prepRes.status === 'prepare_blocked') {
+                result.prepareBlocked = true;
+                result.warnings.push(
+                  prepRes.error || 'Bị chặn chuẩn bị hàng (không đọc được mã đơn).'
+                );
+                break;
+              }
+              if (prepRes.status === 'captcha') {
                 pickupCaptcha = true;
-                result.pickupAddressStatus = 'captcha';
                 result.needsHuman = true;
-                result.error = 'Phát hiện trang xác minh (/verify) khi đặt địa chỉ lấy hàng.';
+                result.error = 'Phát hiện trang xác minh (/verify) khi chuẩn bị hàng.';
                 result.warnings.push(result.error);
                 deps.activateTab?.(tabId);
-              } else if (!addrRes.ok) {
-                result.pickupAddressStatus = 'failed';
-                const msg = `Không đặt được địa chỉ lấy hàng (${effectiveProvince}): ${addrRes.reason} — không in phiếu, không revert.`;
-                result.warnings.push(msg);
-                deps.onLog?.('warn', 'orders', `${logPrefix}⛔ ${msg}`);
-                if (typeof deps.sidecar.recordPickupAlert === 'function') {
-                  await deps.sidecar
-                    .recordPickupAlert({
-                      profileId: params.profileId,
-                      shopLogin: alertShopLogin,
-                      province: effectiveProvince
-                    })
-                    .catch((alErr) => {
-                      deps.onLog?.(
-                        'warn',
-                        'orders',
-                        `${logPrefix}Không ghi được cảnh báo địa chỉ: ${alErr instanceof Error ? alErr.message : String(alErr)}`
-                      );
-                    });
+                break;
+              }
+              if (prepRes.status === 'error') {
+                result.warnings.push(prepRes.error || 'Chuẩn bị hàng lỗi.');
+                break;
+              }
+              if (prepRes.status === 'prepared' && prepRes.orderCode) {
+                result.preparedCount = (result.preparedCount ?? 0) + 1;
+                if (prepRes.tracking) {
+                  capturedTracking.set(prepRes.orderCode, prepRes.tracking);
                 }
-              } else {
-                result.pickupAddressStatus = 'ok';
-                if (decision.hasActiveAlert && typeof deps.sidecar.dismissPickupAlert === 'function') {
-                  await deps.sidecar
-                    .dismissPickupAlert({
-                      profileId: params.profileId,
-                      shopLogin: alertShopLogin
-                    })
-                    .catch((dmErr) => {
-                      deps.onLog?.(
-                        'warn',
-                        'orders',
-                        `${logPrefix}Không gỡ được cảnh báo địa chỉ: ${dmErr instanceof Error ? dmErr.message : String(dmErr)}`
-                      );
-                    });
-                }
-
-                const capturedTracking = new Map<string, string>();
-                let guard = 0;
-                while (guard < MAX_PREPARE_PER_SHOP) {
-                  if (signal?.aborted) break;
-                  guard++;
-                  const prepRes = await prepareOneOrder(prepOps, {
-                    timings: deps.prepareTimings,
-                    now,
-                    sleep: sleepFn,
-                    onLog: deps.onLog,
-                    logPrefix,
-                    signal
-                  });
-                  if (prepRes.status === 'no_order') break;
-                  if (prepRes.status === 'prepare_blocked') {
-                    result.prepareBlocked = true;
-                    result.warnings.push(
-                      prepRes.error || 'Bị chặn chuẩn bị hàng (không đọc được mã đơn).'
-                    );
-                    break;
-                  }
-                  if (prepRes.status === 'captcha') {
-                    pickupCaptcha = true;
-                    result.needsHuman = true;
-                    result.error = 'Phát hiện trang xác minh (/verify) khi chuẩn bị hàng.';
-                    result.warnings.push(result.error);
-                    deps.activateTab?.(tabId);
-                    break;
-                  }
-                  if (prepRes.status === 'error') {
-                    result.warnings.push(prepRes.error || 'Chuẩn bị hàng lỗi.');
-                    break;
-                  }
-                  if (prepRes.status === 'prepared' && prepRes.orderCode) {
-                    result.preparedCount = (result.preparedCount ?? 0) + 1;
-                    if (prepRes.tracking) {
-                      capturedTracking.set(prepRes.orderCode, prepRes.tracking);
-                    }
-                    if (typeof deps.sidecar.recordPreparedOrder === 'function') {
-                      try {
-                        const rec = await deps.sidecar.recordPreparedOrder({
-                          profileId: params.profileId,
-                          shopId: target.shopId ?? null,
-                          shopRowKey: target.rowKey,
-                          shopName: target.shopName ?? null,
-                          shopLogin: target.shopLogin ?? alertShopLogin,
-                          orderSn: prepRes.orderCode,
-                          trackingNumber: prepRes.tracking || null,
-                          slipBase64: prepRes.slipBase64 || null,
-                          invoiceDir: effectiveInvoiceDir
-                        });
-                        if (rec.slipSaved) {
-                          result.slipsSavedCount = (result.slipsSavedCount ?? 0) + 1;
-                        } else if (rec.slipError) {
-                          result.warnings.push(
-                            `Đơn ${prepRes.orderCode}: không lưu được phiếu (${rec.slipError}).`
-                          );
-                        }
-                      } catch (recErr) {
-                        const msg = `Ghi nhận đơn ${prepRes.orderCode} lỗi: ${recErr instanceof Error ? recErr.message : String(recErr)}`;
-                        result.warnings.push(msg);
-                        deps.onLog?.('warn', 'orders', `${logPrefix}${msg}`);
-                      }
-                    }
-                  }
-                }
-
-                // Cập nhật mã vận đơn vừa bắt được trong cùng chu kỳ (same-cycle)
-                if (capturedTracking.size > 0) {
-                  const updatedRows = finalRows.map((row) => {
-                    const trk = capturedTracking.get(row.orderSn);
-                    return trk ? { ...row, trackingNumber: trk } : row;
-                  });
+                if (typeof deps.sidecar.recordPreparedOrder === 'function') {
                   try {
-                    await deps.sidecar.persistSync({
+                    const rec = await deps.sidecar.recordPreparedOrder({
                       profileId: params.profileId,
                       shopId: target.shopId ?? null,
                       shopRowKey: target.rowKey,
                       shopName: target.shopName ?? null,
-                      shopLogin: target.shopLogin ?? null,
-                      onlyNewPrepare,
-                      source: 'browser-shell-o2-tracking',
-                      rows: updatedRows
+                      shopLogin: target.shopLogin ?? alertShopLogin,
+                      orderSn: prepRes.orderCode,
+                      trackingNumber: prepRes.tracking || null,
+                      slipBase64: prepRes.slipBase64 || null,
+                      invoiceDir: effectiveInvoiceDir
                     });
-                  } catch (trkErr) {
-                    deps.onLog?.(
-                      'warn',
-                      'orders',
-                      `${logPrefix}Cập nhật mã vận đơn same-cycle lỗi (bỏ qua): ${trkErr instanceof Error ? trkErr.message : String(trkErr)}`
-                    );
-                  }
-                }
-
-                // Trả địa chỉ lấy hàng về địa chỉ khác (best-effort)
-                if (!pickupCaptcha && !signal?.aborted) {
-                  try {
-                    const rev = await setPickupAddressToOther(prepOps, {
-                      timings: deps.prepareTimings,
-                      now,
-                      sleep: sleepFn,
-                      onLog: deps.onLog,
-                      logPrefix,
-                      signal
-                    });
-                    if (rev.captcha) {
-                      pickupCaptcha = true;
-                      result.needsHuman = true;
-                      result.error = 'Phát hiện trang xác minh (/verify) khi trả địa chỉ lấy hàng.';
-                      deps.activateTab?.(tabId);
-                    }
-                  } catch (revErr) {
-                    if (!signal?.aborted) {
-                      deps.onLog?.(
-                        'warn',
-                        'orders',
-                        `${logPrefix}Set địa chỉ về mặc định lỗi (bỏ qua): ${revErr instanceof Error ? revErr.message : String(revErr)}`
+                    if (rec.slipSaved) {
+                      result.slipsSavedCount = (result.slipsSavedCount ?? 0) + 1;
+                    } else if (rec.slipError) {
+                      result.warnings.push(
+                        `Đơn ${prepRes.orderCode}: không lưu được phiếu (${rec.slipError}).`
                       );
                     }
+                  } catch (recErr) {
+                    const msg = `Ghi nhận đơn ${prepRes.orderCode} lỗi: ${recErr instanceof Error ? recErr.message : String(recErr)}`;
+                    result.warnings.push(msg);
+                    deps.onLog?.('warn', 'orders', `${logPrefix}${msg}`);
                   }
                 }
               }
             }
-          } else if (decision.step === 'thu_lai_cho_canh_bao') {
-            if (!effectiveProvince) {
-              result.pickupAddressStatus = 'retry_failed';
-              const msg = 'Không có tỉnh lấy hàng để thử lại cảnh báo địa chỉ.';
-              result.warnings.push(msg);
-              deps.onLog?.('warn', 'orders', `${logPrefix}${msg}`);
-            } else {
-              const addrRes = await setPickupAddressForShop(prepOps, effectiveProvince, {
-                timings: deps.prepareTimings,
-                now,
-                sleep: sleepFn,
-                onLog: deps.onLog,
-                logPrefix,
-                signal
+
+            // Cập nhật mã vận đơn vừa bắt được trong cùng chu kỳ (same-cycle)
+            if (capturedTracking.size > 0) {
+              const updatedRows = finalRows.map((row) => {
+                const trk = capturedTracking.get(row.orderSn);
+                return trk ? { ...row, trackingNumber: trk } : row;
               });
-              if (addrRes.captcha) {
-                pickupCaptcha = true;
-                result.pickupAddressStatus = 'captcha';
-                result.needsHuman = true;
-                result.error = 'Phát hiện trang xác minh (/verify) khi thử lại địa chỉ lấy hàng.';
-                result.warnings.push(result.error);
-                deps.activateTab?.(tabId);
-              } else if (addrRes.ok) {
-                result.pickupAddressStatus = 'retry_ok';
-                if (typeof deps.sidecar.dismissPickupAlert === 'function') {
-                  await deps.sidecar
-                    .dismissPickupAlert({
-                      profileId: params.profileId,
-                      shopLogin: alertShopLogin
-                    })
-                    .catch((dmErr) => {
-                      deps.onLog?.(
-                        'warn',
-                        'orders',
-                        `${logPrefix}Không gỡ được cảnh báo địa chỉ: ${dmErr instanceof Error ? dmErr.message : String(dmErr)}`
-                      );
-                    });
+              try {
+                await deps.sidecar.persistSync({
+                  profileId: params.profileId,
+                  shopId: target.shopId ?? null,
+                  shopRowKey: target.rowKey,
+                  shopName: target.shopName ?? null,
+                  shopLogin: target.shopLogin ?? null,
+                  onlyNewPrepare,
+                  source: 'browser-shell-o2-tracking',
+                  rows: updatedRows
+                });
+              } catch (trkErr) {
+                deps.onLog?.(
+                  'warn',
+                  'orders',
+                  `${logPrefix}Cập nhật mã vận đơn same-cycle lỗi (bỏ qua): ${trkErr instanceof Error ? trkErr.message : String(trkErr)}`
+                );
+              }
+            }
+
+            // Trả địa chỉ lấy hàng về địa chỉ khác (best-effort)
+            if (!pickupCaptcha && !signal?.aborted) {
+              try {
+                const rev = await setPickupAddressToOther(prepOps, {
+                  timings: deps.prepareTimings,
+                  now,
+                  sleep: sleepFn,
+                  onLog: deps.onLog,
+                  logPrefix,
+                  signal
+                });
+                if (rev.captcha) {
+                  pickupCaptcha = true;
+                  result.needsHuman = true;
+                  result.error = 'Phát hiện trang xác minh (/verify) khi trả địa chỉ lấy hàng.';
+                  deps.activateTab?.(tabId);
                 }
+              } catch (revErr) {
                 if (!signal?.aborted) {
-                  try {
-                    const rev = await setPickupAddressToOther(prepOps, {
-                      timings: deps.prepareTimings,
-                      now,
-                      sleep: sleepFn,
-                      onLog: deps.onLog,
-                      logPrefix,
-                      signal
-                    });
-                    if (rev.captcha) {
-                      pickupCaptcha = true;
-                      result.needsHuman = true;
-                      result.error = 'Phát hiện trang xác minh (/verify) khi trả địa chỉ lấy hàng.';
-                      deps.activateTab?.(tabId);
-                    }
-                  } catch (revErr) {
-                    if (!signal?.aborted) {
-                      deps.onLog?.(
-                        'warn',
-                        'orders',
-                        `${logPrefix}Set địa chỉ về mặc định lỗi (bỏ qua): ${revErr instanceof Error ? revErr.message : String(revErr)}`
-                      );
-                    }
-                  }
+                  deps.onLog?.(
+                    'warn',
+                    'orders',
+                    `${logPrefix}Set địa chỉ về mặc định lỗi (bỏ qua): ${revErr instanceof Error ? revErr.message : String(revErr)}`
+                  );
                 }
-              } else {
-                // Giữ nguyên cảnh báo (KHÔNG re-alert)
-                result.pickupAddressStatus = 'retry_failed';
-                const msg = `Thử lại đặt địa chỉ vẫn lỗi: ${addrRes.reason}`;
-                result.warnings.push(msg);
-                deps.onLog?.('warn', 'orders', `${logPrefix}${msg}`);
+              }
+            }
+          } else if (decision.step === 'thu_lai_cho_canh_bao') {
+            if (!effectiveProvince || !isAllowedPickupProvince(effectiveProvince)) {
+              const reason = !effectiveProvince
+                ? 'Chưa cấu hình tỉnh lấy hàng — đã dừng xử lý shop này.'
+                : `Tỉnh lấy hàng "${effectiveProvince}" không hợp lệ — đã dừng xử lý shop này.`;
+              await handlePickupAddressFailure(reason, 'retry_failed', reason);
+              return result;
+            }
+            const addrRes = await setPickupAddressForShop(prepOps, effectiveProvince, {
+              timings: deps.prepareTimings,
+              now,
+              sleep: sleepFn,
+              onLog: deps.onLog,
+              logPrefix,
+              signal
+            });
+            if (addrRes.captcha) {
+              pickupCaptcha = true;
+              result.ok = false;
+              result.pickupAddressStatus = 'captcha';
+              result.needsHuman = true;
+              result.error = 'Phát hiện trang xác minh (/verify) khi thử lại địa chỉ lấy hàng.';
+              result.warnings.push(result.error);
+              deps.activateTab?.(tabId);
+              return result;
+            }
+            if (!addrRes.ok) {
+              await handlePickupAddressFailure(addrRes.reason, 'retry_failed');
+              return result;
+            }
+
+            result.pickupAddressStatus = 'retry_ok';
+            if (typeof deps.sidecar.dismissPickupAlert === 'function') {
+              await deps.sidecar
+                .dismissPickupAlert({
+                  profileId: params.profileId,
+                  shopLogin: alertShopLogin
+                })
+                .catch((dmErr) => {
+                  deps.onLog?.(
+                    'warn',
+                    'orders',
+                    `${logPrefix}Không gỡ được cảnh báo địa chỉ: ${dmErr instanceof Error ? dmErr.message : String(dmErr)}`
+                  );
+                });
+            }
+            if (!signal?.aborted) {
+              try {
+                const rev = await setPickupAddressToOther(prepOps, {
+                  timings: deps.prepareTimings,
+                  now,
+                  sleep: sleepFn,
+                  onLog: deps.onLog,
+                  logPrefix,
+                  signal
+                });
+                if (rev.captcha) {
+                  pickupCaptcha = true;
+                  result.needsHuman = true;
+                  result.error = 'Phát hiện trang xác minh (/verify) khi trả địa chỉ lấy hàng.';
+                  deps.activateTab?.(tabId);
+                }
+              } catch (revErr) {
+                if (!signal?.aborted) {
+                  deps.onLog?.(
+                    'warn',
+                    'orders',
+                    `${logPrefix}Set địa chỉ về mặc định lỗi (bỏ qua): ${revErr instanceof Error ? revErr.message : String(revErr)}`
+                  );
+                }
               }
             }
           } else {
@@ -1890,13 +2036,16 @@ async function runReturnCheckIsolated(ctx: {
 export interface RunCheckOrdersMultiShopParams {
   input: OrdersCheckRunInput;
   targets: OrdersShopTarget[];
+  profileName?: string | null;
   signal?: AbortSignal;
 }
 
 function cloneStatus(s: OrdersCheckRunStatusDto): OrdersCheckRunStatusDto {
   return {
     ...s,
-    results: s.results.map((r) => ({ ...r, warnings: [...r.warnings] }))
+    results: s.results.map((r) => ({ ...r, warnings: [...r.warnings] })),
+    ...(s.activeProfileNames ? { activeProfileNames: [...s.activeProfileNames] } : {}),
+    ...(s.profileProgress ? { profileProgress: s.profileProgress.map((p) => ({ ...p })) } : {})
   };
 }
 
@@ -1904,7 +2053,7 @@ export async function runCheckOrdersMultiShop(
   params: RunCheckOrdersMultiShopParams,
   deps: OrdersCheckDeps
 ): Promise<OrdersCheckRunStatusDto> {
-  const { input, targets, signal } = params;
+  const { input, targets, profileName, signal } = params;
   const timings = resolveTimings(deps.timings);
   const now = deps.now ?? (() => Date.now());
   const sleepFn = deps.sleep ?? defaultSleep;
@@ -1946,261 +2095,540 @@ export async function runCheckOrdersMultiShop(
     return finish(`Đã dừng kiểm tra đơn hàng (0/${targets.length} shop).`);
   }
 
-  let leaseAcquired = false;
-  let leaseMode: 'hub' | 'local' = 'local';
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-
-  if (input.useHubLease !== false && deps.sidecar.leaseReserve) {
-    status.phaseText = 'Đang xin khóa tài khoản trên Hub (lease)...';
-    status.message = status.phaseText;
-    emit();
-    let leaseRes: OrdersLeaseReserveResultDto;
+  if (deps.sidecar.syncPickupAlerts && !signal?.aborted) {
     try {
-      leaseRes = await deps.sidecar.leaseReserve({ profileId: input.profileId });
+      const alertSync = await deps.sidecar.syncPickupAlerts({ profileId: input.profileId });
+      if (alertSync.error) {
+        deps.onLog?.(
+          'warn',
+          'orders',
+          `Đồng bộ cảnh báo địa chỉ Hub lỗi (bỏ qua): ${alertSync.error}`
+        );
+      }
     } catch (err) {
-      const msg = `Không xin được khóa tài khoản trên Hub: ${err instanceof Error ? err.message : String(err)}`;
-      deps.onLog?.('error', 'orders', msg);
-      return finish(msg, msg);
+      deps.onLog?.(
+        'warn',
+        'orders',
+        `Đồng bộ cảnh báo địa chỉ Hub lỗi (bỏ qua): ${err instanceof Error ? err.message : String(err)}`
+      );
     }
-    if (leaseRes.blocked || !leaseRes.granted) {
-      const msg = leaseRes.error?.trim()
-        ? `Tài khoản đang được máy khác giữ khóa trên Hub (lease blocked): ${leaseRes.error}`
-        : 'Tài khoản đang được máy khác giữ khóa trên Hub (lease blocked).';
-      deps.onLog?.('warn', 'orders', msg);
-      return finish(msg, msg);
-    }
-    leaseAcquired = true;
-    leaseMode = leaseRes.mode;
   }
 
-  try {
-    if (leaseAcquired && leaseMode === 'hub' && deps.sidecar.leaseHeartbeat) {
-      const hbMs = Math.max(1, timings.leaseHeartbeatMs ?? 30_000);
-      heartbeatTimer = setInterval(() => {
-        void deps.sidecar
-          .leaseHeartbeat!({ profileId: input.profileId })
-          .then((res) => {
-            if (res && !res.ok) {
-              deps.onLog?.(
-                'warn',
-                'orders',
-                `Gia hạn lease Hub không thành công (${res.accountKey}): ${res.error || 'không rõ lý do'}`
-              );
-            }
-          })
-          .catch((err) => {
-            deps.onLog?.(
-              'warn',
-              'orders',
-              `Gia hạn lease Hub lỗi (bỏ qua): ${err instanceof Error ? err.message : String(err)}`
-            );
+  if (deps.sidecar.pullGsheetConfigFromHub && !signal?.aborted) {
+    try {
+      const gsPull = await deps.sidecar.pullGsheetConfigFromHub();
+      if (gsPull.fetched && gsPull.applied) {
+        deps.onLog?.('info', 'orders', `Đã kéo cấu hình GSheet từ Hub: ${gsPull.message}`);
+      }
+    } catch (err) {
+      deps.onLog?.(
+        'warn',
+        'orders',
+        `Kéo cấu hình GSheet từ Hub lỗi (bỏ qua): ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  for (let i = 0; i < targets.length; i++) {
+    if (signal?.aborted) {
+      const okCount = status.results.filter((r) => r.ok).length;
+      return finish(`Đã dừng kiểm tra đơn hàng (${okCount}/${targets.length} shop).`);
+    }
+
+    const target = targets[i];
+    const label = target.shopName || target.shopLogin || target.rowKey;
+    status.currentShopIndex = i + 1;
+    status.currentShopName = label;
+    status.phaseText = `[${i + 1}/${targets.length}] Đang mở shop ${label}...`;
+    status.message = status.phaseText;
+    emit();
+
+    const opened = await deps.openShop(target.rowKey, signal);
+    if (signal?.aborted && !opened.needsHuman) {
+      const okCount = status.results.filter((r) => r.ok).length;
+      return finish(`Đã dừng kiểm tra đơn hàng (${okCount}/${targets.length} shop).`);
+    }
+
+    if (!opened.ok || !opened.tabId) {
+      status.results.push({
+        rowKey: target.rowKey,
+        shopId: target.shopId ?? null,
+        shopName: target.shopName ?? null,
+        shopLogin: target.shopLogin ?? null,
+        profileId: input.profileId,
+        profileName: profileName ?? null,
+        ok: false,
+        error: opened.message,
+        scannedCount: 0,
+        insertedCount: 0,
+        updatedCount: 0,
+        finalsRead: 0,
+        finalsTarget: 0,
+        returnStatus: null,
+        returnInserted: 0,
+        returnConSot: false,
+        gsheetSent: 0,
+        gsheetAdded: 0,
+        gsheetErrors: 0,
+        warnings: []
+      });
+      if (opened.needsHuman) {
+        return finish(opened.message, opened.message);
+      }
+      deps.onLog?.('error', 'orders', `[${label}] Không mở được shop: ${opened.message}`);
+      emit();
+      continue;
+    }
+
+    const tabId = opened.tabId;
+    const sameTab = opened.sameTab === true;
+    let keepForHuman = false;
+    let resolvedTarget: OrdersShopTarget = { ...target };
+
+    try {
+      if (deps.verifyShopInfo) {
+        const info = await deps.verifyShopInfo(tabId, target.shopId ?? null);
+        if (!info.ok) {
+          const msg = info.error || 'Không xác minh được shop đang mở.';
+          status.results.push({
+            rowKey: target.rowKey,
+            shopId: info.shopId ?? target.shopId ?? null,
+            shopName: info.shopName ?? target.shopName ?? null,
+            shopLogin: target.shopLogin ?? null,
+            profileId: input.profileId,
+            profileName: profileName ?? null,
+            ok: false,
+            error: msg,
+            scannedCount: 0,
+            insertedCount: 0,
+            updatedCount: 0,
+            finalsRead: 0,
+            finalsTarget: 0,
+            returnStatus: null,
+            returnInserted: 0,
+            returnConSot: false,
+            gsheetSent: 0,
+            gsheetAdded: 0,
+            gsheetErrors: 0,
+            warnings: []
           });
-      }, hbMs);
-      if (typeof heartbeatTimer.unref === 'function') {
-        heartbeatTimer.unref();
-      }
-    }
-
-    if (deps.sidecar.syncPickupAlerts && !signal?.aborted) {
-      try {
-        const alertSync = await deps.sidecar.syncPickupAlerts({ profileId: input.profileId });
-        if (alertSync.error) {
-          deps.onLog?.(
-            'warn',
-            'orders',
-            `Đồng bộ cảnh báo địa chỉ Hub lỗi (bỏ qua): ${alertSync.error}`
-          );
+          if (info.needsHuman) {
+            keepForHuman = true;
+            return finish(msg, msg);
+          }
+          emit();
+          continue;
         }
-      } catch (err) {
-        deps.onLog?.(
-          'warn',
-          'orders',
-          `Đồng bộ cảnh báo địa chỉ Hub lỗi (bỏ qua): ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-
-    if (deps.sidecar.pullGsheetConfigFromHub && !signal?.aborted) {
-      try {
-        const gsPull = await deps.sidecar.pullGsheetConfigFromHub();
-        if (gsPull.fetched && gsPull.applied) {
-          deps.onLog?.('info', 'orders', `Đã kéo cấu hình GSheet từ Hub: ${gsPull.message}`);
-        }
-      } catch (err) {
-        deps.onLog?.(
-          'warn',
-          'orders',
-          `Kéo cấu hình GSheet từ Hub lỗi (bỏ qua): ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-
-    for (let i = 0; i < targets.length; i++) {
-      if (signal?.aborted) {
-        const okCount = status.results.filter((r) => r.ok).length;
-        return finish(`Đã dừng kiểm tra đơn hàng (${okCount}/${targets.length} shop).`);
+        resolvedTarget = {
+          ...resolvedTarget,
+          shopId: info.shopId ?? resolvedTarget.shopId ?? null,
+          shopName: info.shopName ?? resolvedTarget.shopName ?? null
+        };
       }
 
-      const target = targets[i];
-      const label = target.shopName || target.shopLogin || target.rowKey;
-      status.currentShopIndex = i + 1;
-      status.currentShopName = label;
-      status.phaseText = `[${i + 1}/${targets.length}] Đang mở shop ${label}...`;
+      status.phaseText = `[${i + 1}/${targets.length}] Đang quét đơn hàng ${label}...`;
       status.message = status.phaseText;
       emit();
 
-      const opened = await deps.openShop(target.rowKey, signal);
-      if (signal?.aborted && !opened.needsHuman) {
+      const outcome = await runCheckOrdersForShop(
+        {
+          profileId: input.profileId,
+          profileName: profileName ?? null,
+          target: resolvedTarget,
+          tabId,
+          onlyNewPrepare: input.onlyNewPrepare,
+          readFinals: input.readFinals,
+          maxFinals: input.maxFinals,
+          maxPages: input.maxPages,
+          checkReturns: input.checkReturns,
+          reportVisit: input.reportVisit,
+          prepareOrders: input.prepareOrders,
+          pickupProvince: input.pickupProvince,
+          invoiceDir: input.invoiceDir,
+          redownloadMissingSlips: input.redownloadMissingSlips,
+          pushToGsheet: input.pushToGsheet,
+          isAutoLoop: input.isAutoLoop,
+          signal
+        },
+        deps
+      );
+
+      const { needsHuman, aborted, ...shopResult } = outcome;
+      status.results.push(shopResult);
+      if (needsHuman) {
+        keepForHuman = true;
+        return finish(shopResult.error || 'Cần xử lý thủ công (/verify hoặc đăng nhập).', shopResult.error);
+      }
+      if (aborted || signal?.aborted) {
         const okCount = status.results.filter((r) => r.ok).length;
         return finish(`Đã dừng kiểm tra đơn hàng (${okCount}/${targets.length} shop).`);
       }
-
-      if (!opened.ok || !opened.tabId) {
-        status.results.push({
-          rowKey: target.rowKey,
-          shopId: target.shopId ?? null,
-          shopName: target.shopName ?? null,
-          shopLogin: target.shopLogin ?? null,
-          ok: false,
-          error: opened.message,
-          scannedCount: 0,
-          insertedCount: 0,
-          updatedCount: 0,
-          finalsRead: 0,
-          finalsTarget: 0,
-          returnStatus: null,
-          returnInserted: 0,
-          returnConSot: false,
-          gsheetSent: 0,
-          gsheetAdded: 0,
-          gsheetErrors: 0,
-          warnings: []
-        });
-        if (opened.needsHuman) {
-          return finish(opened.message, opened.message);
-        }
-        deps.onLog?.('error', 'orders', `[${label}] Không mở được shop: ${opened.message}`);
-        emit();
-        continue;
-      }
-
-      const tabId = opened.tabId;
-      const sameTab = opened.sameTab === true;
-      let keepForHuman = false;
-      let resolvedTarget: OrdersShopTarget = { ...target };
-
-      try {
-        if (deps.verifyShopInfo) {
-          const info = await deps.verifyShopInfo(tabId, target.shopId ?? null);
-          if (!info.ok) {
-            const msg = info.error || 'Không xác minh được shop đang mở.';
-            status.results.push({
-              rowKey: target.rowKey,
-              shopId: info.shopId ?? target.shopId ?? null,
-              shopName: info.shopName ?? target.shopName ?? null,
-              shopLogin: target.shopLogin ?? null,
-              ok: false,
-              error: msg,
-              scannedCount: 0,
-              insertedCount: 0,
-              updatedCount: 0,
-              finalsRead: 0,
-              finalsTarget: 0,
-              returnStatus: null,
-              returnInserted: 0,
-              returnConSot: false,
-              gsheetSent: 0,
-              gsheetAdded: 0,
-              gsheetErrors: 0,
-              warnings: []
-            });
-            if (info.needsHuman) {
-              keepForHuman = true;
-              return finish(msg, msg);
-            }
-            emit();
-            continue;
-          }
-          resolvedTarget = {
-            ...resolvedTarget,
-            shopId: info.shopId ?? resolvedTarget.shopId ?? null,
-            shopName: info.shopName ?? resolvedTarget.shopName ?? null
-          };
-        }
-
-        status.phaseText = `[${i + 1}/${targets.length}] Đang quét đơn hàng ${label}...`;
-        status.message = status.phaseText;
-        emit();
-
-        const outcome = await runCheckOrdersForShop(
-          {
-            profileId: input.profileId,
-            target: resolvedTarget,
-            tabId,
-            onlyNewPrepare: input.onlyNewPrepare,
-            readFinals: input.readFinals,
-            maxFinals: input.maxFinals,
-            maxPages: input.maxPages,
-            checkReturns: input.checkReturns,
-            reportVisit: input.reportVisit,
-            prepareOrders: input.prepareOrders,
-            pickupProvince: input.pickupProvince,
-            invoiceDir: input.invoiceDir,
-            redownloadMissingSlips: input.redownloadMissingSlips,
-            pushToGsheet: input.pushToGsheet,
-            signal
-          },
-          deps
-        );
-
-        const { needsHuman, aborted, ...shopResult } = outcome;
-        status.results.push(shopResult);
-        if (needsHuman) {
-          keepForHuman = true;
-          return finish(shopResult.error || 'Cần xử lý thủ công (/verify hoặc đăng nhập).', shopResult.error);
-        }
-        if (aborted || signal?.aborted) {
-          const okCount = status.results.filter((r) => r.ok).length;
-          return finish(`Đã dừng kiểm tra đơn hàng (${okCount}/${targets.length} shop).`);
-        }
-        emit();
-      } finally {
-        await deps.closeOrReturnShop?.({ tabId, sameTab, keepForHuman, signal });
-      }
-
-      if (i < targets.length - 1 && !signal?.aborted && timings.betweenShopsDelayMs > 0) {
-        await sleepFn(timings.betweenShopsDelayMs, signal).catch(() => undefined);
-      }
+      emit();
+    } finally {
+      await deps.closeOrReturnShop?.({ tabId, sameTab, keepForHuman, signal });
     }
 
-    const okCount = status.results.filter((r) => r.ok).length;
-    const failCount = status.results.length - okCount;
-    const summary = `Hoàn tất kiểm tra đơn: ${okCount}/${targets.length} shop thành công${failCount > 0 ? `, ${failCount} lỗi` : ''}.`;
-    return finish(summary, failCount === targets.length ? summary : null);
-  } finally {
-    if (heartbeatTimer !== null) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-    }
-    if (leaseAcquired && leaseMode === 'hub' && deps.sidecar.leaseRelease) {
-      try {
-        const rel = await deps.sidecar.leaseRelease({ profileId: input.profileId });
-        if (rel && !rel.released && rel.error) {
-          deps.onLog?.(
-            'warn',
-            'orders',
-            `Nhả lease Hub không thành công (${rel.accountKey}): ${rel.error}`
-          );
-        }
-      } catch (err) {
-        deps.onLog?.(
-          'warn',
-          'orders',
-          `Nhả lease Hub lỗi (bỏ qua): ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
+    if (i < targets.length - 1 && !signal?.aborted && timings.betweenShopsDelayMs > 0) {
+      await sleepFn(timings.betweenShopsDelayMs, signal).catch(() => undefined);
     }
   }
+
+  const okCount = status.results.filter((r) => r.ok).length;
+  const failCount = status.results.length - okCount;
+  const addrFailedShops = status.results
+    .filter((r) => r.pickupAddressStatus === 'failed' || r.pickupAddressStatus === 'retry_failed')
+    .map((r) => r.shopName || r.shopLogin || r.rowKey);
+  const summary = `Hoàn tất kiểm tra đơn: ${okCount}/${targets.length} shop thành công${failCount > 0 ? `, ${failCount} lỗi` : ''}.`;
+  const statusError =
+    failCount === targets.length
+      ? summary
+      : addrFailedShops.length > 0
+        ? `Lỗi đặt địa chỉ lấy hàng tại ${addrFailedShops.length} shop: ${addrFailedShops.join(', ')}`
+        : null;
+  return finish(summary, statusError);
+}
+
+export interface OrdersParallelProfileJob {
+  profileId: number;
+  profileName: string;
+}
+
+export interface RunCheckOrdersParallelParams {
+  jobs: OrdersParallelProfileJob[];
+  parallelCount: number;
+  signal?: AbortSignal;
+  getProfileSignal?: (profileId: number) => AbortSignal;
+  getProfileAbortReason?: (profileId: number) => 'verify' | 'login' | null;
+  runOneProfile: (
+    job: OrdersParallelProfileJob,
+    profileSignal: AbortSignal,
+    onProfileStatus: (st: OrdersCheckRunStatusDto) => void
+  ) => Promise<OrdersCheckRunStatusDto>;
+  onStatusChange?: (status: OrdersCheckRunStatusDto) => void;
+  now?: () => number;
+}
+
+const HUMAN_ATTENTION_RE = /\/verify|xác minh|đăng nhập/i;
+
+export async function runCheckOrdersParallelProfiles(
+  params: RunCheckOrdersParallelParams
+): Promise<OrdersCheckRunStatusDto> {
+  const { jobs, signal, getProfileSignal, getProfileAbortReason, runOneProfile, onStatusChange } =
+    params;
+  const now = params.now ?? (() => Date.now());
+  const concurrency = Math.max(
+    1,
+    Math.min(4, Math.floor(params.parallelCount || 1), Math.max(1, jobs.length))
+  );
+
+  if (jobs.length === 0) {
+    const emptyStatus: OrdersCheckRunStatusDto = {
+      ...createIdleOrdersCheckStatus(),
+      running: false,
+      runId: randomUUID(),
+      phaseText: 'Chưa chọn hồ sơ nào để kiểm tra đơn hàng.',
+      message: 'Chưa chọn hồ sơ nào để kiểm tra đơn hàng.',
+      startedAt: new Date(now()).toISOString(),
+      finishedAt: new Date(now()).toISOString(),
+      error: 'Chưa chọn hồ sơ nào.',
+      parallelCount: concurrency,
+      totalProfiles: 0,
+      completedProfiles: 0,
+      activeProfileNames: [],
+      profileProgress: []
+    };
+    onStatusChange?.(cloneStatus(emptyStatus));
+    return cloneStatus(emptyStatus);
+  }
+
+  const profileProgress: OrdersCheckProfileProgressDto[] = jobs.map((job) => ({
+    profileId: job.profileId,
+    profileName: job.profileName,
+    status: 'pending',
+    currentShopIndex: 0,
+    totalShops: 0,
+    currentShopName: null,
+    okShops: 0,
+    failedShops: 0,
+    phaseText: 'Chờ đến lượt...',
+    error: null
+  }));
+  const progressByProfile = new Map<number, OrdersCheckProfileProgressDto>(
+    profileProgress.map((p) => [p.profileId, p])
+  );
+  const resultsByProfile = new Map<number, OrdersCheckShopResultDto[]>();
+
+  const status: OrdersCheckRunStatusDto = {
+    running: true,
+    runId: randomUUID(),
+    profileId: jobs.length === 1 ? jobs[0].profileId : null,
+    phaseText:
+      jobs.length === 1
+        ? `Đang chuẩn bị kiểm tra đơn hàng (${jobs[0].profileName})...`
+        : `Đang chuẩn bị chạy ${jobs.length} hồ sơ (tối đa ${concurrency} luồng)...`,
+    message:
+      jobs.length === 1
+        ? `Đang chuẩn bị kiểm tra đơn hàng (${jobs[0].profileName})...`
+        : `Đang chuẩn bị chạy ${jobs.length} hồ sơ (tối đa ${concurrency} luồng)...`,
+    currentShopIndex: 0,
+    totalShops: 0,
+    currentShopName: null,
+    results: [],
+    startedAt: new Date(now()).toISOString(),
+    finishedAt: null,
+    error: null,
+    parallelCount: concurrency,
+    totalProfiles: jobs.length,
+    completedProfiles: 0,
+    activeProfileNames: [],
+    profileProgress
+  };
+
+  const normalizeResults = (
+    job: OrdersParallelProfileJob,
+    rawResults: OrdersCheckShopResultDto[]
+  ): OrdersCheckShopResultDto[] =>
+    rawResults.map((r) => ({
+      ...r,
+      profileId: r.profileId ?? job.profileId,
+      profileName: r.profileName ?? job.profileName,
+      warnings: [...(r.warnings ?? [])]
+    }));
+
+  const recomputeAggregate = (emitNow = true) => {
+    let totalShops = 0;
+    let currentShopIndex = 0;
+    let completedProfiles = 0;
+    const active: OrdersCheckProfileProgressDto[] = [];
+    const mergedResults: OrdersCheckShopResultDto[] = [];
+
+    for (const job of jobs) {
+      const p = progressByProfile.get(job.profileId)!;
+      totalShops += p.totalShops;
+      const doneShops = p.okShops + p.failedShops;
+      currentShopIndex +=
+        p.status === 'running' || p.status === 'pending'
+          ? p.currentShopIndex
+          : Math.max(p.currentShopIndex, doneShops);
+      if (p.status === 'running') active.push(p);
+      else if (p.status !== 'pending') completedProfiles += 1;
+      const jobResults = resultsByProfile.get(job.profileId);
+      if (jobResults && jobResults.length > 0) {
+        mergedResults.push(...jobResults);
+      }
+    }
+
+    status.totalShops = totalShops;
+    status.currentShopIndex = totalShops > 0 ? Math.min(currentShopIndex, totalShops) : currentShopIndex;
+    status.completedProfiles = completedProfiles;
+    status.activeProfileNames = active.map((a) => a.profileName);
+    status.currentShopName = active.find((a) => a.currentShopName)?.currentShopName ?? null;
+    status.results = mergedResults;
+
+    if (status.running) {
+      if (jobs.length === 1) {
+        const only = profileProgress[0];
+        status.phaseText = only.phaseText || 'Đang chạy...';
+        status.message = status.phaseText;
+      } else if (active.length > 0) {
+        const detail = active
+          .map((a) =>
+            a.totalShops > 0
+              ? `${a.profileName}: ${a.currentShopIndex}/${a.totalShops}`
+              : `${a.profileName}: ${a.phaseText || 'đang mở...'}`
+          )
+          .join(', ');
+        status.phaseText = `Đang chạy song song ${active.length}/${jobs.length} hồ sơ (${detail})`;
+        status.message = status.phaseText;
+      } else {
+        status.phaseText = `Đang chạy ${completedProfiles}/${jobs.length} hồ sơ...`;
+        status.message = status.phaseText;
+      }
+    }
+
+    if (emitNow) {
+      onStatusChange?.(cloneStatus(status));
+    }
+  };
+
+  recomputeAggregate(true);
+
+  let nextIndex = 0;
+
+  const markRemainingPendingStopped = () => {
+    for (const p of profileProgress) {
+      if (p.status === 'pending') {
+        p.status = 'stopped';
+        p.phaseText = 'Đã dừng trước khi bắt đầu.';
+        p.error = null;
+      }
+    }
+  };
+
+  const applyChildStatus = (
+    job: OrdersParallelProfileJob,
+    childStatus: OrdersCheckRunStatusDto
+  ) => {
+    const p = progressByProfile.get(job.profileId)!;
+    const norm = normalizeResults(job, childStatus.results ?? []);
+    resultsByProfile.set(job.profileId, norm);
+    const okShops = norm.filter((r) => r.ok).length;
+    const failedShops = norm.filter((r) => !r.ok).length;
+    p.totalShops = Math.max(p.totalShops, childStatus.totalShops ?? 0, norm.length);
+    p.currentShopIndex = Math.max(p.currentShopIndex, childStatus.currentShopIndex ?? 0, norm.length);
+    p.currentShopName = childStatus.currentShopName ?? p.currentShopName;
+    p.okShops = okShops;
+    p.failedShops = failedShops;
+    p.phaseText = childStatus.phaseText || childStatus.message || p.phaseText;
+  };
+
+  const worker = async () => {
+    while (true) {
+      if (signal?.aborted) {
+        markRemainingPendingStopped();
+        recomputeAggregate(true);
+        break;
+      }
+      const idx = nextIndex++;
+      if (idx >= jobs.length) break;
+
+      const job = jobs[idx];
+      const p = progressByProfile.get(job.profileId)!;
+      p.status = 'running';
+      p.phaseText = 'Đang khởi chạy...';
+      recomputeAggregate(true);
+
+      const profileAbortController = new AbortController();
+      const profileSignal = getProfileSignal?.(job.profileId) ?? signal ?? profileAbortController.signal;
+
+      try {
+        const childStatus = await runOneProfile(job, profileSignal, (childUpdate) => {
+          applyChildStatus(job, childUpdate);
+          recomputeAggregate(true);
+        });
+        applyChildStatus(job, childStatus);
+
+        const profileAbortReason = getProfileAbortReason?.(job.profileId) ?? null;
+        const errText = (childStatus.error ?? '').trim();
+
+        if (signal?.aborted) {
+          p.status = 'stopped';
+          p.phaseText = childStatus.phaseText || 'Đã dừng.';
+          p.error = errText || null;
+        } else if (profileAbortReason || HUMAN_ATTENTION_RE.test(errText)) {
+          const msg =
+            errText ||
+            (profileAbortReason === 'verify'
+              ? 'Cần xác minh thủ công (/verify) — đã tạm dừng hồ sơ này.'
+              : 'Cần đăng nhập thủ công — đã tạm dừng hồ sơ này.');
+          p.status = 'needs_human';
+          p.error = msg;
+          p.phaseText = msg;
+        } else if (profileSignal.aborted) {
+          p.status = 'stopped';
+          p.phaseText = childStatus.phaseText || 'Đã dừng.';
+          p.error = errText || null;
+        } else if (errText || (p.totalShops > 0 && p.okShops === 0 && p.failedShops > 0)) {
+          const msg = errText || childStatus.message || 'Kiểm tra thất bại.';
+          p.status = 'failed';
+          p.error = msg;
+          p.phaseText = childStatus.phaseText || msg;
+        } else {
+          p.status = 'done';
+          p.error = null;
+          p.phaseText = childStatus.phaseText || childStatus.message || 'Hoàn tất.';
+        }
+      } catch (err) {
+        const errText = err instanceof Error ? err.message : String(err);
+        const profileAbortReason = getProfileAbortReason?.(job.profileId) ?? null;
+
+        if (signal?.aborted) {
+          p.status = 'stopped';
+          p.error = errText || null;
+          p.phaseText = 'Đã dừng.';
+        } else if (profileAbortReason || HUMAN_ATTENTION_RE.test(errText)) {
+          const msg =
+            errText ||
+            (profileAbortReason === 'verify'
+              ? 'Cần xác minh thủ công (/verify) — đã tạm dừng hồ sơ này.'
+              : 'Cần đăng nhập thủ công — đã tạm dừng hồ sơ này.');
+          p.status = 'needs_human';
+          p.error = msg;
+          p.phaseText = msg;
+        } else if (profileSignal.aborted) {
+          p.status = 'stopped';
+          p.error = errText || null;
+          p.phaseText = 'Đã dừng.';
+        } else {
+          p.status = 'failed';
+          p.error = errText;
+          p.phaseText = errText;
+        }
+      }
+      recomputeAggregate(true);
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+  if (signal?.aborted) {
+    markRemainingPendingStopped();
+  }
+
+  status.running = false;
+  status.finishedAt = new Date(now()).toISOString();
+  recomputeAggregate(false);
+
+  const doneCount = profileProgress.filter((p) => p.status === 'done').length;
+  const needsHumanList = profileProgress.filter((p) => p.status === 'needs_human');
+  const failedList = profileProgress.filter((p) => p.status === 'failed');
+  const stoppedCount = profileProgress.filter((p) => p.status === 'stopped').length;
+  const totalOkShops = status.results.filter((r) => r.ok).length;
+  const totalFailedShops = status.results.length - totalOkShops;
+
+  const summaryParts = [
+    signal?.aborted
+      ? `Đã dừng kiểm tra đơn hàng (${doneCount}/${jobs.length} hồ sơ xong`
+      : `Hoàn tất ${doneCount}/${jobs.length} hồ sơ (${totalOkShops} shop OK${totalFailedShops > 0 ? `, ${totalFailedShops} lỗi` : ''}`
+  ];
+  if (signal?.aborted) {
+    summaryParts[0] += `, ${totalOkShops} shop OK${totalFailedShops > 0 ? `, ${totalFailedShops} lỗi` : ''})`;
+  } else {
+    summaryParts[0] += ')';
+  }
+  if (stoppedCount > 0) {
+    summaryParts.push(`Đã dừng: ${stoppedCount}`);
+  }
+  if (needsHumanList.length > 0) {
+    summaryParts.push(`Cần xử lý (/verify hoặc đăng nhập): ${needsHumanList.map((p) => p.profileName).join(', ')}`);
+  }
+  if (failedList.length > 0) {
+    summaryParts.push(`Lỗi: ${failedList.map((p) => p.profileName).join(', ')}`);
+  }
+
+  const summary = summaryParts.join(' · ') + '.';
+  status.phaseText = summary;
+  status.message = summary;
+
+  if (needsHumanList.length > 0 || failedList.length > 0) {
+    const errParts: string[] = [];
+    if (needsHumanList.length > 0) {
+      errParts.push(
+        `Cần xử lý (xác minh/đăng nhập): ${needsHumanList.map((p) => p.profileName).join(', ')}`
+      );
+    }
+    if (failedList.length > 0) {
+      errParts.push(
+        `Lỗi hồ sơ: ${failedList.map((p) => `${p.profileName}${p.error ? ` (${p.error})` : ''}`).join(', ')}`
+      );
+    }
+    status.error = errParts.join(' · ');
+  } else {
+    status.error = null;
+  }
+
+  onStatusChange?.(cloneStatus(status));
+  return cloneStatus(status);
 }
 
 // ===== Electron WebContents adapters =====
@@ -2272,6 +2700,7 @@ export function createWebContentsOrderDetailTabOps(
 
 export interface RunOrdersCheckElectronOptions {
   input: OrdersCheckRunInput;
+  profileName?: string | null;
   sidecar: SidecarClient;
   sessionManager: SessionManager;
   tabManager: TabManager;
@@ -2279,13 +2708,14 @@ export interface RunOrdersCheckElectronOptions {
   openShopFn: (rowKey: string) => Promise<FlowActionResult>;
   onStatusChange: (status: OrdersCheckRunStatusDto) => void;
   onLog: (level: LogLevel, source: string, message: string) => void;
+  onPickupAddressFailed?: OrdersCheckDeps['onPickupAddressFailed'];
   signal: AbortSignal;
 }
 
 export async function runOrdersCheckElectron(
   opts: RunOrdersCheckElectronOptions
 ): Promise<OrdersCheckRunStatusDto> {
-  const { input, sidecar, sessionManager, tabManager, profile, openShopFn, onStatusChange, onLog, signal } = opts;
+  const { input, profileName, sidecar, sessionManager, tabManager, profile, openShopFn, onStatusChange, onLog, onPickupAddressFailed, signal } = opts;
 
   const discovered = await sidecar.listShops(profile.id);
   const byRowKey = new Map(discovered.map((s) => [s.rowKey, s]));
@@ -2300,7 +2730,7 @@ export async function runOrdersCheckElectron(
   });
 
   return runCheckOrdersMultiShop(
-    { input, targets, signal },
+    { input, targets, profileName: profileName ?? profile.name, signal },
     {
       openShop: (rk) => openShopFn(rk),
       createTabOps: (tabId) => {
@@ -2360,7 +2790,7 @@ export async function runOrdersCheckElectron(
         if (sameTab) {
           const wc = tabManager.getWebContents(tabId);
           if (wc && !wc.isDestroyed() && !s?.aborted) {
-            await wc.loadURL(PORTAL_SHOP_URL).catch(() => undefined);
+            await wc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
             await tabManager.waitForTabFinishLoad(tabId, 20_000, s).catch(() => undefined);
           }
         } else if (tab.state.role !== 'picker') {
@@ -2383,13 +2813,11 @@ export async function runOrdersCheckElectron(
         saveSlipPdf: (p) => sidecar.ordersSaveSlipPdf(p),
         pullGsheetConfigFromHub: () => sidecar.ordersPullGsheetConfigFromHub(),
         pushToGsheet: (p) => sidecar.ordersPushToGsheet(p),
-        syncPickupAlerts: (p) => sidecar.ordersSyncPickupAlerts(p.profileId),
-        leaseReserve: (p) => sidecar.ordersLeaseReserve(p.profileId),
-        leaseHeartbeat: (p) => sidecar.ordersLeaseHeartbeat(p.profileId),
-        leaseRelease: (p) => sidecar.ordersLeaseRelease(p.profileId)
+        syncPickupAlerts: (p) => sidecar.ordersSyncPickupAlerts(p.profileId)
       },
       onLog,
-      onStatusChange
+      onStatusChange,
+      onPickupAddressFailed
     }
   );
 }

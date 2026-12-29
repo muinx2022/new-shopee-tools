@@ -99,31 +99,11 @@ public sealed class MarketingSidecarManager
         };
 
         var configChanged = !KmConfig.CungCauHinh(existing, candidate);
-        var claimOwner = req.ClaimOwner == true;
-        var machineCode = (_db.GetHubConfigRecord().MachineCode ?? string.Empty).Trim();
-
         var bumpUpdatedAt = false;
         var toSave = candidate;
-
-        if (claimOwner)
+        if (configChanged)
         {
-            toSave = candidate with
-            {
-                CfgUpdatedAt = nowLocal,
-                OwnerMachine = machineCode.Length > 0 ? machineCode : existing.OwnerMachine,
-            };
-            bumpUpdatedAt = true;
-        }
-        else if (configChanged)
-        {
-            var nextOwner = req.KeepOwnerMachine == true
-                ? existing.OwnerMachine
-                : (machineCode.Length > 0 ? machineCode : existing.OwnerMachine);
-            toSave = candidate with
-            {
-                CfgUpdatedAt = nowLocal,
-                OwnerMachine = nextOwner,
-            };
+            toSave = candidate with { CfgUpdatedAt = nowLocal };
             bumpUpdatedAt = true;
         }
 
@@ -447,6 +427,19 @@ public sealed class MarketingSidecarManager
                 .Select(s => s.ShopKey);
             _db.AddDoneShopsFlash(req.ProfileId, ngayDichStr, doneFromRun);
 
+            foreach (var s in shops)
+            {
+                if (string.IsNullOrWhiteSpace(s.ShopKey))
+                {
+                    continue;
+                }
+
+                if (s.SkuDaResetChuKy || s.ItemIdsDaChay is { Count: > 0 })
+                {
+                    _db.UpdateFlashSkuProgress(req.ProfileId, s.ShopKey, s.ItemIdsDaChay, s.SkuDaResetChuKy);
+                }
+            }
+
             var done = _db.GetDoneShopsFlash(req.ProfileId, ngayDichStr);
             var seen = _db.GetFlashShopsSeen(req.ProfileId, ngayDichStr);
             var allDone = string.IsNullOrWhiteSpace(kq.Loi)
@@ -598,11 +591,6 @@ public sealed class MarketingSidecarManager
             foreach (var profile in profiles)
             {
                 var cfg = profile.Config;
-                if (!KmLichTuDong.LaMayChuTri(cfg.OwnerMachine, machineCode))
-                {
-                    continue;
-                }
-
                 if (!KmLichTuDong.DenGioChay(cfg, nowLocal, loai))
                 {
                     continue;
@@ -686,23 +674,39 @@ public sealed class MarketingSidecarManager
                 Merged: 0,
                 Pushed: 0,
                 Error: "Hub Base URL is not configured.",
-                Warnings: warnings);
+                Warnings: warnings,
+                Created: 0);
         }
 
         var nowUtc = _nowUtc();
         var profilesByLogin = new Dictionary<string, MktProfileSummaryDto>(StringComparer.OrdinalIgnoreCase);
+        var profilesWithoutLoginByName = new Dictionary<string, MktProfileSummaryDto>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in _db.ListMarketingProfiles())
         {
-            var login = p.SubaccountUser?.Trim();
-            if (!string.IsNullOrEmpty(login) && !profilesByLogin.ContainsKey(login))
+            var login = HubAccountIdentity.ResolveHubLoginKey(p.LoginType, p.SubaccountUser, p.Name);
+            if (!string.IsNullOrEmpty(login))
             {
-                profilesByLogin[login] = p;
+                if (!profilesByLogin.ContainsKey(login))
+                {
+                    profilesByLogin[login] = p;
+                }
+            }
+            else if (string.Equals(p.LoginType, "subaccount", StringComparison.OrdinalIgnoreCase)
+                     && !string.IsNullOrWhiteSpace(p.Name))
+            {
+                var name = p.Name.Trim();
+                if (!profilesWithoutLoginByName.ContainsKey(name))
+                {
+                    profilesWithoutLoginByName[name] = p;
+                }
             }
         }
 
         var pulled = 0;
+        var created = 0;
         var merged = 0;
         var pushed = 0;
+        var createdProfileIds = new HashSet<long>();
 
         try
         {
@@ -713,9 +717,67 @@ public sealed class MarketingSidecarManager
             foreach (var remote in remoteProfiles)
             {
                 var login = remote.Login?.Trim();
-                if (string.IsNullOrEmpty(login) || !profilesByLogin.TryGetValue(login, out var profile))
+                if (string.IsNullOrEmpty(login))
                 {
                     continue;
+                }
+
+                if (!profilesByLogin.TryGetValue(login, out var profile))
+                {
+                    if (profilesWithoutLoginByName.TryGetValue(login, out var unnamedMatch))
+                    {
+                        var updatedDto = _db.SaveProfile(new ProfileSaveInput(
+                            Id: unnamedMatch.ProfileId,
+                            Name: unnamedMatch.Name,
+                            Lane: null,
+                            LoginType: unnamedMatch.LoginType,
+                            SubaccountUser: login,
+                            ProxyUrl: unnamedMatch.ProxyUrl,
+                            Notes: unnamedMatch.Notes));
+                        profilesWithoutLoginByName.Remove(login);
+                        profile = unnamedMatch with
+                        {
+                            SubaccountUser = updatedDto.SubaccountUser,
+                            UpdatedAt = updatedDto.UpdatedAt,
+                        };
+                        profilesByLogin[login] = profile;
+                    }
+                    else
+                    {
+                        var inferredLoginType = HubAccountIdentity.InferLoginTypeFromHub(login);
+                        var subUser = HubAccountIdentity.ResolveSubaccountUserForNewHubProfile(inferredLoginType, login);
+                        var createdDto = _db.SaveProfile(new ProfileSaveInput(
+                            Id: null,
+                            Name: login,
+                            Lane: "xem",
+                            LoginType: inferredLoginType,
+                            SubaccountUser: subUser,
+                            ProxyUrl: null,
+                            Notes: "Đồng bộ từ Hub"));
+                        var copiedShops = subUser is not null
+                            ? _db.CopyShopsFromMatchingSubaccount(createdDto.Id, login)
+                            : 0;
+                        var defaultCfg = KmConfig.MacDinh(createdDto.Id);
+                        var mergedNew = KmHoSoGop.Merge(defaultCfg, remote, nowUtc);
+                        _db.SaveMarketingConfig(mergedNew);
+                        created++;
+                        merged++;
+                        createdProfileIds.Add(createdDto.Id);
+                        profilesByLogin[login] = new MktProfileSummaryDto(
+                            ProfileId: createdDto.Id,
+                            Name: createdDto.Name,
+                            Lane: createdDto.Lane,
+                            LoginType: createdDto.LoginType,
+                            SubaccountUser: createdDto.SubaccountUser,
+                            ProxyUrl: createdDto.ProxyUrl,
+                            Notes: createdDto.Notes,
+                            PartitionKey: $"persist:profile-{createdDto.Id}-marketing",
+                            ShopCount: copiedShops,
+                            Config: mergedNew,
+                            CreatedAt: createdDto.CreatedAt,
+                            UpdatedAt: createdDto.UpdatedAt);
+                        continue;
+                    }
                 }
 
                 var local = _db.GetMarketingConfig(profile.ProfileId);
@@ -730,6 +792,11 @@ public sealed class MarketingSidecarManager
             var toPush = new List<KmProfileItemDto>();
             foreach (var (login, profile) in profilesByLogin)
             {
+                if (createdProfileIds.Contains(profile.ProfileId))
+                {
+                    continue;
+                }
+
                 var fresh = _db.GetMarketingConfig(profile.ProfileId);
                 if (fresh.CfgUpdatedAt is null)
                 {
@@ -774,7 +841,7 @@ public sealed class MarketingSidecarManager
                 }
             }
 
-            return new MktSyncHubProfilesResponseDto(true, false, pulled, merged, pushed, null, warnings);
+            return new MktSyncHubProfilesResponseDto(true, false, pulled, merged, pushed, null, warnings, created);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -782,7 +849,7 @@ public sealed class MarketingSidecarManager
         }
         catch (Exception ex) when (ex is HttpRequestException or TimeoutException or JsonException or InvalidOperationException)
         {
-            return new MktSyncHubProfilesResponseDto(false, false, pulled, merged, pushed, ex.Message, warnings);
+            return new MktSyncHubProfilesResponseDto(false, false, pulled, merged, pushed, ex.Message, warnings, created);
         }
     }
 

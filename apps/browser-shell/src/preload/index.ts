@@ -1,15 +1,26 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  AddManualShopInput,
+  AppUpdateStatusDto,
+  BrowserWindowStateDto,
   CreateDeleteRequestInput,
   ExportGridXlsxRequestDto,
   FlowLogEntry,
   FlowProgressState,
+  HarvestBulkImportAccountsInput,
+  HarvestCheckRunInput,
+  HarvestCheckRunStatusDto,
+  HarvestCheckSettingsDto,
   HarvestGetStatsInput,
   HarvestResetSheetsInput,
   HarvestRunInput,
   HarvestRunStatusDto,
+  HarvestSaveBuyerAccountInput,
+  HarvestSaveProxyPoolInput,
   HarvestScanWorkbookInput,
   HarvestSettingsDto,
+  HarvestSwitchErrorAccountInput,
+  HarvestTestProxiesInput,
   MktGlobalSettingsDto,
   MktListShopResultsByDayInput,
   MktResetProgressInput,
@@ -19,7 +30,9 @@ import type {
   OrdersAutoLoopSettingsDto,
   OrdersAutoLoopStatusDto,
   OrdersCheckRunInput,
+  OrdersMultiCheckRunInput,
   OrdersDashboardStatsInput,
+  OrdersPreparedByDayInput,
   OrdersExportCsvRequestDto,
   OrdersListPickupAlertsInput,
   OrdersListReturnCodesInput,
@@ -29,15 +42,19 @@ import type {
   OrdersRedownloadSlipInput,
   OrdersResetGsheetFlagsInput,
   OrdersSaveGsheetConfigInput,
+  OrdersSaveNotifyConfigInput,
   OrdersSaveProfileSettingsInput,
   OrdersStatsInput,
   OrdersSyncDirectoryInput,
+  OrdersTestNotifyWebhookInput,
   PmAttachVideoRunInput,
   PmAutoDeleteWorkerStatusDto,
   PmAutoUploadRunInput,
   PmExportSettingsDto,
   PmSaveShopExportConfigInput,
   PmStartExportInput,
+  ProfileLane,
+  SaveAppUpdateConfigInput,
   SaveHubConfigInput,
   SaveProfileInput,
   ShopeeShellApi,
@@ -59,15 +76,31 @@ const api: ShopeeShellApi = {
     ping: () => ipcRenderer.invoke('sidecar:ping'),
     getStatus: () => ipcRenderer.invoke('sidecar:getStatus')
   },
+  updater: {
+    getStatus: () => ipcRenderer.invoke('updater:getStatus'),
+    getConfig: () => ipcRenderer.invoke('updater:getConfig'),
+    saveConfig: (input: SaveAppUpdateConfigInput) => ipcRenderer.invoke('updater:saveConfig', input),
+    checkForUpdates: (opts?: { manual?: boolean }) =>
+      ipcRenderer.invoke('updater:checkForUpdates', opts),
+    downloadUpdate: () => ipcRenderer.invoke('updater:downloadUpdate'),
+    installAndRestart: () => ipcRenderer.invoke('updater:installAndRestart')
+  },
   profiles: {
     list: () => ipcRenderer.invoke('profiles:list'),
     save: (input: SaveProfileInput) => ipcRenderer.invoke('profiles:save', input),
-    delete: (id: number) => ipcRenderer.invoke('profiles:delete', id)
+    delete: (id: number) => ipcRenderer.invoke('profiles:delete', id),
+    getSessionInfo: (profileId: number) => ipcRenderer.invoke('profiles:getSessionInfo', profileId),
+    clearCookies: (profileId: number, lane?: ProfileLane) =>
+      ipcRenderer.invoke('profiles:clearCookies', profileId, lane)
   },
   shops: {
     list: (profileId?: number) => ipcRenderer.invoke('shops:list', profileId),
     getLatestSnapshot: (shopId: number, sampleLimit?: number) =>
-      ipcRenderer.invoke('shops:getLatestSnapshot', shopId, sampleLimit)
+      ipcRenderer.invoke('shops:getLatestSnapshot', shopId, sampleLimit),
+    addManual: (input: AddManualShopInput) => ipcRenderer.invoke('shops:addManual', input),
+    delete: (profileId: number, discoveredShopId: number) =>
+      ipcRenderer.invoke('shops:delete', profileId, discoveredShopId),
+    forgetPinned: (profileId: number) => ipcRenderer.invoke('shops:forgetPinned', profileId)
   },
   productMan: {
     publishDrafts: (
@@ -165,19 +198,27 @@ const api: ShopeeShellApi = {
     testConnection: () => ipcRenderer.invoke('hub:testConnection')
   },
   browser: {
-    openSubaccount: (profileId: number) => ipcRenderer.invoke('browser:openSubaccount', profileId),
-    openPortalShop: (profileId: number) => ipcRenderer.invoke('browser:openPortalShop', profileId),
-    openUrl: (profileId: number, url: string) => ipcRenderer.invoke('browser:openUrl', profileId, url),
+    openSubaccount: (profileId: number, lane?: ProfileLane) =>
+      ipcRenderer.invoke('browser:openSubaccount', profileId, lane),
+    openPortalShop: (profileId: number, lane?: ProfileLane) =>
+      ipcRenderer.invoke('browser:openPortalShop', profileId, lane),
+    openUrl: (profileId: number, url: string, lane?: ProfileLane) =>
+      ipcRenderer.invoke('browser:openUrl', profileId, url, lane),
     listTabs: () => ipcRenderer.invoke('browser:listTabs'),
     activateTab: (tabId: string) => ipcRenderer.invoke('browser:activateTab', tabId),
     closeTab: (tabId: string) => ipcRenderer.invoke('browser:closeTab', tabId),
+    closeAllTabs: () => ipcRenderer.invoke('browser:closeAllTabs'),
     navigate: (tabId: string, url: string) => ipcRenderer.invoke('browser:navigate', tabId, url),
     goBack: (tabId: string) => ipcRenderer.invoke('browser:goBack', tabId),
     goForward: (tabId: string) => ipcRenderer.invoke('browser:goForward', tabId),
     reload: (tabId: string) => ipcRenderer.invoke('browser:reload', tabId),
     toggleDevTools: (tabId: string) => ipcRenderer.invoke('browser:toggleDevTools', tabId),
     setViewportBounds: (bounds: ViewportBounds) => ipcRenderer.invoke('browser:setViewportBounds', bounds),
-    setOverlayVisible: (visible: boolean) => ipcRenderer.invoke('browser:setOverlayVisible', visible)
+    setOverlayVisible: (visible: boolean) => ipcRenderer.invoke('browser:setOverlayVisible', visible),
+    getWindowState: () => ipcRenderer.invoke('browser:getWindowState'),
+    showWindow: () => ipcRenderer.invoke('browser:showWindow'),
+    hideWindow: () => ipcRenderer.invoke('browser:hideWindow'),
+    stopAndClose: () => ipcRenderer.invoke('browser:stopAndClose')
   },
   flows: {
     gotoSellerCentre: (profileId: number) => ipcRenderer.invoke('flows:gotoSellerCentre', profileId),
@@ -197,7 +238,10 @@ const api: ShopeeShellApi = {
     getProgress: () => ipcRenderer.invoke('flows:getProgress')
   },
   orders: {
+    readShopList: (profileId: number) => ipcRenderer.invoke('orders:readShopList', profileId),
     startCheck: (input: OrdersCheckRunInput) => ipcRenderer.invoke('orders:startCheck', input),
+    startMultiCheck: (input: OrdersMultiCheckRunInput) =>
+      ipcRenderer.invoke('orders:startMultiCheck', input),
     getCheckStatus: () => ipcRenderer.invoke('orders:getCheckStatus'),
     stopCheck: () => ipcRenderer.invoke('orders:stopCheck'),
     listShopStates: (profileId?: number | null) => ipcRenderer.invoke('orders:listShopStates', profileId),
@@ -226,6 +270,11 @@ const api: ShopeeShellApi = {
     saveGsheetConfig: (input: OrdersSaveGsheetConfigInput) =>
       ipcRenderer.invoke('orders:saveGsheetConfig', input),
     pullGsheetConfigFromHub: () => ipcRenderer.invoke('orders:pullGsheetConfigFromHub'),
+    getNotifyConfig: () => ipcRenderer.invoke('orders:getNotifyConfig'),
+    saveNotifyConfig: (input: OrdersSaveNotifyConfigInput) =>
+      ipcRenderer.invoke('orders:saveNotifyConfig', input),
+    testNotifyWebhook: (input: OrdersTestNotifyWebhookInput) =>
+      ipcRenderer.invoke('orders:testNotifyWebhook', input),
     pushToGsheet: (input?: OrdersPushToGsheetInput) =>
       ipcRenderer.invoke('orders:pushToGsheet', input),
     resetGsheetFlags: (input?: OrdersResetGsheetFlagsInput) =>
@@ -234,6 +283,8 @@ const api: ShopeeShellApi = {
       ipcRenderer.invoke('orders:syncPickupAlerts', profileId),
     getDashboardStats: (input: OrdersDashboardStatsInput) =>
       ipcRenderer.invoke('orders:getDashboardStats', input),
+    getPreparedByDay: (input: OrdersPreparedByDayInput) =>
+      ipcRenderer.invoke('orders:getPreparedByDay', input),
     getAutoLoopSettings: () => ipcRenderer.invoke('orders:getAutoLoopSettings'),
     saveAutoLoopSettings: (input: OrdersAutoLoopSettingsDto) =>
       ipcRenderer.invoke('orders:saveAutoLoopSettings', input),
@@ -246,6 +297,7 @@ const api: ShopeeShellApi = {
     saveSettings: (input: MktGlobalSettingsDto) => ipcRenderer.invoke('mkt:saveSettings', input),
     listProfiles: () => ipcRenderer.invoke('mkt:listProfiles'),
     importProfiles: () => ipcRenderer.invoke('mkt:importProfiles'),
+    readShopList: (profileId: number) => ipcRenderer.invoke('mkt:readShopList', profileId),
     getConfig: (profileId: number) => ipcRenderer.invoke('mkt:getConfig', profileId),
     saveConfig: (input: MktSaveConfigInput) => ipcRenderer.invoke('mkt:saveConfig', input),
     listShopResultsByDay: (input: MktListShopResultsByDayInput) =>
@@ -273,11 +325,52 @@ const api: ShopeeShellApi = {
       ipcRenderer.invoke('harvest:retrySkipped', input),
     startRun: (input: HarvestRunInput) => ipcRenderer.invoke('harvest:startRun', input),
     stopRun: () => ipcRenderer.invoke('harvest:stopRun'),
-    getRunStatus: () => ipcRenderer.invoke('harvest:getRunStatus')
+    getRunStatus: () => ipcRenderer.invoke('harvest:getRunStatus'),
+    switchErrorAccount: (input: HarvestSwitchErrorAccountInput) =>
+      ipcRenderer.invoke('harvest:switchErrorAccount', input),
+    getAccountsBundle: () => ipcRenderer.invoke('harvest:getAccountsBundle'),
+    saveAccount: (input: HarvestSaveBuyerAccountInput) =>
+      ipcRenderer.invoke('harvest:saveAccount', input),
+    deleteAccounts: (accountIds: number[]) =>
+      ipcRenderer.invoke('harvest:deleteAccounts', accountIds),
+    reenableAccounts: (accountIds: number[]) =>
+      ipcRenderer.invoke('harvest:reenableAccounts', accountIds),
+    bulkImportAccounts: (input: HarvestBulkImportAccountsInput) =>
+      ipcRenderer.invoke('harvest:bulkImportAccounts', input),
+    importLegacyAccounts: (customFilePath?: string | null) =>
+      ipcRenderer.invoke('harvest:importLegacyAccounts', customFilePath),
+    pickLegacyJsonFile: () => ipcRenderer.invoke('harvest:pickLegacyJsonFile'),
+    saveProxyPool: (input: HarvestSaveProxyPoolInput) =>
+      ipcRenderer.invoke('harvest:saveProxyPool', input),
+    testProxies: (input?: HarvestTestProxiesInput) =>
+      ipcRenderer.invoke('harvest:testProxies', input),
+    openAccountBrowser: (input: {
+      accountId: number;
+      target?: 'login' | 'captcha' | 'home';
+      autoLogin?: boolean;
+    }) => ipcRenderer.invoke('harvest:openAccountBrowser', input),
+    clearAccountCookies: (accountId: number) =>
+      ipcRenderer.invoke('harvest:clearAccountCookies', accountId),
+    getAccountSessionStatuses: (accountIds?: number[]) =>
+      ipcRenderer.invoke('harvest:getAccountSessionStatuses', accountIds),
+    getCheckSettings: () => ipcRenderer.invoke('harvest:getCheckSettings'),
+    saveCheckSettings: (input: HarvestCheckSettingsDto) =>
+      ipcRenderer.invoke('harvest:saveCheckSettings', input),
+    listCheckOkAccounts: () => ipcRenderer.invoke('harvest:listCheckOkAccounts'),
+    deleteCheckOkAccounts: (ids: number[]) =>
+      ipcRenderer.invoke('harvest:deleteCheckOkAccounts', ids),
+    saveCheckedOkToPool: (ids: number[]) =>
+      ipcRenderer.invoke('harvest:saveCheckedOkToPool', ids),
+    startCheckAccounts: (input: HarvestCheckRunInput) =>
+      ipcRenderer.invoke('harvest:startCheckAccounts', input),
+    stopCheckAccounts: () => ipcRenderer.invoke('harvest:stopCheckAccounts'),
+    getCheckAccountsStatus: () => ipcRenderer.invoke('harvest:getCheckAccountsStatus')
   },
   events: {
     onTabsChanged: (cb: (payload: { tabs: TabStateDto[]; activeTabId: string | null }) => void) =>
       subscribe('event:tabsChanged', cb),
+    onBrowserWindowState: (cb: (state: BrowserWindowStateDto) => void) =>
+      subscribe('event:browserWindowState', cb),
     onLog: (cb: (entry: FlowLogEntry) => void) => subscribe('event:log', cb),
     onProgress: (cb: (state: FlowProgressState) => void) => subscribe('event:progress', cb),
     onShopsChanged: (cb: (profileId: number) => void) => subscribe('event:shopsChanged', cb),
@@ -290,10 +383,16 @@ const api: ShopeeShellApi = {
     onHarvestStatusChanged: (cb: (status: HarvestRunStatusDto) => void) =>
       subscribe('event:harvestStatusChanged', cb),
     onHarvestLog: (cb: (entry: FlowLogEntry) => void) => subscribe('event:harvestLog', cb),
+    onHarvestCheckStatusChanged: (cb: (status: HarvestCheckRunStatusDto) => void) =>
+      subscribe('event:harvestCheckStatusChanged', cb),
+    onHarvestCheckLog: (cb: (entry: FlowLogEntry) => void) =>
+      subscribe('event:harvestCheckLog', cb),
     onOrdersAutoLoopStatus: (cb: (status: OrdersAutoLoopStatusDto) => void) =>
       subscribe('event:ordersAutoLoopStatus', cb),
     onPmAutoDeleteStatus: (cb: (status: PmAutoDeleteWorkerStatusDto) => void) =>
-      subscribe('event:pmAutoDeleteStatus', cb)
+      subscribe('event:pmAutoDeleteStatus', cb),
+    onUpdaterStatus: (cb: (status: AppUpdateStatusDto) => void) =>
+      subscribe('event:updaterStatus', cb)
   }
 };
 

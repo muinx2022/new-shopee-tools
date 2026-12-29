@@ -1,12 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  BrowserProfileDto,
-  DiscoveredShopDto,
-  OrdersAutoLoopStatusDto,
-  OrdersCheckRunStatusDto,
-  OrdersPickupAlertDto,
-  OrdersShopStateDto
+import {
+  isAllowedPickupProvince,
+  validateOrdersWebhookUrl,
+  type BrowserProfileDto,
+  type DiscoveredShopDto,
+  type OrdersAutoLoopStatusDto,
+  type OrdersCheckRunStatusDto,
+  type OrdersPickupAlertDto,
+  type OrdersProfileRunState,
+  type OrdersShopStateDto
 } from '@new-shopee-tools/shared-contracts';
+import {
+  buildOrdersCustomShopPayload,
+  getEffectiveSelectedShopKeys,
+  registerKnownShopsForProfile,
+  setOrdersProfileShopSelection,
+  type OrdersAccShopSelectionState
+} from '../components/acc-shop-selection';
 import {
   clampInt,
   formatOrdersDateTime,
@@ -18,29 +28,22 @@ import {
 interface OrdersRunSubTabProps {
   profiles: BrowserProfileDto[];
   selectedProfile: BrowserProfileDto | null;
+  ordersSelection: OrdersAccShopSelectionState;
+  onOrdersSelectionChange: React.Dispatch<React.SetStateAction<OrdersAccShopSelectionState>>;
+  accountConfigVersion?: number;
+  onOpenAccountConfig?: (section: 'profile' | 'orders' | 'marketing') => void;
   flowRunning?: boolean;
   busyProfileIds?: number[];
   sidecarConnected: boolean;
   onDataUpdated: () => void;
   onError: (msg: string | null) => void;
+  onProfilesMutated?: () => void | Promise<void>;
 }
 
 interface MergedOrderShopRow {
   shop: DiscoveredShopDto;
   state: OrdersShopStateDto | null;
   displayName: string;
-}
-
-function getPreferredProfileId(
-  profiles: BrowserProfileDto[],
-  activeProfile: BrowserProfileDto | null
-): number | null {
-  if (activeProfile && profiles.some((p) => p.id === activeProfile.id)) {
-    return activeProfile.id;
-  }
-  const ordersLane = profiles.find((p) => p.lane === 'orders');
-  if (ordersLane) return ordersLane.id;
-  return profiles[0]?.id ?? null;
 }
 
 function shopLabel(shop: DiscoveredShopDto): string {
@@ -50,23 +53,24 @@ function shopLabel(shop: DiscoveredShopDto): string {
 export function OrdersRunSubTab({
   profiles,
   selectedProfile,
+  ordersSelection,
+  onOrdersSelectionChange,
+  accountConfigVersion,
+  onOpenAccountConfig,
   busyProfileIds,
   sidecarConnected,
   onDataUpdated,
-  onError
+  onError,
+  onProfilesMutated
 }: OrdersRunSubTabProps): React.ReactElement {
   const api = window.shopeeApp;
 
-  const [profileId, setProfileId] = useState<number | null>(() =>
-    getPreferredProfileId(profiles, selectedProfile)
-  );
-  const manualProfileRef = useRef(false);
+  const profileId = selectedProfile?.id ?? null;
 
   const [shops, setShops] = useState<DiscoveredShopDto[]>([]);
   const [shopStates, setShopStates] = useState<OrdersShopStateDto[]>([]);
   const [loadingShops, setLoadingShops] = useState(false);
   const [shopSearch, setShopSearch] = useState('');
-  const [selectedRowKeys, setSelectedRowKeys] = useState<Set<string>>(() => new Set());
 
   // O1 check options
   const [onlyNewPrepare, setOnlyNewPrepare] = useState(true);
@@ -81,16 +85,9 @@ export function OrdersRunSubTab({
   const [dismissingAlertKey, setDismissingAlertKey] = useState<string | null>(null);
   const [pickupProvince, setPickupProvince] = useState('');
   const [invoiceDir, setInvoiceDir] = useState('');
-  const [autoPrepare, setAutoPrepare] = useState(false);
-  const [autoRedownloadMissingSlips, setAutoRedownloadMissingSlips] = useState(false);
   const [loadingSettings, setLoadingSettings] = useState(false);
-  const [savingSettings, setSavingSettings] = useState(false);
-  const [settingsNotice, setSettingsNotice] = useState<{
-    level: 'ok' | 'warn';
-    text: string;
-  } | null>(null);
 
-  // O2 + O3 per-run toggles (synced from profile settings on profile change)
+  // O2 + O3 per-run toggles (synced from profile settings on profile change / config save)
   const [prepareOrders, setPrepareOrders] = useState(false);
   const [redownloadMissingSlips, setRedownloadMissingSlips] = useState(false);
 
@@ -110,9 +107,21 @@ export function OrdersRunSubTab({
     text: string;
   } | null>(null);
 
+  // Slack / Notify webhook config state
+  const [notifyLoiApp, setNotifyLoiApp] = useState('');
+  const [notifyDonMoi, setNotifyDonMoi] = useState('');
+  const [notifyDonTra, setNotifyDonTra] = useState('');
+  const [notifyUpdatedAt, setNotifyUpdatedAt] = useState<string | null>(null);
+  const [loadingNotify, setLoadingNotify] = useState(false);
+  const [savingNotify, setSavingNotify] = useState(false);
+  const [testingNotify, setTestingNotify] = useState(false);
+  const [notifyNotice, setNotifyNotice] = useState<{
+    level: 'ok' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
   // O4 per-run toggles
   const [pushToGsheet, setPushToGsheet] = useState(true);
-  const [useHubLease, setUseHubLease] = useState(true);
 
   // Auto-loop & Hub directory sync state
   const [autoLoopEnabled, setAutoLoopEnabled] = useState(false);
@@ -120,6 +129,7 @@ export function OrdersRunSubTab({
   const [autoLoopProfileIds, setAutoLoopProfileIds] = useState<number[]>([]);
   const [autoPushDirectory, setAutoPushDirectory] = useState(true);
   const [enableHubCommands, setEnableHubCommands] = useState(false);
+  const [parallelCount, setParallelCount] = useState(1);
   const [autoLoopStatus, setAutoLoopStatus] = useState<OrdersAutoLoopStatusDto | null>(null);
   const [loadingAutoLoop, setLoadingAutoLoop] = useState(false);
   const [savingAutoLoop, setSavingAutoLoop] = useState(false);
@@ -143,42 +153,37 @@ export function OrdersRunSubTab({
   const startingRef = useRef(false);
   const preStartRunIdRef = useRef<string | null>(null);
   const prevRunningRef = useRef(false);
-  const autoSelectedProfileRef = useRef<number | null>(null);
+  const prevAddrFailCountRef = useRef(0);
+  const loadedAutoLoopParallelRef = useRef<number>(1);
 
   useEffect(() => {
     profileIdRef.current = profileId;
   }, [profileId]);
 
-  // Keep profileId valid & default to active profile / orders lane first
-  useEffect(() => {
-    setProfileId((prev) => {
-      if (prev !== null && profiles.some((p) => p.id === prev)) {
-        if (!manualProfileRef.current && selectedProfile && selectedProfile.id !== prev) {
-          return selectedProfile.id;
-        }
-        return prev;
-      }
-      manualProfileRef.current = false;
-      return getPreferredProfileId(profiles, selectedProfile);
-    });
-  }, [profiles, selectedProfile]);
-
   const sortedProfiles = useMemo(() => {
-    return [...profiles].sort((a, b) => {
-      const aOrd = a.lane === 'orders' ? 0 : 1;
-      const bOrd = b.lane === 'orders' ? 0 : 1;
-      if (aOrd !== bOrd) return aOrd - bOrd;
-      return a.name.localeCompare(b.name, 'vi');
-    });
+    return [...profiles].sort((a, b) => a.name.localeCompare(b.name, 'vi'));
   }, [profiles]);
 
-  const activeProfile = useMemo(
-    () => (profileId === null ? null : profiles.find((p) => p.id === profileId) ?? null),
-    [profileId, profiles]
-  );
+  const activeProfile = selectedProfile;
+
+  const multiProfileIds = useMemo(() => {
+    const validIds = new Set(profiles.map((p) => p.id));
+    return ordersSelection.checkedProfileIds.filter((id) => validIds.has(id));
+  }, [ordersSelection.checkedProfileIds, profiles]);
+
+  const selectedRowKeys = useMemo(() => {
+    if (profileId === null) return new Set<string>();
+    return new Set(
+      getEffectiveSelectedShopKeys(
+        ordersSelection,
+        profileId,
+        shops.map((s) => s.rowKey)
+      )
+    );
+  }, [ordersSelection, profileId, shops]);
 
   const loadShopsAndStates = useCallback(
-    async (pid: number, opts?: { silent?: boolean; autoSelectIfEmpty?: boolean }) => {
+    async (pid: number, opts?: { silent?: boolean }) => {
       const reqId = ++loadReqRef.current;
       if (!opts?.silent) setLoadingShops(true);
       try {
@@ -189,22 +194,8 @@ export function OrdersRunSubTab({
         if (loadReqRef.current !== reqId) return;
         setShops(shopList);
         setShopStates(stateRes.states ?? []);
-
-        const validKeys = new Set(shopList.map((s) => s.rowKey));
-        if (opts?.autoSelectIfEmpty && autoSelectedProfileRef.current !== pid) {
-          autoSelectedProfileRef.current = pid;
-          setSelectedRowKeys(new Set(shopList.map((s) => s.rowKey)));
-        } else {
-          setSelectedRowKeys((prev) => {
-            let changed = false;
-            const next = new Set<string>();
-            for (const k of prev) {
-              if (validKeys.has(k)) next.add(k);
-              else changed = true;
-            }
-            return changed ? next : prev;
-          });
-        }
+        const rowKeys = shopList.map((s) => s.rowKey);
+        onOrdersSelectionChange((prev) => registerKnownShopsForProfile(prev, pid, rowKeys));
       } catch (err) {
         if (loadReqRef.current !== reqId) return;
         onError(`Không tải được danh sách shop Check đơn: ${err instanceof Error ? err.message : String(err)}`);
@@ -214,7 +205,7 @@ export function OrdersRunSubTab({
         }
       }
     },
-    [api, onError]
+    [api, onError, onOrdersSelectionChange]
   );
 
   const loadPickupAlerts = useCallback(
@@ -236,22 +227,15 @@ export function OrdersRunSubTab({
     async (pid: number) => {
       const reqId = ++settingsReqRef.current;
       setLoadingSettings(true);
-      setSettingsNotice(null);
       try {
         const s = await api.orders.getProfileSettings(pid);
         if (settingsReqRef.current !== reqId) return;
         setPickupProvince(s.pickupProvince ?? '');
         setInvoiceDir(s.invoiceDir ?? '');
-        setAutoPrepare(Boolean(s.autoPrepare));
-        setAutoRedownloadMissingSlips(Boolean(s.autoRedownloadMissingSlips));
         setPrepareOrders(Boolean(s.autoPrepare));
         setRedownloadMissingSlips(Boolean(s.autoRedownloadMissingSlips));
-      } catch (err) {
+      } catch {
         if (settingsReqRef.current !== reqId) return;
-        setSettingsNotice({
-          level: 'warn',
-          text: `Không tải được cấu hình profile: ${err instanceof Error ? err.message : String(err)}`
-        });
       } finally {
         if (settingsReqRef.current === reqId) {
           setLoadingSettings(false);
@@ -297,6 +281,33 @@ export function OrdersRunSubTab({
     }
   }, [api]);
 
+  const applyNotifyConfigDto = (cfg: {
+    webhookLoiApp: string;
+    webhookDonMoi: string;
+    webhookDonTra: string;
+    updatedAt: string | null;
+  }) => {
+    setNotifyLoiApp(cfg.webhookLoiApp ?? '');
+    setNotifyDonMoi(cfg.webhookDonMoi ?? '');
+    setNotifyDonTra(cfg.webhookDonTra ?? '');
+    setNotifyUpdatedAt(cfg.updatedAt ?? null);
+  };
+
+  const loadNotifyConfig = useCallback(async () => {
+    setLoadingNotify(true);
+    try {
+      const cfg = await api.orders.getNotifyConfig();
+      applyNotifyConfigDto(cfg);
+    } catch (err) {
+      setNotifyNotice({
+        level: 'warn',
+        text: `Không tải được cấu hình Slack: ${err instanceof Error ? err.message : String(err)}`
+      });
+    } finally {
+      setLoadingNotify(false);
+    }
+  }, [api]);
+
   const loadAutoLoopState = useCallback(async () => {
     setLoadingAutoLoop(true);
     try {
@@ -309,6 +320,9 @@ export function OrdersRunSubTab({
       setAutoLoopProfileIds(Array.isArray(settings.profileIds) ? settings.profileIds : []);
       setAutoPushDirectory(Boolean(settings.autoPushDirectory));
       setEnableHubCommands(Boolean(settings.enableHubCommands));
+      const loadedParallel = clampInt(settings.parallelCount ?? 1, 1, 1, 4);
+      loadedAutoLoopParallelRef.current = loadedParallel;
+      setParallelCount(loadedParallel);
       setAutoLoopStatus(st);
     } catch (err) {
       setAutoLoopNotice({
@@ -331,20 +345,27 @@ export function OrdersRunSubTab({
       })
       .catch(() => undefined);
     void loadGsheetConfig();
+    void loadNotifyConfig();
     void loadAutoLoopState();
-  }, [api, loadAutoLoopState, loadGsheetConfig, sidecarConnected]);
+  }, [api, loadAutoLoopState, loadGsheetConfig, loadNotifyConfig, sidecarConnected]);
 
-  // Subscribe to live auto-loop status broadcasts
+  // Subscribe to live auto-loop status broadcasts & shop updates
   useEffect(() => {
-    const off = api.events.onOrdersAutoLoopStatus((st) => {
+    const offAutoLoop = api.events.onOrdersAutoLoopStatus((st) => {
       setAutoLoopStatus(st);
     });
+    const offShops = api.events.onShopsChanged((changedProfileId) => {
+      if (changedProfileId === profileIdRef.current) {
+        void loadShopsAndStates(changedProfileId, { silent: true });
+      }
+    });
     return () => {
-      off();
+      offAutoLoop();
+      offShops();
     };
-  }, [api]);
+  }, [api, loadShopsAndStates]);
 
-  // Reload shops, order states, pickup alerts & profile settings when active profile changes
+  // Reload shops, order states, pickup alerts & profile settings when active profile or saved config changes
   useEffect(() => {
     if (!sidecarConnected || profileId === null) {
       loadReqRef.current += 1;
@@ -352,21 +373,24 @@ export function OrdersRunSubTab({
       settingsReqRef.current += 1;
       setShops([]);
       setShopStates([]);
-      setSelectedRowKeys(new Set());
       setPickupAlerts([]);
       setPickupProvince('');
       setInvoiceDir('');
-      setAutoPrepare(false);
-      setAutoRedownloadMissingSlips(false);
       setPrepareOrders(false);
       setRedownloadMissingSlips(false);
-      setSettingsNotice(null);
       return;
     }
-    void loadShopsAndStates(profileId, { autoSelectIfEmpty: true });
+    void loadShopsAndStates(profileId);
     void loadPickupAlerts(profileId);
     void loadProfileSettings(profileId);
-  }, [loadPickupAlerts, loadProfileSettings, loadShopsAndStates, profileId, sidecarConnected]);
+  }, [
+    loadPickupAlerts,
+    loadProfileSettings,
+    loadShopsAndStates,
+    profileId,
+    sidecarConnected,
+    accountConfigVersion
+  ]);
 
   // Clear stopping flag once run stops
   useEffect(() => {
@@ -382,8 +406,20 @@ export function OrdersRunSubTab({
     const timer = window.setInterval(() => {
       void refreshStatus().then((next) => {
         if (!active || !next) return;
+        const addrFailCount = next.results.filter(
+          (r) =>
+            r.pickupAddressStatus === 'failed' || r.pickupAddressStatus === 'retry_failed'
+        ).length;
+        if (next.running && addrFailCount > prevAddrFailCountRef.current) {
+          prevAddrFailCountRef.current = addrFailCount;
+          const pid = next.profileId ?? profileIdRef.current;
+          if (pid !== null) {
+            void loadPickupAlerts(pid);
+          }
+        }
         if (prevRunningRef.current && !next.running) {
           prevRunningRef.current = false;
+          prevAddrFailCountRef.current = 0;
           const pid = next.profileId ?? profileIdRef.current;
           if (pid !== null) {
             void loadShopsAndStates(pid, { silent: true });
@@ -494,8 +530,37 @@ export function OrdersRunSubTab({
     };
   }, [status.results]);
 
-  const prepareMissingConfig =
-    prepareOrders && (!pickupProvince.trim() || !invoiceDir.trim());
+  const missingPreRunItems = useMemo(() => {
+    const items: string[] = [];
+    const gsUrl = gsheetWebAppUrl.trim();
+    if (!gsUrl) {
+      items.push('URL Google Sheet Web App (Apps Script)');
+    } else if (!gsUrl.toLowerCase().startsWith('https://script.google.com/')) {
+      items.push('URL Google Sheet Web App chưa hợp lệ (phải bắt đầu bằng https://script.google.com/)');
+    }
+
+    const whErr = notifyLoiApp.trim();
+    if (!whErr) {
+      items.push('Slack Webhook cảnh báo lỗi địa chỉ');
+    } else {
+      const invalidMsg = validateOrdersWebhookUrl(whErr);
+      if (invalidMsg) {
+        items.push(`Slack Webhook cảnh báo lỗi: ${invalidMsg}`);
+      }
+    }
+
+    if (activeProfile) {
+      const prov = pickupProvince.trim();
+      if (!prov || !isAllowedPickupProvince(prov)) {
+        items.push('Tỉnh lấy hàng hợp lệ (Thanh Hóa / Hà Nội / TP Hồ Chí Minh)');
+      }
+      if (!invoiceDir.trim()) {
+        items.push('Thư mục lưu phiếu PDF');
+      }
+    }
+
+    return items;
+  }, [activeProfile, gsheetWebAppUrl, invoiceDir, notifyLoiApp, pickupProvince]);
 
   const isBusy = starting || status.running;
   const activeProfileBusyElsewhere = Boolean(
@@ -507,6 +572,9 @@ export function OrdersRunSubTab({
     activeProfileBusyElsewhere ||
     !activeProfile ||
     selectedRowKeys.size === 0;
+  const multiStartDisabled = !sidecarConnected || isBusy || multiProfileIds.length === 0;
+  const isMultiRunView =
+    (status.profileProgress?.length ?? 0) > 1 || (status.totalProfiles ?? 0) > 1;
 
   const progressPercent =
     status.totalShops > 0
@@ -514,35 +582,44 @@ export function OrdersRunSubTab({
       : 0;
 
   const handleToggleShop = (rowKey: string) => {
-    setSelectedRowKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(rowKey)) next.delete(rowKey);
-      else next.add(rowKey);
-      return next;
-    });
+    if (profileId === null) return;
+    const allKeys = shops.map((s) => s.rowKey);
+    const next = new Set(selectedRowKeys);
+    if (next.has(rowKey)) next.delete(rowKey);
+    else next.add(rowKey);
+    onOrdersSelectionChange((prev) =>
+      setOrdersProfileShopSelection(prev, profileId, allKeys, [...next])
+    );
   };
 
   const handleSelectAllVisible = () => {
-    setSelectedRowKeys((prev) => {
-      const next = new Set(prev);
-      for (const r of filteredRows) next.add(r.shop.rowKey);
-      return next;
-    });
+    if (profileId === null) return;
+    const allKeys = shops.map((s) => s.rowKey);
+    const next = new Set(selectedRowKeys);
+    for (const r of filteredRows) next.add(r.shop.rowKey);
+    onOrdersSelectionChange((prev) =>
+      setOrdersProfileShopSelection(prev, profileId, allKeys, [...next])
+    );
   };
 
   const handleClearSelection = () => {
-    setSelectedRowKeys(new Set());
+    if (profileId === null) return;
+    const allKeys = shops.map((s) => s.rowKey);
+    onOrdersSelectionChange((prev) =>
+      setOrdersProfileShopSelection(prev, profileId, allKeys, [])
+    );
   };
 
   const handleSelectNeedAttention = () => {
-    setSelectedRowKeys(
-      new Set(
-        mergedRows
-          .filter(
-            ({ state }) => (state?.missingFinalCount ?? 0) > 0 || Boolean(state?.conSot)
-          )
-          .map(({ shop }) => shop.rowKey)
+    if (profileId === null) return;
+    const allKeys = shops.map((s) => s.rowKey);
+    const attentionKeys = mergedRows
+      .filter(
+        ({ state }) => (state?.missingFinalCount ?? 0) > 0 || Boolean(state?.conSot)
       )
+      .map(({ shop }) => shop.rowKey);
+    onOrdersSelectionChange((prev) =>
+      setOrdersProfileShopSelection(prev, profileId, allKeys, attentionKeys)
     );
   };
 
@@ -562,6 +639,7 @@ export function OrdersRunSubTab({
     preStartRunIdRef.current = status.runId ?? null;
     startingRef.current = true;
     prevRunningRef.current = true;
+    prevAddrFailCountRef.current = 0;
     setStarting(true);
     setStopping(false);
     setNotice(null);
@@ -593,13 +671,15 @@ export function OrdersRunSubTab({
         pickupProvince: pickupProvince.trim() || null,
         invoiceDir: invoiceDir.trim() || null,
         redownloadMissingSlips,
-        pushToGsheet,
-        useHubLease
+        pushToGsheet
       });
       setNotice({
         level: res.ok ? 'ok' : 'warn',
         text: res.message || (res.ok ? 'Đã hoàn tất Check đơn.' : 'Check đơn kết thúc với cảnh báo.')
       });
+      if (!res.ok) {
+        onError(res.message);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       onError(`Chạy Check đơn thất bại: ${msg}`);
@@ -607,6 +687,7 @@ export function OrdersRunSubTab({
     } finally {
       startingRef.current = false;
       prevRunningRef.current = false;
+      prevAddrFailCountRef.current = 0;
       setStarting(false);
       try {
         const finalStatus = await api.orders.getCheckStatus();
@@ -616,6 +697,119 @@ export function OrdersRunSubTab({
       }
       await loadShopsAndStates(activeProfile.id, { silent: true });
       await loadPickupAlerts(activeProfile.id);
+      onDataUpdated();
+    }
+  };
+
+  const handleStartMultiCheck = async () => {
+    if (multiProfileIds.length === 0 || isBusy) return;
+
+    const clampedMaxFinals = clampInt(maxFinals, 30, 1, 100);
+    const clampedMaxPages = clampInt(maxPages, 10, 1, 50);
+    const clampedParallel = clampInt(parallelCount, 1, 1, 4);
+    setMaxFinals(clampedMaxFinals);
+    setMaxPages(clampedMaxPages);
+    setParallelCount(clampedParallel);
+
+    if (clampedParallel !== loadedAutoLoopParallelRef.current) {
+      try {
+        const saved = await api.orders.saveAutoLoopSettings({
+          enabled: autoLoopEnabled,
+          intervalMinutes: clampInt(autoLoopIntervalMinutes, 15, 1, 1440),
+          profileIds: autoLoopProfileIds,
+          autoPushDirectory,
+          enableHubCommands,
+          parallelCount: clampedParallel
+        });
+        loadedAutoLoopParallelRef.current = clampInt(saved.parallelCount ?? clampedParallel, 1, 1, 4);
+      } catch (err) {
+        setNotice({
+          level: 'warn',
+          text: `Không lưu được số luồng song song (vẫn tiếp tục chạy): ${err instanceof Error ? err.message : String(err)}`
+        });
+      }
+    }
+
+    preStartRunIdRef.current = status.runId ?? null;
+    startingRef.current = true;
+    prevRunningRef.current = true;
+    prevAddrFailCountRef.current = 0;
+    setStarting(true);
+    setStopping(false);
+    setNotice(null);
+    onError(null);
+
+    setStatus((prev) => ({
+      ...prev,
+      running: true,
+      profileId: null,
+      phaseText: `Đang khởi chạy ${multiProfileIds.length} hồ sơ (tối đa ${clampedParallel} luồng)…`,
+      message: `Chuẩn bị chạy song song ${multiProfileIds.length} hồ sơ`,
+      currentShopIndex: 0,
+      totalShops: 0,
+      currentShopName: null,
+      error: null,
+      parallelCount: clampedParallel,
+      totalProfiles: multiProfileIds.length,
+      completedProfiles: 0,
+      activeProfileNames: [],
+      profileProgress: multiProfileIds.map((pid) => ({
+        profileId: pid,
+        profileName: profiles.find((p) => p.id === pid)?.name ?? `Hồ sơ #${pid}`,
+        status: 'pending',
+        currentShopIndex: 0,
+        totalShops: 0,
+        currentShopName: null,
+        okShops: 0,
+        failedShops: 0,
+        phaseText: 'Chờ đến lượt...',
+        error: null
+      }))
+    }));
+
+    try {
+      const res = await api.orders.startMultiCheck({
+        profileIds: multiProfileIds,
+        shopRowKeysByProfile: buildOrdersCustomShopPayload(ordersSelection),
+        parallelCount: clampedParallel,
+        onlyNewPrepare,
+        readFinals,
+        maxFinals: clampedMaxFinals,
+        maxPages: clampedMaxPages,
+        checkReturns,
+        reportVisit,
+        prepareOrders,
+        redownloadMissingSlips,
+        pushToGsheet
+      });
+      setNotice({
+        level: res.ok ? 'ok' : 'warn',
+        text:
+          res.message ||
+          (res.ok ? 'Đã hoàn tất chạy song song nhiều hồ sơ.' : 'Chạy song song kết thúc với cảnh báo.')
+      });
+      if (!res.ok) {
+        onError(res.message);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onError(`Chạy song song thất bại: ${msg}`);
+      setNotice({ level: 'warn', text: `Lỗi chạy song song: ${msg}` });
+    } finally {
+      startingRef.current = false;
+      prevRunningRef.current = false;
+      prevAddrFailCountRef.current = 0;
+      setStarting(false);
+      try {
+        const finalStatus = await api.orders.getCheckStatus();
+        setStatus(finalStatus);
+      } catch {
+        setStatus((prev) => ({ ...prev, running: false }));
+      }
+      if (profileIdRef.current !== null) {
+        await loadShopsAndStates(profileIdRef.current, { silent: true });
+        await loadPickupAlerts(profileIdRef.current);
+      }
       onDataUpdated();
     }
   };
@@ -685,77 +879,6 @@ export function OrdersRunSubTab({
       setNotice({ level: 'warn', text: `Lỗi đóng cảnh báo: ${msg}` });
     } finally {
       setDismissingAlertKey(null);
-    }
-  };
-
-  const handlePickInvoiceDir = async () => {
-    try {
-      const res = await api.orders.pickInvoiceDir(invoiceDir.trim() || null);
-      if (!res.canceled && res.dirPath) {
-        setInvoiceDir(res.dirPath);
-        setSettingsNotice(null);
-      }
-    } catch (err) {
-      setSettingsNotice({
-        level: 'warn',
-        text: `Không chọn được thư mục: ${err instanceof Error ? err.message : String(err)}`
-      });
-    }
-  };
-
-  const handleOpenInvoiceDir = async () => {
-    const trimmed = invoiceDir.trim();
-    if (!trimmed) return;
-    try {
-      const res = await api.orders.openInvoiceDir(trimmed);
-      if (!res.ok) {
-        setSettingsNotice({
-          level: 'warn',
-          text: `Không mở được thư mục phiếu: ${res.error || 'Lỗi không xác định'}`
-        });
-      }
-    } catch (err) {
-      setSettingsNotice({
-        level: 'warn',
-        text: `Không mở được thư mục phiếu: ${err instanceof Error ? err.message : String(err)}`
-      });
-    }
-  };
-
-  const handleSaveSettings = async () => {
-    if (!activeProfile) return;
-    setSavingSettings(true);
-    setSettingsNotice(null);
-    try {
-      const res = await api.orders.saveProfileSettings({
-        profileId: activeProfile.id,
-        pickupProvince: pickupProvince.trim() || null,
-        invoiceDir: invoiceDir.trim() || null,
-        autoPrepare,
-        autoRedownloadMissingSlips
-      });
-      if (res.saved) {
-        setPickupProvince(res.settings.pickupProvince ?? '');
-        setInvoiceDir(res.settings.invoiceDir ?? '');
-        setAutoPrepare(Boolean(res.settings.autoPrepare));
-        setAutoRedownloadMissingSlips(Boolean(res.settings.autoRedownloadMissingSlips));
-        setSettingsNotice({
-          level: 'ok',
-          text: 'Đã lưu cấu hình Chuẩn bị hàng & Phiếu giao cho hồ sơ này.'
-        });
-      } else {
-        setSettingsNotice({
-          level: 'warn',
-          text: 'Không lưu được cấu hình profile.'
-        });
-      }
-    } catch (err) {
-      setSettingsNotice({
-        level: 'warn',
-        text: `Lưu cấu hình thất bại: ${err instanceof Error ? err.message : String(err)}`
-      });
-    } finally {
-      setSavingSettings(false);
     }
   };
 
@@ -909,23 +1032,98 @@ export function OrdersRunSubTab({
   const gsheetBusy =
     loadingGsheet || savingGsheet || pullingGsheet || pushingGsheet || syncingAlerts;
 
+  const notifyBusy = loadingNotify || savingNotify || testingNotify;
+
+  const handleSaveNotifyConfig = async () => {
+    const loi = notifyLoiApp.trim();
+    const moi = notifyDonMoi.trim();
+    const tra = notifyDonTra.trim();
+
+    for (const [label, val] of [
+      ['Cảnh báo lỗi địa chỉ', loi],
+      ['Có đơn mới', moi],
+      ['Có đơn trả hàng', tra]
+    ] as const) {
+      if (!val) continue;
+      const err = validateOrdersWebhookUrl(val);
+      if (err) {
+        setNotifyNotice({ level: 'warn', text: `${label}: ${err}` });
+        return;
+      }
+    }
+
+    setSavingNotify(true);
+    setNotifyNotice(null);
+    try {
+      const res = await api.orders.saveNotifyConfig({
+        webhookLoiApp: loi,
+        webhookDonMoi: moi,
+        webhookDonTra: tra
+      });
+      applyNotifyConfigDto(res.config);
+      setNotifyNotice({
+        level: res.saved ? 'ok' : 'warn',
+        text: res.saved ? 'Đã lưu cấu hình Slack Webhook.' : 'Không lưu được cấu hình Slack.'
+      });
+    } catch (err) {
+      setNotifyNotice({
+        level: 'warn',
+        text: `Lưu cấu hình Slack thất bại: ${err instanceof Error ? err.message : String(err)}`
+      });
+    } finally {
+      setSavingNotify(false);
+    }
+  };
+
+  const handleTestNotifyWebhook = async () => {
+    const url = notifyLoiApp.trim();
+    if (!url) {
+      setNotifyNotice({
+        level: 'warn',
+        text: 'Nhập URL Slack Webhook cảnh báo lỗi trước khi gửi thử.'
+      });
+      return;
+    }
+    const err = validateOrdersWebhookUrl(url);
+    if (err) {
+      setNotifyNotice({ level: 'warn', text: err });
+      return;
+    }
+
+    setTestingNotify(true);
+    setNotifyNotice(null);
+    try {
+      const res = await api.orders.testNotifyWebhook({
+        webhookUrl: url,
+        channelLabel: 'Cảnh báo lỗi địa chỉ'
+      });
+      setNotifyNotice({
+        level: res.ok ? 'ok' : 'warn',
+        text: res.message || (res.ok ? 'Đã gửi tin nhắn thử thành công.' : 'Gửi thử thất bại.')
+      });
+    } catch (testErr) {
+      setNotifyNotice({
+        level: 'warn',
+        text: `Gửi thử Slack thất bại: ${testErr instanceof Error ? testErr.message : String(testErr)}`
+      });
+    } finally {
+      setTestingNotify(false);
+    }
+  };
+
   const autoLoopBusy = loadingAutoLoop || savingAutoLoop || syncingDirectory;
 
   const autoLoopSelectableProfiles = useMemo(() => {
-    const ordersLane = profiles.filter((p) => p.lane === 'orders');
-    const selectedSet = new Set(autoLoopProfileIds);
-    const extras = profiles.filter((p) => p.lane !== 'orders' && selectedSet.has(p.id));
-    return [...ordersLane, ...extras];
-  }, [autoLoopProfileIds, profiles]);
+    return sortedProfiles;
+  }, [sortedProfiles]);
 
   const handleToggleAutoLoopEnabled = (checked: boolean) => {
     setAutoLoopEnabled(checked);
     if (checked && autoLoopProfileIds.length === 0) {
       if (profileId !== null) {
         setAutoLoopProfileIds([profileId]);
-      } else {
-        const firstOrders = profiles.find((p) => p.lane === 'orders');
-        if (firstOrders) setAutoLoopProfileIds([firstOrders.id]);
+      } else if (sortedProfiles[0]) {
+        setAutoLoopProfileIds([sortedProfiles[0].id]);
       }
     }
   };
@@ -938,7 +1136,9 @@ export function OrdersRunSubTab({
 
   const handleSaveAutoLoop = async () => {
     const clampedInterval = clampInt(autoLoopIntervalMinutes, 15, 1, 1440);
+    const clampedParallel = clampInt(parallelCount, 1, 1, 4);
     setAutoLoopIntervalMinutes(clampedInterval);
+    setParallelCount(clampedParallel);
     setSavingAutoLoop(true);
     setAutoLoopNotice(null);
     try {
@@ -947,10 +1147,14 @@ export function OrdersRunSubTab({
         intervalMinutes: clampedInterval,
         profileIds: autoLoopProfileIds,
         autoPushDirectory,
-        enableHubCommands
+        enableHubCommands,
+        parallelCount: clampedParallel
       });
       setAutoLoopEnabled(Boolean(saved.enabled));
       setAutoLoopIntervalMinutes(clampInt(saved.intervalMinutes, 15, 1, 1440));
+      const savedParallel = clampInt(saved.parallelCount ?? clampedParallel, 1, 1, 4);
+      loadedAutoLoopParallelRef.current = savedParallel;
+      setParallelCount(savedParallel);
       setAutoLoopProfileIds(Array.isArray(saved.profileIds) ? saved.profileIds : []);
       setAutoPushDirectory(Boolean(saved.autoPushDirectory));
       setEnableHubCommands(Boolean(saved.enableHubCommands));
@@ -997,6 +1201,9 @@ export function OrdersRunSubTab({
           text: `Đồng bộ danh bạ TK xong: ${summary}`
         });
       }
+      if (res.createdProfiles > 0 || res.upsertedShops > 0) {
+        await onProfilesMutated?.();
+      }
       if (profileId !== null && (res.createdProfiles > 0 || res.upsertedShops > 0)) {
         await loadShopsAndStates(profileId, { silent: true });
       }
@@ -1010,6 +1217,17 @@ export function OrdersRunSubTab({
     } finally {
       setSyncingDirectory(false);
     }
+  };
+
+  const handleOpenOrdersBrowser = (targetProfile: BrowserProfileDto) => {
+    onError(null);
+    const op =
+      targetProfile.loginType === 'subaccount'
+        ? api.browser.openSubaccount(targetProfile.id, 'orders')
+        : api.browser.openPortalShop(targetProfile.id, 'orders');
+    void op.catch((err) => {
+      onError(`Mở trình duyệt Check đơn thất bại: ${err instanceof Error ? err.message : String(err)}`);
+    });
   };
 
   return (
@@ -1074,37 +1292,55 @@ export function OrdersRunSubTab({
       <section className="card">
         <div className="card-title-row" style={{ flexWrap: 'wrap' }}>
           <span className="card-title">
-            1. Hồ sơ &amp; Chọn shop ({selectedRowKeys.size}/{shops.length})
+            1. Chọn shop — {activeProfile ? activeProfile.name : 'Chưa chọn acc'} ({selectedRowKeys.size}/{shops.length})
           </span>
-          <select
-            className="select pm-profile-select"
-            aria-label="Chọn hồ sơ Check đơn"
-            value={profileId !== null ? String(profileId) : ''}
-            disabled={isBusy}
-            onChange={(e) => {
-              manualProfileRef.current = true;
-              const nextId = e.target.value ? Number(e.target.value) : null;
-              autoSelectedProfileRef.current = null;
-              setProfileId(nextId);
-            }}
-          >
-            <option value="">
-              {sortedProfiles.length === 0 ? '(Chưa có hồ sơ)' : '-- Chọn hồ sơ --'}
-            </option>
-            {sortedProfiles.map((p) => (
-              <option key={p.id} value={String(p.id)}>
-                {p.name} [{p.lane}] ({p.shopCount} shop)
-              </option>
-            ))}
-          </select>
+          {activeProfile && (
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => onOpenAccountConfig?.('orders')}
+            >
+              ⚙ Cấu hình ĐC &amp; Phiếu
+            </button>
+          )}
         </div>
 
         {!activeProfile ? (
           <div className="empty-profile-notice">
-            Chưa chọn hồ sơ. Tạo hoặc chọn hồ sơ (khuyến nghị lane <code>orders</code>) ở tab Hồ sơ &amp; Shop.
+            Chưa có tài khoản nào. Hãy bấm <strong>+ Thêm</strong> ở cột trái để tạo tài khoản.
           </div>
         ) : (
           <>
+            <div className="row-wrap" style={{ alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-xs btn-shopee"
+                disabled={!sidecarConnected || isBusy || activeProfileBusyElsewhere}
+                title="Profile trình duyệt riêng của mục Check đơn (độc lập với SP / Marketing)"
+                onClick={() => handleOpenOrdersBrowser(activeProfile)}
+              >
+                {activeProfile.loginType === 'subaccount'
+                  ? 'Mở Subaccount (Đơn)'
+                  : 'Mở Kênh NB (Đơn)'}
+              </button>
+              <span
+                className="ord-inline-cfg-summary"
+                title={invoiceDir.trim() || 'Chưa cấu hình thư mục phiếu PDF'}
+              >
+                {loadingSettings ? (
+                  'Đang tải cấu hình…'
+                ) : (
+                  <>
+                    Tỉnh lấy: <strong>{pickupProvince.trim() || 'Chưa đặt'}</strong> · PDF:{' '}
+                    <strong>
+                      {invoiceDir.trim()
+                        ? invoiceDir.trim().split(/[\\/]/).pop() || invoiceDir.trim()
+                        : 'Chưa đặt'}
+                    </strong>
+                  </>
+                )}
+              </span>
+            </div>
             <div className="row-wrap" style={{ alignItems: 'center' }}>
               <input
                 className="input"
@@ -1170,7 +1406,9 @@ export function OrdersRunSubTab({
                     <tr>
                       <td colSpan={8} className="ord-empty-cell">
                         {shops.length === 0
-                          ? 'Hồ sơ này chưa có shop nào — hãy mở Subaccount / đọc DS shop trước.'
+                          ? activeProfile.loginType === 'direct'
+                            ? 'Hồ sơ này chưa có shop nào — hãy bấm Mở Kênh NB (Đơn) trước.'
+                            : 'Hồ sơ này chưa có shop nào — hãy bấm Mở Subaccount (Đơn) trước.'
                           : 'Không tìm thấy shop khớp từ khoá.'}
                       </td>
                     </tr>
@@ -1254,110 +1492,11 @@ export function OrdersRunSubTab({
         )}
       </section>
 
-      {/* Block 2: O2 + O3 Profile Settings */}
-      <section className="card ord-settings-box">
-        <div className="card-title-row">
-          <span className="card-title">
-            2. Cấu hình Chuẩn bị hàng &amp; Phiếu giao (theo Profile)
-          </span>
-          {loadingSettings && <span className="shop-sub">Đang tải…</span>}
-        </div>
-
-        {!activeProfile ? (
-          <div className="muted">Chọn một hồ sơ để cấu hình tỉnh lấy hàng và thư mục lưu phiếu PDF.</div>
-        ) : (
-          <>
-            <div className="ord-settings-grid">
-              <label className="field">
-                <span>Tỉnh lấy hàng</span>
-                <input
-                  className="input"
-                  disabled={savingSettings || loadingSettings}
-                  value={pickupProvince}
-                  onChange={(e) => setPickupProvince(e.target.value)}
-                  placeholder="VD: Hà Nội, TP Hồ Chí Minh, Thanh Hóa"
-                />
-              </label>
-
-              <div className="field ord-settings-full">
-                <label>Thư mục lưu phiếu PDF</label>
-                <div className="ord-settings-dir-row">
-                  <input
-                    className="input mono"
-                    disabled={savingSettings || loadingSettings}
-                    value={invoiceDir}
-                    onChange={(e) => setInvoiceDir(e.target.value)}
-                    placeholder="Chọn thư mục lưu file phiếu giao PDF…"
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    disabled={savingSettings || loadingSettings}
-                    onClick={() => void handlePickInvoiceDir()}
-                  >
-                    Chọn thư mục
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    disabled={!invoiceDir.trim()}
-                    onClick={() => void handleOpenInvoiceDir()}
-                  >
-                    Mở
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="ord-settings-checks">
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={autoPrepare}
-                  disabled={savingSettings || loadingSettings}
-                  onChange={(e) => setAutoPrepare(e.target.checked)}
-                />
-                <span>Mặc định bật Chuẩn bị hàng</span>
-              </label>
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={autoRedownloadMissingSlips}
-                  disabled={savingSettings || loadingSettings}
-                  onChange={(e) => setAutoRedownloadMissingSlips(e.target.checked)}
-                />
-                <span>Mặc định bật Tự tải lại phiếu thiếu</span>
-              </label>
-            </div>
-
-            <div className="ord-settings-actions">
-              <button
-                type="button"
-                className="btn btn-xs btn-primary"
-                disabled={!sidecarConnected || savingSettings || loadingSettings}
-                onClick={() => void handleSaveSettings()}
-              >
-                {savingSettings ? 'Đang lưu…' : 'Lưu cấu hình'}
-              </button>
-              {settingsNotice && (
-                <span
-                  className={
-                    settingsNotice.level === 'ok' ? 'ord-pill-ok' : 'ord-pill-warn'
-                  }
-                >
-                  {settingsNotice.text}
-                </span>
-              )}
-            </div>
-          </>
-        )}
-      </section>
-
-      {/* Block 3: O4 Google Sheet Shared Config */}
+      {/* Block 2: O4 Google Sheet Shared Config */}
       <section className="card ord-gsheet-card">
         <div className="card-title-row" style={{ flexWrap: 'wrap' }}>
           <span className="card-title">
-            3. Cấu hình Google Sheet dùng chung (Web App)
+            2. Cấu hình Google Sheet dùng chung (Web App)
           </span>
           <span className="shop-sub">
             {loadingGsheet
@@ -1452,6 +1591,85 @@ export function OrdersRunSubTab({
         )}
       </section>
 
+      {/* Slack / Notify Webhook Config */}
+      <section className="card ord-gsheet-card">
+        <div className="card-title-row" style={{ flexWrap: 'wrap' }}>
+          <span className="card-title">Cấu hình thông báo Slack (Webhook)</span>
+          <span className="shop-sub">
+            {loadingNotify
+              ? 'Đang tải…'
+              : notifyUpdatedAt
+                ? `Cập nhật: ${formatOrdersDateTime(notifyUpdatedAt)}`
+                : ''}
+          </span>
+        </div>
+
+        <div className="ord-gsheet-grid">
+          <label className="field ord-gsheet-full">
+            <span>URL Slack Webhook — Cảnh báo lỗi địa chỉ (Bắt buộc *)</span>
+            <input
+              className="input mono"
+              disabled={!sidecarConnected || notifyBusy}
+              value={notifyLoiApp}
+              onChange={(e) => setNotifyLoiApp(e.target.value)}
+              placeholder="https://hooks.slack.com/services/..."
+            />
+          </label>
+          <label className="field">
+            <span>URL Slack Webhook — Có đơn mới (tuỳ chọn)</span>
+            <input
+              className="input mono"
+              disabled={!sidecarConnected || notifyBusy}
+              value={notifyDonMoi}
+              onChange={(e) => setNotifyDonMoi(e.target.value)}
+              placeholder="https://hooks.slack.com/services/..."
+            />
+          </label>
+          <label className="field">
+            <span>URL Slack Webhook — Có đơn trả hàng (tuỳ chọn)</span>
+            <input
+              className="input mono"
+              disabled={!sidecarConnected || notifyBusy}
+              value={notifyDonTra}
+              onChange={(e) => setNotifyDonTra(e.target.value)}
+              placeholder="https://hooks.slack.com/services/..."
+            />
+          </label>
+        </div>
+
+        <div className="ord-gsheet-actions">
+          <button
+            type="button"
+            className="btn btn-xs btn-primary"
+            disabled={!sidecarConnected || notifyBusy}
+            onClick={() => void handleSaveNotifyConfig()}
+          >
+            {savingNotify ? 'Đang lưu…' : 'Lưu cấu hình Slack'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs"
+            disabled={!sidecarConnected || notifyBusy}
+            onClick={() => void handleTestNotifyWebhook()}
+          >
+            {testingNotify ? 'Đang gửi thử…' : 'Gửi thử Slack'}
+          </button>
+        </div>
+
+        {notifyNotice && (
+          <div className={`ord-notice ord-notice-${notifyNotice.level}`} role="status">
+            <span style={{ flex: 1, wordBreak: 'break-word' }}>{notifyNotice.text}</span>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => setNotifyNotice(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
+      </section>
+
       {/* Auto-Loop & Hub Directory Sync Card */}
       <section className="card ord-autoloop-card">
         <div className="card-title-row" style={{ flexWrap: 'wrap' }}>
@@ -1485,25 +1703,40 @@ export function OrdersRunSubTab({
             />
             <strong>Tự động lặp Check đơn</strong>
           </label>
-          <label className="ord-autoloop-interval">
-            <span>Chu kỳ (phút)</span>
-            <input
-              type="number"
-              className="input mono"
-              min={1}
-              max={1440}
-              disabled={!sidecarConnected || autoLoopBusy}
-              value={autoLoopIntervalMinutes}
-              onChange={(e) => setAutoLoopIntervalMinutes(Number(e.target.value))}
-              onBlur={() => setAutoLoopIntervalMinutes((v) => clampInt(v, 15, 1, 1440))}
-            />
-          </label>
+          <div className="row-wrap" style={{ gap: 10 }}>
+            <label className="ord-autoloop-interval">
+              <span>Chu kỳ (phút)</span>
+              <input
+                type="number"
+                className="input mono"
+                min={1}
+                max={1440}
+                disabled={!sidecarConnected || autoLoopBusy}
+                value={autoLoopIntervalMinutes}
+                onChange={(e) => setAutoLoopIntervalMinutes(Number(e.target.value))}
+                onBlur={() => setAutoLoopIntervalMinutes((v) => clampInt(v, 15, 1, 1440))}
+              />
+            </label>
+            <label className="ord-autoloop-interval">
+              <span>Song song (1–4 acc)</span>
+              <input
+                type="number"
+                className="input mono"
+                min={1}
+                max={4}
+                disabled={!sidecarConnected || autoLoopBusy || isBusy}
+                value={parallelCount}
+                onChange={(e) => setParallelCount(Number(e.target.value))}
+                onBlur={() => setParallelCount((v) => clampInt(v, 1, 1, 4))}
+              />
+            </label>
+          </div>
         </div>
 
         <div className="ord-autoloop-profiles">
-          <span className="ord-autoloop-label">Hồ sơ chạy tự động (lane orders):</span>
+          <span className="ord-autoloop-label">Tài khoản chạy tự động:</span>
           {autoLoopSelectableProfiles.length === 0 ? (
-            <span className="shop-sub">Chưa có hồ sơ lane orders.</span>
+            <span className="shop-sub">Chưa có tài khoản nào. Hãy bấm nút + Thêm ở cột trái.</span>
           ) : (
             <div className="ord-autoloop-chip-list">
               {autoLoopSelectableProfiles.map((p) => {
@@ -1519,10 +1752,7 @@ export function OrdersRunSubTab({
                       disabled={!sidecarConnected || autoLoopBusy}
                       onChange={() => handleToggleAutoLoopProfile(p.id)}
                     />
-                    <span>
-                      {p.name}
-                      {p.lane !== 'orders' ? ` [${p.lane}]` : ''}
-                    </span>
+                    <span>{p.name}</span>
                   </label>
                 );
               })}
@@ -1603,10 +1833,10 @@ export function OrdersRunSubTab({
         )}
       </section>
 
-      {/* Block 4: Run Options & Controls */}
+      {/* Block 3: Run Options & Controls */}
       <section className="card">
         <div className="card-title-row">
-          <span className="card-title">4. Tuỳ chọn lượt chạy (O1–O4)</span>
+          <span className="card-title">3. Tuỳ chọn lượt chạy (O1–O4)</span>
           <button
             type="button"
             className="btn btn-xs"
@@ -1681,24 +1911,23 @@ export function OrdersRunSubTab({
             />
             <span>Đẩy Google Sheet sau mỗi shop</span>
           </label>
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={useHubLease}
-              disabled={isBusy}
-              onChange={(e) => setUseHubLease(e.target.checked)}
-            />
-            <span>Khóa tài khoản đa máy (Hub Lease)</span>
-          </label>
         </div>
 
-        {prepareMissingConfig && (
+        {missingPreRunItems.length > 0 && (
           <div className="ord-inline-warn" role="status">
             <span className="ord-pill-warn">Thiếu cấu hình</span>
-            <span>
-              Chuẩn bị hàng cần cả <strong>Tỉnh lấy hàng</strong> và{' '}
-              <strong>Thư mục lưu phiếu PDF</strong>. Nếu chưa điền đủ, lượt chạy vẫn kiểm tra/gỡ cảnh báo địa chỉ cũ nhưng sẽ chặn bước Prepare.
+            <span style={{ flex: 1 }}>
+              Chưa đủ cấu hình bắt buộc để chạy Check đơn ({missingPreRunItems.join('; ')}). Khi bấm <strong>Chạy</strong>, hệ thống sẽ dừng ngay cho tới khi cấu hình đầy đủ.
             </span>
+            {activeProfile && onOpenAccountConfig && (
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => onOpenAccountConfig('orders')}
+              >
+                Cấu hình ngay →
+              </button>
+            )}
           </div>
         )}
 
@@ -1731,17 +1960,48 @@ export function OrdersRunSubTab({
           </label>
         </div>
 
-        <div className="row" style={{ gap: 8 }}>
+        {/* Compact multi-profile summary bar (ticked in global left sidebar) */}
+        <div className="ord-multi-box">
+          <div className="ord-multi-head">
+            <strong className="ord-multi-title">
+              Đã tick {multiProfileIds.length}/{profiles.length} acc ở cột trái
+            </strong>
+            <label className="ord-autoloop-interval">
+              <span>Song song (1–4 acc)</span>
+              <input
+                type="number"
+                className="input mono"
+                min={1}
+                max={4}
+                disabled={isBusy}
+                value={parallelCount}
+                onChange={(e) => setParallelCount(Number(e.target.value))}
+                onBlur={() => setParallelCount((v) => clampInt(v, 1, 1, 4))}
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="row-wrap" style={{ gap: 8, alignItems: 'center' }}>
           <button
             type="button"
-            className="btn btn-shopee"
-            style={{ flex: 1 }}
+            className="btn btn-primary"
             disabled={startDisabled}
             onClick={() => void handleStartCheck()}
           >
             {isBusy
               ? 'Đang chạy Check đơn…'
-              : `Chạy Check đơn (${selectedRowKeys.size} shop)`}
+              : `Chạy 1 acc đang xem (${selectedRowKeys.size} shop)`}
+          </button>
+          <button
+            type="button"
+            className="btn btn-shopee"
+            disabled={multiStartDisabled}
+            onClick={() => void handleStartMultiCheck()}
+          >
+            {isBusy
+              ? 'Đang chạy…'
+              : `Chạy song song ${multiProfileIds.length} acc (tối đa ${parallelCount} luồng)`}
           </button>
           <button
             type="button"
@@ -1760,10 +2020,10 @@ export function OrdersRunSubTab({
         )}
       </section>
 
-      {/* Block 5: Live Progress & Per-Shop Results */}
+      {/* Block 4: Live Progress & Per-Shop Results */}
       <section className="card">
         <div className="card-title-row">
-          <span className="card-title">5. Tiến độ &amp; Kết quả theo shop</span>
+          <span className="card-title">4. Tiến độ &amp; Kết quả theo shop</span>
           {status.running && <span className="ord-badge ord-badge-info">Đang chạy</span>}
         </div>
 
@@ -1791,6 +2051,47 @@ export function OrdersRunSubTab({
         <div className="pm-progress-track" aria-label="Tiến độ Check đơn">
           <div className="pm-progress-fill" style={{ width: `${progressPercent}%` }} />
         </div>
+
+        {status.profileProgress && status.profileProgress.length > 1 && (
+          <div className="ord-profile-progress-grid">
+            {status.profileProgress.map((pp) => {
+              const badgeMeta: Record<
+                OrdersProfileRunState,
+                { label: string; className: string }
+              > = {
+                pending: { label: 'Chờ', className: 'ord-badge ord-badge-muted' },
+                running: {
+                  label:
+                    pp.totalShops > 0
+                      ? `Đang chạy ${pp.currentShopIndex}/${pp.totalShops}`
+                      : 'Đang chạy',
+                  className: 'ord-badge ord-badge-info'
+                },
+                done: { label: 'Hoàn tất', className: 'ord-badge ord-badge-ok' },
+                needs_human: { label: '⚠ Cần xử lý', className: 'ord-badge ord-badge-warn' },
+                failed: { label: 'Lỗi', className: 'ord-badge ord-badge-danger' },
+                stopped: { label: 'Đã dừng', className: 'ord-badge ord-badge-muted' }
+              };
+              const meta = badgeMeta[pp.status] ?? badgeMeta.pending;
+              return (
+                <div
+                  key={pp.profileId}
+                  className={`ord-profile-progress-card is-${pp.status}`}
+                >
+                  <div className="ord-profile-progress-head">
+                    <span className="ord-profile-progress-name" title={pp.profileName}>
+                      {pp.profileName}
+                    </span>
+                    <span className={meta.className}>{meta.label}</span>
+                  </div>
+                  <div className="ord-profile-progress-phase">
+                    {pp.error || pp.phaseText || '—'}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {status.results.length > 0 && (
           <div className="ord-summary-chips">
@@ -1869,9 +2170,17 @@ export function OrdersRunSubTab({
                   const gsheetAdded = r.gsheetAdded ?? 0;
                   const gsheetErrors = r.gsheetErrors ?? 0;
                   return (
-                    <tr key={r.rowKey} className={`ord-result-row ${r.ok ? 'is-ok' : 'is-err'}`}>
+                    <tr
+                      key={`${r.profileId ?? 'single'}:${r.rowKey}`}
+                      className={`ord-result-row ${r.ok ? 'is-ok' : 'is-err'}`}
+                    >
                       <td>
                         <div className="shop-name" title={r.shopName ?? r.rowKey}>
+                          {isMultiRunView && r.profileName && (
+                            <span className="ord-profile-tag" title={`Hồ sơ: ${r.profileName}`}>
+                              {r.profileName}
+                            </span>
+                          )}
                           {r.shopName || r.shopLogin || r.rowKey}
                         </div>
                         <div className="shop-sub">

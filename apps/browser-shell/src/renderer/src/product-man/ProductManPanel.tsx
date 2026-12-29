@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import type {
   BrowserProfileDto,
   DiscoveredShopDto,
@@ -16,6 +16,7 @@ import type { ProductManSubTab } from './types';
 
 interface ProductManPanelProps {
   profiles: BrowserProfileDto[];
+  profilesVersion?: number;
   selectedProfile: BrowserProfileDto | null;
   onSelectProfileId: (profileId: number | null) => void;
   shops: DiscoveredShopDto[];
@@ -30,8 +31,13 @@ interface ProductManPanelProps {
   inspectedSnapshot: SyncLatestSnapshotResultDto | null;
   progress: FlowProgressState;
   onRefreshShops: (profileId: number) => Promise<void>;
+  onProfilesMutated?: () => void | Promise<void>;
   onRunUiAction: (label: string, fn: () => Promise<unknown>) => Promise<void>;
   onError: (msg: string | null) => void;
+  onSubTabChange?: (tab: ProductManSubTab) => void;
+  exportCheckedShopIds?: Set<number>;
+  onExportCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
+  onExportShopsByProfileChange?: (map: Map<number, number[]>) => void;
 }
 
 const SUB_TABS: Array<{ id: ProductManSubTab; label: string }> = [
@@ -48,6 +54,10 @@ export function ProductManPanel(props: ProductManPanelProps): React.ReactElement
     () => new Set<ProductManSubTab>(['syncDelete'])
   );
   const [sharedSettings, setSharedSettings] = useState<PmExportSettingsDto | null>(null);
+
+  useEffect(() => {
+    props.onSubTabChange?.(activeSubTab);
+  }, [activeSubTab, props.onSubTabChange]);
 
   const selectSubTab = useCallback((tab: ProductManSubTab) => {
     setActiveSubTab(tab);
@@ -86,30 +96,15 @@ export function ProductManPanel(props: ProductManPanelProps): React.ReactElement
         <div className={activeSubTab === 'syncDelete' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
           {!props.selectedProfile ? (
             <section className="card empty-profile-card">
-              <div className="empty-profile-notice">Vui lòng chọn acc trước.</div>
-              <select
-                className="select"
-                aria-label="Chọn acc"
-                value=""
-                onChange={(e) =>
-                  props.onSelectProfileId(e.target.value ? Number(e.target.value) : null)
-                }
-              >
-                <option value="">
-                  {props.profiles.length === 0 ? '(Chưa có hồ sơ)' : '-- Vui lòng chọn acc --'}
-                </option>
-                {props.profiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} [{p.lane}] ({p.shopCount} shop)
-                  </option>
-                ))}
-              </select>
+              <div className="empty-profile-notice">
+                {props.profiles.length === 0
+                  ? 'Chưa có tài khoản nào. Bấm "+ Thêm" ở cột trái để tạo tài khoản mới.'
+                  : 'Chọn một tài khoản ở cột bên trái để đồng bộ và quản lý sản phẩm.'}
+              </div>
             </section>
           ) : (
             <SyncDeleteSubTab
-              profiles={props.profiles}
               selectedProfile={props.selectedProfile}
-              onSelectProfileId={props.onSelectProfileId}
               shops={props.shops}
               shopSearch={props.shopSearch}
               onShopSearchChange={props.onShopSearchChange}
@@ -122,6 +117,8 @@ export function ProductManPanel(props: ProductManPanelProps): React.ReactElement
               inspectedSnapshot={props.inspectedSnapshot}
               progress={props.progress}
               onRefreshShops={props.onRefreshShops}
+              onSelectProfileId={props.onSelectProfileId}
+              onProfilesMutated={props.onProfilesMutated}
               onRunUiAction={props.onRunUiAction}
               onError={props.onError}
             />
@@ -132,11 +129,15 @@ export function ProductManPanel(props: ProductManPanelProps): React.ReactElement
       {visitedSubTabs.has('exportExcel') && (
         <div className={activeSubTab === 'exportExcel' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
           <ExportExcelSubTab
-            profiles={props.profiles}
             selectedProfile={props.selectedProfile}
+            profilesVersion={props.profilesVersion}
+            isTabActive={activeSubTab === 'exportExcel'}
             sharedSettings={sharedSettings}
             onSettingsUpdated={handleSettingsUpdated}
             onOpenSettings={handleOpenSettings}
+            checkedShopIds={props.exportCheckedShopIds}
+            onCheckedShopIdsChange={props.onExportCheckedShopIdsChange}
+            onShopsByProfileChange={props.onExportShopsByProfileChange}
             onError={props.onError}
           />
         </div>
@@ -145,9 +146,9 @@ export function ProductManPanel(props: ProductManPanelProps): React.ReactElement
       {visitedSubTabs.has('multiUpload') && (
         <div className={activeSubTab === 'multiUpload' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
           <MultiUploadSubTab
-            profiles={props.profiles}
             selectedProfile={props.selectedProfile}
-            onSelectProfileId={props.onSelectProfileId}
+            profilesVersion={props.profilesVersion}
+            isTabActive={activeSubTab === 'multiUpload'}
             sharedSettings={sharedSettings}
             onSettingsUpdated={handleSettingsUpdated}
             onOpenSettings={handleOpenSettings}
@@ -169,9 +170,8 @@ export function ProductManPanel(props: ProductManPanelProps): React.ReactElement
       {visitedSubTabs.has('attachVideo') && (
         <div className={activeSubTab === 'attachVideo' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
           <AttachVideoSubTab
-            profiles={props.profiles}
             selectedProfile={props.selectedProfile}
-            onSelectProfileId={props.onSelectProfileId}
+            profilesVersion={props.profilesVersion}
             sharedSettings={sharedSettings}
             onSettingsUpdated={handleSettingsUpdated}
             onOpenSettings={handleOpenSettings}

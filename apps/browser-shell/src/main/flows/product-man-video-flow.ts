@@ -25,9 +25,9 @@ import {
   readShopInfoOnly,
   syncShopProductsReadOnly
 } from './seller-sync-runner';
+import { getSellerReturnUrl } from './subaccount-entry-flow';
 
 const SHOPEE_ORIGIN = 'https://banhang.shopee.vn';
-const PORTAL_SHOP_URL = 'https://banhang.shopee.vn/portal/shop';
 const BID_MODAL_MAX_CLICKS = 2;
 const BID_MODAL_RETRY_GAP_MS = 5_000;
 
@@ -2317,7 +2317,7 @@ export async function runAttachVideoMultiShop(
       if (sameTab) {
         const wc = tabManager.getWebContents(tabId);
         if (wc && !wc.isDestroyed() && !s?.aborted) {
-          await wc.loadURL(PORTAL_SHOP_URL).catch(() => undefined);
+          await wc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
           await tabManager.waitForTabFinishLoad(tabId, 20_000, s).catch(() => undefined);
         }
       } else if (tab.state.role !== 'picker') {

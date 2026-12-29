@@ -1,5 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DownloadItem, Event as ElectronEvent, WebContents } from 'electron';
@@ -23,13 +31,13 @@ import { classifyShopeeTabAlert } from '../shopee-url-classifier';
 import { ensureTrustedDebugger, trustedClick } from '../trusted-input';
 import { createWebContentsDraftIo, runDraftUiWithReloadLoop } from './product-man-draft-flow';
 import { syncShopProductsReadOnly } from './seller-sync-runner';
+import { getSellerReturnUrl } from './subaccount-entry-flow';
 
 export const URL_TAI_BAN_MAU = 'https://banhang.shopee.vn/portal/product-mass/import/download';
 export const URL_DANG_HANG_LOAT = 'https://banhang.shopee.vn/portal/product-mass/import/upload';
 export const MAX_DANG_XU_LY = 5;
 export const DEFAULT_REST_MIN_SECONDS = 180;
 export const DEFAULT_REST_MAX_SECONDS = 300;
-const PORTAL_SHOP_URL = 'https://banhang.shopee.vn/portal/shop';
 
 export const HAN_UPLOAD_SP = {
   choTrangTaiMs: 30_000,
@@ -1407,10 +1415,42 @@ function isValidNonEmptyFile(filePath: string): boolean {
   }
 }
 
+export interface TemplateDownloadCandidate {
+  targetWcId: number;
+  sourceWcId?: number | null;
+  isPopupFromTarget?: boolean;
+  hasFrameOpenerMatch?: boolean;
+  filename?: string | null;
+  mimeType?: string | null;
+  url?: string | null;
+  urlChain?: string[] | null;
+}
+
+export function isMatchingTemplateDownloadCandidate(c: TemplateDownloadCandidate): boolean {
+  const rawName = (c.filename ?? '').trim();
+  const mime = (c.mimeType ?? '').trim();
+  const urls = [c.url ?? '', ...(c.urlChain ?? [])].filter(Boolean);
+
+  const isExcelLike =
+    /\.xlsx$/i.test(rawName) ||
+    /spreadsheet|excel|sheet/i.test(mime) ||
+    urls.some((u) => /xlsx|mass|template/i.test(u));
+  if (!isExcelLike) return false;
+
+  const isShopeeMassTemplate =
+    /^shopee_mass_upload_.*\.xlsx$/i.test(rawName) ||
+    urls.some((u) => /\/mass_product\/download_template\b/i.test(u));
+
+  if (c.sourceWcId != null && c.sourceWcId === c.targetWcId) return true;
+  if (c.isPopupFromTarget || c.hasFrameOpenerMatch) return true;
+  if (isShopeeMassTemplate) return true;
+  return false;
+}
+
 /**
  * Tải "Bản mẫu nâng cao" theo danh mục cấp 1 Shopee về `destDir` trên tab Electron.
  * Chiến lược kép:
- *  1) Electron `wc.session.on('will-download')` lọc theo `webContents.id === wc.id` và gọi `item.setSavePath(...)` (không hiện hộp Save As).
+ *  1) Electron `wc.session` `will-download` (prependListener) bắt cả tab chính lẫn popup con được nhận nuôi và gọi `item.setSavePath(...)` (không hiện hộp Save As).
  *  2) Hook MAIN-world `__pmXlsx` (blob / `<a download>` / `showSaveFilePicker`).
  */
 export async function downloadAdvancedTemplateOnTab(
@@ -1418,7 +1458,11 @@ export async function downloadAdvancedTemplateOnTab(
   categoryName: string,
   destDir: string,
   signal?: AbortSignal,
-  onStep?: (text: string) => void
+  onStep?: (text: string) => void,
+  opts?: {
+    isRelatedWebContents?: (candidate: WebContents) => boolean;
+    sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  }
 ): Promise<{ ok: boolean; filePath?: string; needsHuman?: boolean; message: string }> {
   const trimmedCategory = (categoryName ?? '').trim();
   if (!trimmedCategory) {
@@ -1428,30 +1472,73 @@ export async function downloadAdvancedTemplateOnTab(
     return { ok: false, message: 'Tab shop đã đóng trước khi tải bản mẫu.' };
   }
 
+  const sleepFn = opts?.sleep ?? defaultSleepAbortable;
   mkdirSync(destDir, { recursive: true });
 
+  let readyForDownload = false;
   let dlStarted = false;
   let dlDonePath: string | null = null;
   let dlError: string | null = null;
   let activeDlItem: DownloadItem | null = null;
+  const childWcIds = new Set<number>();
+
+  const onDidCreateWindow = (childWindow: unknown): void => {
+    try {
+      const childWc = (childWindow as { webContents?: { id?: number } } | null)?.webContents;
+      if (childWc && typeof childWc.id === 'number') {
+        childWcIds.add(childWc.id);
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   const onWillDownload = (
     _event: ElectronEvent,
     item: DownloadItem,
-    sourceWc: WebContents
+    sourceWc: WebContents | null | undefined
   ): void => {
-    if (!sourceWc || sourceWc.id !== wc.id) return;
-    const rawName = item.getFilename() || 'template.xlsx';
-    const mime = item.getMimeType() || '';
-    const url = item.getURL() || '';
-    if (
-      rawName &&
-      !/\.xlsx$/i.test(rawName) &&
-      !/spreadsheet|excel|sheet/i.test(mime) &&
-      !/xlsx|mass|template/i.test(url)
-    ) {
-      return;
+    if (!readyForDownload || dlDonePath || activeDlItem) return;
+
+    let hasFrameOpenerMatch = false;
+    try {
+      const srcOpener = (
+        sourceWc as unknown as { opener?: { processId?: number; routingId?: number } | null } | null | undefined
+      )?.opener;
+      const targetMain = (
+        wc as unknown as { mainFrame?: { processId?: number; routingId?: number } | null }
+      ).mainFrame;
+      if (srcOpener && targetMain) {
+        hasFrameOpenerMatch =
+          srcOpener === targetMain ||
+          (srcOpener.processId != null &&
+            targetMain.processId != null &&
+            srcOpener.routingId != null &&
+            targetMain.routingId != null &&
+            srcOpener.processId === targetMain.processId &&
+            srcOpener.routingId === targetMain.routingId);
+      }
+    } catch {
+      hasFrameOpenerMatch = false;
     }
+
+    const isPopupFromTarget = Boolean(
+      sourceWc && (childWcIds.has(sourceWc.id) || opts?.isRelatedWebContents?.(sourceWc))
+    );
+
+    const matched = isMatchingTemplateDownloadCandidate({
+      targetWcId: wc.id,
+      sourceWcId: sourceWc?.id ?? null,
+      isPopupFromTarget,
+      hasFrameOpenerMatch,
+      filename: item.getFilename(),
+      mimeType: item.getMimeType(),
+      url: item.getURL(),
+      urlChain: typeof item.getURLChain === 'function' ? item.getURLChain() : []
+    });
+    if (!matched) return;
+
+    const rawName = item.getFilename() || 'template.xlsx';
     const savePath = join(destDir, sanitizeFilename(rawName));
     activeDlItem = item;
     dlStarted = true;
@@ -1469,7 +1556,18 @@ export async function downloadAdvancedTemplateOnTab(
     item.once('done', (_e, state) => {
       activeDlItem = null;
       if (state === 'completed') {
-        dlDonePath = savePath;
+        dlError = null;
+        const actualPath = (typeof item.getSavePath === 'function' && item.getSavePath()) || savePath;
+        if (!isValidNonEmptyFile(savePath) && actualPath !== savePath && isValidNonEmptyFile(actualPath)) {
+          try {
+            copyFileSync(actualPath, savePath);
+            dlDonePath = savePath;
+          } catch {
+            dlDonePath = actualPath;
+          }
+        } else {
+          dlDonePath = isValidNonEmptyFile(savePath) ? savePath : actualPath;
+        }
       } else {
         dlError = `Tải bản mẫu không hoàn tất (${state}).`;
       }
@@ -1477,7 +1575,16 @@ export async function downloadAdvancedTemplateOnTab(
   };
 
   const wcSession = wc.session;
-  wcSession.on('will-download', onWillDownload);
+  const sessionEmitter = wcSession as unknown as NodeJS.EventEmitter;
+  if (typeof sessionEmitter.prependListener === 'function') {
+    sessionEmitter.prependListener('will-download', onWillDownload);
+  } else {
+    wcSession.on('will-download', onWillDownload);
+  }
+  const wcEmitter = wc as unknown as Partial<NodeJS.EventEmitter>;
+  if (typeof wc.on === 'function') {
+    wcEmitter.on?.('did-create-window', onDidCreateWindow);
+  }
 
   try {
     const preAlert = checkWcAlert(wc);
@@ -1518,7 +1625,7 @@ export async function downloadAdvancedTemplateOnTab(
           message: 'Không tìm thấy hoặc không chọn được "Bản mẫu nâng cao" trên trang Tải về Bản Mẫu.'
         };
       }
-      await defaultSleepAbortable(HAN_UPLOAD_SP.nhipChoTrangMs, signal);
+      await sleepFn(HAN_UPLOAD_SP.nhipChoTrangMs, signal);
     }
     if (signal?.aborted) return { ok: false, message: 'Đã dừng bởi người dùng.' };
 
@@ -1577,14 +1684,15 @@ export async function downloadAdvancedTemplateOnTab(
             : 'Không thấy danh sách danh mục cấp 1 sau khi chọn Bản mẫu nâng cao.'
         };
       }
-      await defaultSleepAbortable(HAN_UPLOAD_SP.nhipChoTrangMs, signal);
+      await sleepFn(HAN_UPLOAD_SP.nhipChoTrangMs, signal);
     }
     if (signal?.aborted) return { ok: false, message: 'Đã dừng bởi người dùng.' };
 
-    await defaultSleepAbortable(500, signal);
+    await sleepFn(500, signal);
     if (signal?.aborted) return { ok: false, message: 'Đã dừng bởi người dùng.' };
 
     // 3. Cài hook MAIN-world bắt blob / <a download> / showSaveFilePicker TRƯỚC khi bấm "Tải về"
+    readyForDownload = true;
     await execWc(wc, SCRIPT_GAN_BAT_TAI_XLSX);
 
     // 4. Bấm nút "Tải về"
@@ -1611,7 +1719,7 @@ export async function downloadAdvancedTemplateOnTab(
       if (Date.now() >= btnDeadline) {
         return { ok: false, message: 'Không bấm được nút "Tải về" trên trang Tải về Bản Mẫu.' };
       }
-      await defaultSleepAbortable(HAN_UPLOAD_SP.nhipChoTrangMs, signal);
+      await sleepFn(HAN_UPLOAD_SP.nhipChoTrangMs, signal);
     }
     if (signal?.aborted) return { ok: false, message: 'Đã dừng bởi người dùng.' };
 
@@ -1694,12 +1802,15 @@ export async function downloadAdvancedTemplateOnTab(
         };
       }
       onStep?.(`1/4 Đang chờ Shopee tải bản mẫu (${trimmedCategory})...`);
-      await defaultSleepAbortable(HAN_UPLOAD_SP.nhipChoTrangMs, signal);
+      await sleepFn(HAN_UPLOAD_SP.nhipChoTrangMs, signal);
     }
 
     return { ok: false, message: 'Đã dừng bởi người dùng.' };
   } finally {
     wcSession.removeListener('will-download', onWillDownload);
+    if (typeof wc.removeListener === 'function') {
+      wcEmitter.removeListener?.('did-create-window', onDidCreateWindow);
+    }
     if (activeDlItem && !dlDonePath) {
       try {
         (activeDlItem as DownloadItem).cancel();
@@ -2350,7 +2461,10 @@ export async function runAutoUploadMultiShop(
             return { ok: false, message: 'Tab shop không tồn tại hoặc đã đóng.' };
           }
           const shopDir = join(tempRoot, `shop-${target.discoveredShopId}-${Date.now()}`);
-          const res = await downloadAdvancedTemplateOnTab(wc, categoryName, shopDir, s, onStep);
+          const res = await downloadAdvancedTemplateOnTab(wc, categoryName, shopDir, s, onStep, {
+            isRelatedWebContents: (candidate) =>
+              tabManager.isWebContentsRelatedToTab(tabId, candidate)
+          });
           if (res.needsHuman) tabManager.activateTab(tabId);
           return res;
         },
@@ -2424,7 +2538,7 @@ export async function runAutoUploadMultiShop(
           if (sameTab) {
             const wc = tabManager.getWebContents(tabId);
             if (wc && !wc.isDestroyed() && !s?.aborted) {
-              await wc.loadURL(PORTAL_SHOP_URL).catch(() => undefined);
+              await wc.loadURL(getSellerReturnUrl(profile.loginType)).catch(() => undefined);
               await tabManager.waitForTabFinishLoad(tabId, 20_000, s).catch(() => undefined);
             }
           } else if (tab.state.role !== 'picker') {

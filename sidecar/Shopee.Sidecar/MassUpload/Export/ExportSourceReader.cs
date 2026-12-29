@@ -46,6 +46,7 @@ public static class ExportSourceReader
     public static async Task<ExportSource> ReadAsync(string workbookPath, string sheet, int fromRow, int toRow, CancellationToken ct,
         bool readEdits = true, bool allowDuplicateLinks = true)
     {
+        workbookPath = HarvestWorkbookReader.ResolveWorkbookPath(workbookPath);
         if (string.IsNullOrWhiteSpace(workbookPath)) throw new InvalidOperationException("Chưa chọn file Excel nguồn.");
         if (!File.Exists(workbookPath)) throw new InvalidOperationException($"Không thấy file Excel nguồn: {workbookPath}");
         if (string.IsNullOrWhiteSpace(sheet)) throw new InvalidOperationException("Chưa chọn sheet.");
@@ -66,6 +67,7 @@ public static class ExportSourceReader
         string workbookPath, IEnumerable<string> sheets, int fromRow, int toRow, CancellationToken ct, bool readEdits = true,
         bool allowDuplicateLinks = true)
     {
+        workbookPath = HarvestWorkbookReader.ResolveWorkbookPath(workbookPath);
         if (string.IsNullOrWhiteSpace(workbookPath)) throw new InvalidOperationException("Chưa chọn file Excel nguồn.");
         if (!File.Exists(workbookPath)) throw new InvalidOperationException($"Không thấy file Excel nguồn: {workbookPath}");
         if (!HarvestRowRange.IsValid(HarvestRowRange.ClampFrom(fromRow, 1), HarvestRowRange.ClampTo(toRow)))

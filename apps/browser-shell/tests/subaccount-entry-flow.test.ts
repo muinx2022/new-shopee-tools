@@ -1,13 +1,35 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserProfileDto, FlowActionResult } from '@new-shopee-tools/shared-contracts';
+
+const mockReadShopInfoOnly = vi.hoisted(() => vi.fn());
+
+vi.mock('../src/main/flows/seller-sync-runner', () => ({
+  parseExpectedShopId: (rowKey?: string | null) => {
+    const trimmed = (rowKey ?? '').trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const num = Number(trimmed);
+    return num > 0 && Number.isSafeInteger(num) ? num : null;
+  },
+  readShopInfoOnly: mockReadShopInfoOnly
+}));
+
 import {
   ensureShopListTab,
+  getSellerReturnUrl,
+  isBanhang404OrPickerUrl,
   openAndOptionallyReadShopList,
   PORTAL_SHOP_URL,
+  SELLER_HOME_URL,
   SubaccountAutoSsoCoordinator,
   type ShopListEntryIo,
   type SubaccountAutoSsoDeps
 } from '../src/main/flows/subaccount-entry-flow';
+import {
+  gotoSellerCentreFromSubaccount,
+  openShopFromPicker,
+  readShopListFromPicker,
+  type ShopPickerFlowDeps
+} from '../src/main/flows/shop-picker-flow';
 
 function makeProfile(overrides: Partial<BrowserProfileDto> = {}): BrowserProfileDto {
   return {
@@ -261,22 +283,170 @@ describe('ensureShopListTab', () => {
     expect(io.cleanupStaleEntryTabs).not.toHaveBeenCalled();
   });
 
-  it('opens /portal/shop directly for direct profiles without cookie checks or Subaccount SSO', async () => {
+  it('opens SELLER_HOME_URL directly for direct profiles without cookie checks or Subaccount SSO', async () => {
     const profile = makeProfile({ loginType: 'direct' });
-    const { io } = makeIo();
+    const { io } = makeIo({
+      getTabUrl: vi.fn(() => SELLER_HOME_URL)
+    });
 
     const res = await ensureShopListTab(profile, io);
 
     expect(res).toEqual({
       ok: true,
       tabId: 'tab-new',
-      message: 'Đã mở danh sách shop (/portal/shop).'
+      message: 'Đã mở Kênh Người bán (banhang.shopee.vn).'
     });
-    expect(io.openTab).toHaveBeenCalledWith(profile, PORTAL_SHOP_URL, 'picker');
+    expect(io.openTab).toHaveBeenCalledWith(profile, SELLER_HOME_URL, 'general');
     expect(io.waitForTabFinishLoad).toHaveBeenCalledWith('tab-new', 25_000, undefined);
+    expect(io.navigateTab).not.toHaveBeenCalled();
     expect(io.cleanupStaleEntryTabs).toHaveBeenCalledWith(profile.id, 'tab-new');
     expect(io.readShopeeCookie).not.toHaveBeenCalled();
     expect(io.runSubaccountSso).not.toHaveBeenCalled();
+  });
+
+  it('redirects direct profile from /404 to SELLER_HOME_URL after opening tab', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    const getTabUrl = vi
+      .fn<() => string>()
+      .mockReturnValueOnce('https://banhang.shopee.vn/404')
+      .mockReturnValueOnce(SELLER_HOME_URL);
+    const { io } = makeIo({ getTabUrl });
+
+    const res = await ensureShopListTab(profile, io);
+
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'tab-new',
+      message: 'Đã mở Kênh Người bán (banhang.shopee.vn).'
+    });
+    expect(io.navigateTab).toHaveBeenCalledWith('tab-new', SELLER_HOME_URL);
+    expect(io.waitForTabFinishLoad).toHaveBeenCalledWith('tab-new', 20_000, undefined);
+    expect(io.cleanupStaleEntryTabs).toHaveBeenCalledWith(profile.id, 'tab-new');
+  });
+
+  it('redirects direct profile from /portal/shop to SELLER_HOME_URL after opening tab', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    const getTabUrl = vi
+      .fn<() => string>()
+      .mockReturnValueOnce(PORTAL_SHOP_URL)
+      .mockReturnValueOnce(SELLER_HOME_URL);
+    const { io } = makeIo({ getTabUrl });
+
+    const res = await ensureShopListTab(profile, io);
+
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'tab-new',
+      message: 'Đã mở Kênh Người bán (banhang.shopee.vn).'
+    });
+    expect(io.navigateTab).toHaveBeenCalledWith('tab-new', SELLER_HOME_URL);
+    expect(io.waitForTabFinishLoad).toHaveBeenCalledWith('tab-new', 20_000, undefined);
+    expect(io.cleanupStaleEntryTabs).toHaveBeenCalledWith(profile.id, 'tab-new');
+  });
+
+  it('returns needsHuman: true for direct profile hitting /login after opening tab', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    const { io } = makeIo({
+      getTabUrl: vi.fn(() => 'https://banhang.shopee.vn/account/signin')
+    });
+
+    const res = await ensureShopListTab(profile, io);
+
+    expect(res).toEqual({
+      ok: false,
+      needsHuman: true,
+      tabId: 'tab-new',
+      message: 'Phiên Kênh Người bán yêu cầu đăng nhập — hãy đăng nhập trực tiếp.'
+    });
+    expect(io.activateTab).toHaveBeenCalledWith('tab-new');
+    expect(io.cleanupStaleEntryTabs).not.toHaveBeenCalled();
+  });
+
+  it('returns needsHuman: true for direct profile hitting /verify after opening tab', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    const { io } = makeIo({
+      getTabUrl: vi.fn(() => 'https://banhang.shopee.vn/verify/captcha?id=1')
+    });
+
+    const res = await ensureShopListTab(profile, io);
+
+    expect(res).toEqual({
+      ok: false,
+      needsHuman: true,
+      tabId: 'tab-new',
+      message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
+    });
+    expect(io.activateTab).toHaveBeenCalledWith('tab-new');
+    expect(io.cleanupStaleEntryTabs).not.toHaveBeenCalled();
+  });
+
+  it('redirects existing direct banhang tab from /404 to SELLER_HOME_URL', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    const { io } = makeIo({
+      findValidBanhangTab: vi.fn(() => ({
+        id: 'direct-404',
+        url: 'https://banhang.shopee.vn/404'
+      })),
+      getTabUrl: vi.fn(() => SELLER_HOME_URL)
+    });
+
+    const res = await ensureShopListTab(profile, io);
+
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'direct-404',
+      message: 'Đã mở Kênh Người bán (banhang.shopee.vn).'
+    });
+    expect(io.activateTab).toHaveBeenCalledWith('direct-404');
+    expect(io.navigateTab).toHaveBeenCalledWith('direct-404', SELLER_HOME_URL);
+    expect(io.waitForTabFinishLoad).toHaveBeenCalledWith('direct-404', 20_000, undefined);
+    expect(io.cleanupStaleEntryTabs).toHaveBeenCalledWith(profile.id, 'direct-404');
+  });
+
+  it('redirects existing direct banhang tab from /portal/shop to SELLER_HOME_URL', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    const { io } = makeIo({
+      findValidBanhangTab: vi.fn(() => ({
+        id: 'direct-picker',
+        url: PORTAL_SHOP_URL
+      })),
+      getTabUrl: vi.fn(() => SELLER_HOME_URL)
+    });
+
+    const res = await ensureShopListTab(profile, io);
+
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'direct-picker',
+      message: 'Đã mở Kênh Người bán (banhang.shopee.vn).'
+    });
+    expect(io.activateTab).toHaveBeenCalledWith('direct-picker');
+    expect(io.navigateTab).toHaveBeenCalledWith('direct-picker', SELLER_HOME_URL);
+    expect(io.waitForTabFinishLoad).toHaveBeenCalledWith('direct-picker', 20_000, undefined);
+    expect(io.cleanupStaleEntryTabs).toHaveBeenCalledWith(profile.id, 'direct-picker');
+  });
+
+  it('activates existing direct banhang tab on home or product list without navigating to /portal/shop', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    const { io } = makeIo({
+      findValidBanhangTab: vi.fn(() => ({
+        id: 'direct-prod',
+        url: 'https://banhang.shopee.vn/portal/product/list/all'
+      })),
+      getTabUrl: vi.fn(() => 'https://banhang.shopee.vn/portal/product/list/all')
+    });
+
+    const res = await ensureShopListTab(profile, io);
+
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'direct-prod',
+      message: 'Đã mở Kênh Người bán (banhang.shopee.vn).'
+    });
+    expect(io.activateTab).toHaveBeenCalledWith('direct-prod');
+    expect(io.navigateTab).not.toHaveBeenCalled();
+    expect(io.openTab).not.toHaveBeenCalled();
+    expect(io.cleanupStaleEntryTabs).toHaveBeenCalledWith(profile.id, 'direct-prod');
   });
 
   it('activates tab and returns needsHuman: true on /verify during cookie probe without closing or running SSO', async () => {
@@ -458,6 +628,45 @@ describe('SubaccountAutoSsoCoordinator', () => {
     expect(deps.isLoginFormVisible).toHaveBeenCalledTimes(1);
     expect(deps.triggerSsoToShopList).toHaveBeenCalledTimes(1);
   });
+
+  it('isolates pending SSO state per module lane', async () => {
+    const coord = new SubaccountAutoSsoCoordinator();
+    const deps = makeAutoSsoDeps();
+    coord.markPending(7, 'orders');
+
+    expect(coord.isPending(7, 'orders')).toBe(true);
+    expect(coord.isPending(7, 'marketing')).toBe(false);
+
+    const mktTriggered = await coord.handleSubaccountSettled(
+      7,
+      'sub-mkt-7',
+      'https://subaccount.shopee.com/account',
+      deps,
+      'marketing'
+    );
+    expect(mktTriggered).toBe(false);
+    expect(deps.triggerSsoToShopList).not.toHaveBeenCalled();
+    expect(coord.isPending(7, 'orders')).toBe(true);
+
+    const ordersTriggered = await coord.handleSubaccountSettled(
+      7,
+      'sub-ord-7',
+      'https://subaccount.shopee.com/account',
+      deps,
+      'orders'
+    );
+    expect(ordersTriggered).toBe(true);
+    expect(deps.triggerSsoToShopList).toHaveBeenCalledTimes(1);
+    expect(deps.triggerSsoToShopList).toHaveBeenCalledWith(7, 'sub-ord-7');
+    expect(coord.isPending(7, 'orders')).toBe(false);
+
+    // clearPending without lane clears all lanes for that profile
+    coord.markPending(7, 'xem');
+    coord.markPending(7, 'marketing');
+    coord.clearPending(7);
+    expect(coord.isPending(7, 'xem')).toBe(false);
+    expect(coord.isPending(7, 'marketing')).toBe(false);
+  });
 });
 
 describe('openAndOptionallyReadShopList', () => {
@@ -495,7 +704,10 @@ describe('openAndOptionallyReadShopList', () => {
       ok: true,
       message: 'should not run'
     }));
-    const { io } = makeIo({ readShopList });
+    const { io } = makeIo({
+      readShopList,
+      getTabUrl: vi.fn(() => SELLER_HOME_URL)
+    });
 
     const res = await openAndOptionallyReadShopList(profile, io, {
       autoReadShopList: true
@@ -505,7 +717,71 @@ describe('openAndOptionallyReadShopList', () => {
     expect(res).toEqual({
       ok: true,
       tabId: 'tab-new',
-      message: 'Đã mở danh sách shop (/portal/shop).'
+      message: 'Đã mở Kênh Người bán (banhang.shopee.vn).'
+    });
+  });
+
+  it('invokes io.readDirectShop for direct profiles and returns its message when ok', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    const readDirectShop = vi.fn(async (): Promise<FlowActionResult> => ({
+      ok: true,
+      tabId: 'tab-new',
+      message: 'Đã mở Kênh Người bán & nhận diện shop MyShop (#12345).'
+    }));
+    const { io } = makeIo({
+      readDirectShop,
+      getTabUrl: vi.fn(() => SELLER_HOME_URL)
+    });
+
+    const res = await openAndOptionallyReadShopList(profile, io);
+
+    expect(readDirectShop).toHaveBeenCalledWith(profile, 'tab-new', undefined);
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'tab-new',
+      message: 'Đã mở Kênh Người bán & nhận diện shop MyShop (#12345).'
+    });
+  });
+
+  it('falls back to entry when io.readDirectShop returns ok: false', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    const readDirectShop = vi.fn(async (): Promise<FlowActionResult> => ({
+      ok: false,
+      message: 'Chưa đăng nhập Kênh Người bán.'
+    }));
+    const { io } = makeIo({
+      readDirectShop,
+      getTabUrl: vi.fn(() => SELLER_HOME_URL)
+    });
+
+    const res = await openAndOptionallyReadShopList(profile, io);
+
+    expect(readDirectShop).toHaveBeenCalledWith(profile, 'tab-new', undefined);
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'tab-new',
+      message: 'Đã mở Kênh Người bán (banhang.shopee.vn).'
+    });
+  });
+
+  it('never invokes io.readDirectShop for subaccount profiles', async () => {
+    const profile = makeProfile({ loginType: 'subaccount' });
+    const readDirectShop = vi.fn(async (): Promise<FlowActionResult> => ({
+      ok: true,
+      message: 'should not run'
+    }));
+    const { io } = makeIo({
+      findValidPickerTab: vi.fn(() => ({ id: 'picker-1', url: PORTAL_SHOP_URL })),
+      readDirectShop
+    });
+
+    const res = await openAndOptionallyReadShopList(profile, io, { autoReadShopList: false });
+
+    expect(readDirectShop).not.toHaveBeenCalled();
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'picker-1',
+      message: 'Đã mở tab danh sách shop (/portal/shop).'
     });
   });
 
@@ -584,5 +860,150 @@ describe('openAndOptionallyReadShopList', () => {
       tabId: 'picker-verify',
       message: 'Phát hiện trang xác minh (/verify) khi đọc danh sách shop.'
     });
+  });
+});
+
+describe('isBanhang404OrPickerUrl & getSellerReturnUrl', () => {
+  it('detects banhang 404 and picker URLs accurately', () => {
+    expect(isBanhang404OrPickerUrl('https://banhang.shopee.vn/404')).toBe(true);
+    expect(isBanhang404OrPickerUrl('https://banhang.shopee.vn/404/x')).toBe(true);
+    expect(isBanhang404OrPickerUrl('https://banhang.shopee.vn/portal/404')).toBe(true);
+    expect(isBanhang404OrPickerUrl('https://banhang.shopee.vn/portal/shop')).toBe(true);
+
+    expect(isBanhang404OrPickerUrl('https://banhang.shopee.vn/')).toBe(false);
+    expect(isBanhang404OrPickerUrl('https://banhang.shopee.vn/portal/sale/order')).toBe(false);
+    expect(isBanhang404OrPickerUrl('https://banhang.shopee.vn/portal/shop?cnsc_shop_id=123')).toBe(false);
+  });
+
+  it('returns /portal/shop for subaccount and seller home for direct or undefined', () => {
+    expect(getSellerReturnUrl('subaccount')).toBe(PORTAL_SHOP_URL);
+    expect(getSellerReturnUrl('direct')).toBe(SELLER_HOME_URL);
+    expect(getSellerReturnUrl(undefined)).toBe(SELLER_HOME_URL);
+  });
+});
+
+describe('shop-picker-flow direct account guards', () => {
+  beforeEach(() => {
+    mockReadShopInfoOnly.mockReset();
+  });
+
+  function makePickerDeps(initialUrl: string) {
+    let curUrl = initialUrl;
+    const wc = {
+      getURL: vi.fn(() => curUrl),
+      loadURL: vi.fn(async (nextUrl: string) => {
+        curUrl = nextUrl;
+      }),
+      isDestroyed: vi.fn(() => false),
+      isLoading: vi.fn(() => false)
+    };
+    const deps = {
+      sidecar: {
+        upsertShopsFromPicker: vi.fn(async () => undefined),
+        updateShopInfo: vi.fn(async () => undefined)
+      },
+      sessionManager: {},
+      tabManager: {
+        getWebContents: vi.fn(() => wc),
+        waitForTabFinishLoad: vi.fn(async () => undefined),
+        activateTab: vi.fn()
+      },
+      onLog: vi.fn(),
+      onShopsChanged: vi.fn()
+    } as unknown as ShopPickerFlowDeps;
+    return { deps, wc };
+  }
+
+  it('openShopFromPicker redirects direct profile from /404 and /portal/shop to SELLER_HOME_URL', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    for (const badUrl of ['https://banhang.shopee.vn/404', PORTAL_SHOP_URL]) {
+      const { deps, wc } = makePickerDeps(badUrl);
+      const res = await openShopFromPicker(deps, profile, 'direct-tab', '12345');
+
+      expect(res).toEqual({
+        ok: true,
+        tabId: 'direct-tab',
+        sameTab: true,
+        message: 'Đã mở Kênh Người bán (tài khoản trực tiếp).'
+      });
+      expect(wc.loadURL).toHaveBeenCalledTimes(1);
+      expect(wc.loadURL).toHaveBeenCalledWith(SELLER_HOME_URL);
+      expect(wc.loadURL).not.toHaveBeenCalledWith(PORTAL_SHOP_URL);
+      expect(deps.tabManager.waitForTabFinishLoad).toHaveBeenCalledWith('direct-tab', 25_000, undefined);
+      expect(deps.tabManager.activateTab).toHaveBeenCalledWith('direct-tab');
+    }
+  });
+
+  it('openShopFromPicker keeps direct profile on valid SELLER_HOME_URL without loading /portal/shop', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    const { deps, wc } = makePickerDeps(SELLER_HOME_URL);
+
+    const res = await openShopFromPicker(deps, profile, 'direct-tab', '12345', undefined, {
+      background: true
+    });
+
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'direct-tab',
+      sameTab: true,
+      message: 'Đã mở Kênh Người bán (tài khoản trực tiếp).'
+    });
+    expect(wc.loadURL).not.toHaveBeenCalled();
+    expect(deps.tabManager.activateTab).not.toHaveBeenCalled();
+  });
+
+  it('readShopListFromPicker redirects direct profile from /portal/shop or /404 to SELLER_HOME_URL and saves shop info', async () => {
+    const profile = makeProfile({ loginType: 'direct', name: 'Direct Profile' });
+    mockReadShopInfoOnly.mockResolvedValue({
+      ok: true,
+      shopId: 998877,
+      shopName: 'Shop Truc Tiep'
+    });
+
+    for (const badUrl of ['https://banhang.shopee.vn/portal/404', PORTAL_SHOP_URL]) {
+      const { deps, wc } = makePickerDeps(badUrl);
+      const res = await readShopListFromPicker(deps, profile, 'direct-tab');
+
+      expect(res).toEqual({
+        ok: true,
+        tabId: 'direct-tab',
+        shopCount: 1,
+        complete: true,
+        message: 'Đã nhận diện shop trực tiếp Shop Truc Tiep (#998877).'
+      });
+      expect(wc.loadURL).toHaveBeenCalledTimes(1);
+      expect(wc.loadURL).toHaveBeenCalledWith(SELLER_HOME_URL);
+      expect(wc.loadURL).not.toHaveBeenCalledWith(PORTAL_SHOP_URL);
+      expect(deps.sidecar.upsertShopsFromPicker).toHaveBeenCalledWith(
+        profile.id,
+        [{ rowKey: '998877', name: 'Shop Truc Tiep', login: 'Direct Profile' }],
+        true
+      );
+      expect(deps.sidecar.updateShopInfo).toHaveBeenCalledWith({
+        profileId: profile.id,
+        rowKey: '998877',
+        shopId: 998877,
+        shopName: 'Shop Truc Tiep'
+      });
+      expect(deps.onShopsChanged).toHaveBeenCalledWith(profile.id);
+    }
+  });
+
+  it('gotoSellerCentreFromSubaccount redirects direct profile from /404 or /portal/shop to SELLER_HOME_URL', async () => {
+    const profile = makeProfile({ loginType: 'direct' });
+    for (const badUrl of ['https://banhang.shopee.vn/404', PORTAL_SHOP_URL]) {
+      const { deps, wc } = makePickerDeps(badUrl);
+      const res = await gotoSellerCentreFromSubaccount(deps, profile, 'direct-tab');
+
+      expect(res).toEqual({
+        ok: true,
+        tabId: 'direct-tab',
+        message: 'Đã mở Kênh Người bán (banhang.shopee.vn).'
+      });
+      expect(wc.loadURL).toHaveBeenCalledTimes(1);
+      expect(wc.loadURL).toHaveBeenCalledWith(SELLER_HOME_URL);
+      expect(wc.loadURL).not.toHaveBeenCalledWith(PORTAL_SHOP_URL);
+      expect(deps.tabManager.activateTab).toHaveBeenCalledWith('direct-tab');
+    }
   });
 });

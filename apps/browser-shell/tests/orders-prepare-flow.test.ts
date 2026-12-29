@@ -348,7 +348,7 @@ describe('setPickupAddressForShop & setPickupAddressToOther', () => {
       trustedClick
     });
 
-    const res = await setPickupAddressForShop(ops, 'Hồ Chí Minh', {
+    const res = await setPickupAddressForShop(ops, 'TP Hồ Chí Minh', {
       timings: FAST_PREP_TIMINGS,
       now: clock.now,
       sleep: clock.sleep
@@ -413,7 +413,7 @@ describe('setPickupAddressForShop & setPickupAddressToOther', () => {
       })
     });
 
-    const res = await setPickupAddressForShop(ops, 'Hồ Chí Minh', {
+    const res = await setPickupAddressForShop(ops, 'TP Hồ Chí Minh', {
       timings: FAST_PREP_TIMINGS,
       now: clock.now,
       sleep: clock.sleep
@@ -429,7 +429,7 @@ describe('setPickupAddressForShop & setPickupAddressToOther', () => {
       getUrl: () => 'https://banhang.shopee.vn/verify/captcha'
     });
 
-    const res = await setPickupAddressForShop(ops, 'Hồ Chí Minh', {
+    const res = await setPickupAddressForShop(ops, 'TP Hồ Chí Minh', {
       timings: FAST_PREP_TIMINGS,
       now: clock.now,
       sleep: clock.sleep
@@ -640,64 +640,55 @@ describe('redownloadSlipForOrder', () => {
 });
 
 describe('runCheckOrdersForShop O2+O3 integration', () => {
-  it('pickup failure records alert, skips prepare & revert, and STILL runs missing-slips backfill and return check', async () => {
+  it('pickup failure records alert with notifySlack, notifies desktop callback, and stops the shop immediately', async () => {
     const clock = makeClock();
     const prepOps = createMockPrepareTabOps({
-      findAddressEdit: vi.fn(async () => null),
-      findPrintInCardBySn: vi.fn(async () => ({ found: true, hasPrint: true, x: 500, y: 300 })),
-      listTabIds: vi.fn()
-        .mockReturnValueOnce(['shop-tab-1'])
-        .mockReturnValue(['shop-tab-1', 'slip-backfill'])
+      findAddressEdit: vi.fn(async () => null)
     });
     const recordPickupAlert = vi.fn(async () => ({
       alert: {
         profileId: 1,
         shopLogin: 'shop_a',
-        province: 'Hồ Chí Minh',
+        province: 'TP Hồ Chí Minh',
         createdAt: '2026-12-24T00:00:00Z',
         dismissedAt: null,
         hubRev: 1,
         choDay: false
       },
       hubPushed: false,
-      hubError: null
+      hubError: null,
+      slackSent: true,
+      slackThrottled: false,
+      slackError: null
     }));
+    const onPickupAddressFailed = vi.fn();
     const recordPreparedOrder = vi.fn();
-    const listMissingSlips = vi.fn(async () => ({
-      canTai: ['OLD1'],
-      conLai: 2,
-      totalMissing: 3,
-      invoiceDir: 'C:\\slips'
-    }));
-    const saveSlipPdf = vi.fn(async () => ({
-      orderSn: 'OLD1',
-      saved: true,
-      slipPath: 'C:\\slips\\OLD1.pdf',
-      error: null,
-      hubUploaded: false,
-      hubError: null
-    }));
+    const listMissingSlips = vi.fn();
+    const commitReturnCheck = vi.fn();
+    const pushToGsheet = vi.fn();
 
     const sidecar = createMockSidecar({
       decideAddressStep: vi.fn(async () => ({
         step: 'dat_roi_xu_don' as const,
         hasActiveAlert: false,
-        pickupProvince: 'Hồ Chí Minh',
+        pickupProvince: 'TP Hồ Chí Minh',
         invoiceDir: 'C:\\slips'
       })),
       recordPickupAlert,
       recordPreparedOrder,
       listMissingSlips,
-      saveSlipPdf
+      commitReturnCheck,
+      pushToGsheet
     });
 
     const res = await runCheckOrdersForShop(
       {
         profileId: 1,
+        profileName: 'Acc Test',
         target: { rowKey: 'rk-1', shopId: 111, shopName: 'Shop A', shopLogin: 'shop_a' },
         tabId: 'shop-tab-1',
         prepareOrders: true,
-        pickupProvince: 'Hồ Chí Minh',
+        pickupProvince: 'TP Hồ Chí Minh',
         invoiceDir: 'C:\\slips',
         redownloadMissingSlips: true,
         readFinals: false
@@ -708,6 +699,7 @@ describe('runCheckOrdersForShop O2+O3 integration', () => {
         prepareOps: () => prepOps,
         openBackgroundDetailTab: async () => ({ tabId: 'bg', ops: createMockDetailTab() }),
         sidecar,
+        onPickupAddressFailed,
         sleep: clock.sleep,
         now: clock.now,
         timings: FAST_CHECK_TIMINGS,
@@ -715,25 +707,123 @@ describe('runCheckOrdersForShop O2+O3 integration', () => {
       }
     );
 
-    expect(res.ok).toBe(true);
+    expect(res.ok).toBe(false);
     expect(res.pickupAddressStatus).toBe('failed');
+    expect(res.prepareBlocked).toBe(true);
+    expect(res.error).toContain('Không đặt được địa chỉ lấy hàng');
     expect(recordPickupAlert).toHaveBeenCalledWith({
       profileId: 1,
       shopLogin: 'shop_a',
-      province: 'Hồ Chí Minh'
+      shopName: 'Shop A',
+      province: 'TP Hồ Chí Minh',
+      reason: expect.any(String),
+      notifySlack: true,
+      throttleRepeat: false
     });
-    // Must NOT prepare or revert on pickup failure
+    expect(onPickupAddressFailed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        profileId: 1,
+        profileName: 'Acc Test',
+        shopName: 'Shop A',
+        shopLogin: 'shop_a',
+        province: 'TP Hồ Chí Minh',
+        reason: expect.any(String)
+      })
+    );
+    // Must stop this shop completely: no prepare, revert, backfill, return check, or GSheet push
     expect(prepOps.findPrepareOrder).not.toHaveBeenCalled();
     expect(prepOps.findOtherAddressEdit).not.toHaveBeenCalled();
     expect(recordPreparedOrder).not.toHaveBeenCalled();
-    // MUST still run missing-slips backfill and return check
-    expect(listMissingSlips).toHaveBeenCalledTimes(1);
-    expect(saveSlipPdf).toHaveBeenCalledWith(
-      expect.objectContaining({ orderSn: 'OLD1', slipBase64: 'JVBERi0xLjQK' })
+    expect(listMissingSlips).not.toHaveBeenCalled();
+    expect(commitReturnCheck).not.toHaveBeenCalled();
+    expect(pushToGsheet).not.toHaveBeenCalled();
+  });
+
+  it('thu_lai_cho_canh_bao failure also stops shop immediately with retry_failed, recordPickupAlert (notifySlack), and onPickupAddressFailed', async () => {
+    const clock = makeClock();
+    const prepOps = createMockPrepareTabOps({
+      findAddressEdit: vi.fn(async () => null)
+    });
+    const recordPickupAlert = vi.fn(async () => ({
+      alert: {
+        profileId: 2,
+        shopLogin: 'shop_retry_fail',
+        province: 'Hà Nội',
+        createdAt: '2026-12-24T00:00:00Z',
+        dismissedAt: null,
+        hubRev: 1,
+        choDay: false
+      },
+      hubPushed: false,
+      hubError: null,
+      slackSent: false,
+      slackThrottled: true,
+      slackError: null
+    }));
+    const onPickupAddressFailed = vi.fn();
+    const listMissingSlips = vi.fn();
+    const commitReturnCheck = vi.fn();
+    const pushToGsheet = vi.fn();
+
+    const sidecar = createMockSidecar({
+      decideAddressStep: vi.fn(async () => ({
+        step: 'thu_lai_cho_canh_bao' as const,
+        hasActiveAlert: true,
+        pickupProvince: 'Hà Nội',
+        invoiceDir: 'C:\\slips'
+      })),
+      recordPickupAlert,
+      listMissingSlips,
+      commitReturnCheck,
+      pushToGsheet
+    });
+
+    const res = await runCheckOrdersForShop(
+      {
+        profileId: 2,
+        profileName: 'Acc Auto',
+        target: { rowKey: 'rk-2', shopId: 222, shopName: 'Shop Retry Fail', shopLogin: 'shop_retry_fail' },
+        tabId: 'shop-tab-2',
+        prepareOrders: true,
+        pickupProvince: 'Hà Nội',
+        invoiceDir: 'C:\\slips',
+        redownloadMissingSlips: true,
+        readFinals: false,
+        isAutoLoop: true
+      },
+      {
+        openShop: async () => ({ ok: true, tabId: 'shop-tab-2', message: 'ok' }),
+        createTabOps: () => createMockCheckTabOps(),
+        prepareOps: () => prepOps,
+        openBackgroundDetailTab: async () => ({ tabId: 'bg', ops: createMockDetailTab() }),
+        sidecar,
+        onPickupAddressFailed,
+        sleep: clock.sleep,
+        now: clock.now,
+        timings: FAST_CHECK_TIMINGS,
+        prepareTimings: FAST_PREP_TIMINGS
+      }
     );
-    expect(res.missingSlipsRedownloaded).toBe(1);
-    expect(res.missingSlipsRemaining).toBe(2);
-    expect(res.returnStatus).toBe('committed');
+
+    expect(res.ok).toBe(false);
+    expect(res.pickupAddressStatus).toBe('retry_failed');
+    expect(res.prepareBlocked).toBe(true);
+    expect(res.error).toContain('Không đặt được địa chỉ lấy hàng');
+    expect(recordPickupAlert).toHaveBeenCalledWith({
+      profileId: 2,
+      shopLogin: 'shop_retry_fail',
+      shopName: 'Shop Retry Fail',
+      province: 'Hà Nội',
+      reason: expect.any(String),
+      notifySlack: true,
+      throttleRepeat: true
+    });
+    expect(onPickupAddressFailed).toHaveBeenCalledTimes(1);
+    expect(prepOps.findPrepareOrder).not.toHaveBeenCalled();
+    expect(prepOps.findOtherAddressEdit).not.toHaveBeenCalled();
+    expect(listMissingSlips).not.toHaveBeenCalled();
+    expect(commitReturnCheck).not.toHaveBeenCalled();
+    expect(pushToGsheet).not.toHaveBeenCalled();
   });
 
   it('thu_lai_cho_canh_bao success dismisses alert and calls setPickupAddressToOther without preparing', async () => {
@@ -749,7 +839,7 @@ describe('runCheckOrdersForShop O2+O3 integration', () => {
       decideAddressStep: vi.fn(async () => ({
         step: 'thu_lai_cho_canh_bao' as const,
         hasActiveAlert: true,
-        pickupProvince: 'Hồ Chí Minh',
+        pickupProvince: 'TP Hồ Chí Minh',
         invoiceDir: null
       })),
       dismissPickupAlert
@@ -761,7 +851,7 @@ describe('runCheckOrdersForShop O2+O3 integration', () => {
         target: { rowKey: 'rk-1', shopId: 111, shopName: 'Shop Retry', shopLogin: 'shop_retry' },
         tabId: 'shop-tab-1',
         prepareOrders: true,
-        pickupProvince: 'Hồ Chí Minh',
+        pickupProvince: 'TP Hồ Chí Minh',
         invoiceDir: null,
         redownloadMissingSlips: false,
         readFinals: false
@@ -833,7 +923,7 @@ describe('runCheckOrdersForShop O2+O3 integration', () => {
       decideAddressStep: vi.fn(async () => ({
         step: 'dat_roi_xu_don' as const,
         hasActiveAlert: false,
-        pickupProvince: 'Hồ Chí Minh',
+        pickupProvince: 'TP Hồ Chí Minh',
         invoiceDir: 'C:\\slips'
       })),
       recordPreparedOrder
@@ -845,7 +935,7 @@ describe('runCheckOrdersForShop O2+O3 integration', () => {
         target: { rowKey: 'rk-1', shopId: 111, shopName: 'Shop Happy', shopLogin: 'shop_happy' },
         tabId: 'shop-tab-1',
         prepareOrders: true,
-        pickupProvince: 'Hồ Chí Minh',
+        pickupProvince: 'TP Hồ Chí Minh',
         invoiceDir: 'C:\\slips',
         redownloadMissingSlips: false,
         readFinals: false

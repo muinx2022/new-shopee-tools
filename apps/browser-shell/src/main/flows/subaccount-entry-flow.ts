@@ -1,8 +1,30 @@
-import type { BrowserProfileDto, FlowActionResult } from '@new-shopee-tools/shared-contracts';
+import type {
+  BrowserProfileDto,
+  FlowActionResult,
+  ProfileLane
+} from '@new-shopee-tools/shared-contracts';
 import { classifyShopeeTabAlert, isShopPickerUrl, isSubaccountUrl } from '../shopee-url-classifier';
 
 export const SUBACCOUNT_URL = 'https://subaccount.shopee.com/account';
 export const PORTAL_SHOP_URL = 'https://banhang.shopee.vn/portal/shop';
+export const SELLER_HOME_URL = 'https://banhang.shopee.vn/';
+
+export function isBanhang404OrPickerUrl(url: string): boolean {
+  if (isShopPickerUrl(url)) return true;
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.hostname.toLowerCase() === 'banhang.shopee.vn' &&
+      /^\/(portal\/)?404(\/|$)/i.test(parsed.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function getSellerReturnUrl(loginType: BrowserProfileDto['loginType'] | undefined): string {
+  return loginType === 'subaccount' ? PORTAL_SHOP_URL : SELLER_HOME_URL;
+}
 
 export interface EnsurePickerTabResult {
   ok: boolean;
@@ -25,13 +47,14 @@ export interface ShopListEntryIo {
   runSubaccountSso: (profile: BrowserProfileDto, signal?: AbortSignal) => Promise<FlowActionResult>;
   withLoginAttentionSuppressed: <T>(fn: () => Promise<T>) => Promise<T>;
   readShopList?: (profile: BrowserProfileDto, pickerTabId: string, signal?: AbortSignal) => Promise<FlowActionResult>;
+  readDirectShop?: (profile: BrowserProfileDto, tabId: string, signal?: AbortSignal) => Promise<FlowActionResult>;
   onLog: (level: 'info' | 'warn' | 'error' | 'success', source: string, message: string) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface SubaccountAutoSsoDeps {
   isFlowRunning: () => boolean;
-  hasValidPickerTab: (profileId: number) => boolean;
+  hasValidPickerTab: (profileId: number, lane?: ProfileLane) => boolean;
   isLoginFormVisible: (tabId: string) => Promise<boolean>;
   triggerSsoToShopList: (profileId: number, tabId: string) => Promise<FlowActionResult>;
   onLog: (level: 'info' | 'warn' | 'error' | 'success', source: string, message: string) => void;
@@ -68,17 +91,45 @@ export async function ensureShopListTab(
     return { ok: true, tabId, message };
   };
 
-  // Bước 1: Ưu tiên tái sử dụng tab /portal/shop hợp lệ đang mở
-  const existingPicker = io.findValidPickerTab(profile.id);
-  if (existingPicker) {
-    io.activateTab(existingPicker.id);
-    return finishOk(existingPicker.id, 'Đã mở tab danh sách shop (/portal/shop).');
+  // Bước 1: Ưu tiên tái sử dụng tab /portal/shop hợp lệ đang mở (chỉ áp dụng cho subaccount)
+  if (profile.loginType === 'subaccount') {
+    const existingPicker = io.findValidPickerTab(profile.id);
+    if (existingPicker) {
+      io.activateTab(existingPicker.id);
+      return finishOk(existingPicker.id, 'Đã mở tab danh sách shop (/portal/shop).');
+    }
   }
 
-  // Bước 2: Tái sử dụng tab banhang.shopee.vn hợp lệ nếu có và điều hướng về /portal/shop
+  // Bước 2: Tái sử dụng tab banhang.shopee.vn hợp lệ nếu có
   const existingBanhang = io.findValidBanhangTab(profile.id);
   if (existingBanhang) {
     io.activateTab(existingBanhang.id);
+    if (profile.loginType !== 'subaccount') {
+      if (isBanhang404OrPickerUrl(existingBanhang.url)) {
+        await io.navigateTab(existingBanhang.id, SELLER_HOME_URL);
+        await io.waitForTabFinishLoad(existingBanhang.id, 20_000, signal);
+      }
+      const curUrl = io.getTabUrl(existingBanhang.id) ?? existingBanhang.url;
+      const alert = classifyShopeeTabAlert(curUrl);
+      if (alert === 'verify') {
+        return {
+          ok: false,
+          needsHuman: true,
+          tabId: existingBanhang.id,
+          message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
+        };
+      }
+      if (alert === 'login') {
+        return {
+          ok: false,
+          needsHuman: true,
+          tabId: existingBanhang.id,
+          message: 'Phiên Kênh Người bán yêu cầu đăng nhập — hãy đăng nhập trực tiếp.'
+        };
+      }
+      return finishOk(existingBanhang.id, 'Đã mở Kênh Người bán (banhang.shopee.vn).');
+    }
+
     const checkBanhang = async (): Promise<EnsurePickerTabResult | null> => {
       if (!isShopPickerUrl(existingBanhang.url)) {
         await io.navigateTab(existingBanhang.id, PORTAL_SHOP_URL);
@@ -97,14 +148,6 @@ export async function ensureShopListTab(
       if (alert !== 'login') {
         return finishOk(existingBanhang.id, 'Đã chuyển về danh sách shop (/portal/shop).');
       }
-      if (profile.loginType !== 'subaccount') {
-        return {
-          ok: false,
-          needsHuman: true,
-          tabId: existingBanhang.id,
-          message: 'Phiên Kênh Người bán yêu cầu đăng nhập — hãy đăng nhập trực tiếp.'
-        };
-      }
       io.onLog(
         'info',
         'sso',
@@ -114,17 +157,39 @@ export async function ensureShopListTab(
       return null;
     };
 
-    const step2Result =
-      profile.loginType === 'subaccount'
-        ? await io.withLoginAttentionSuppressed(checkBanhang)
-        : await checkBanhang();
+    const step2Result = await io.withLoginAttentionSuppressed(checkBanhang);
     if (step2Result) return step2Result;
   } else {
     // Bước 3: Mở thẳng (direct) hoặc kiểm tra phiên cookie Seller Centre (subaccount)
     if (profile.loginType !== 'subaccount') {
-      const opened = await io.openTab(profile, PORTAL_SHOP_URL, 'picker');
+      const opened = await io.openTab(profile, SELLER_HOME_URL, 'general');
       await io.waitForTabFinishLoad(opened.id, 25_000, signal);
-      return finishOk(opened.id, 'Đã mở danh sách shop (/portal/shop).');
+      let curUrl = io.getTabUrl(opened.id) ?? SELLER_HOME_URL;
+      if (isBanhang404OrPickerUrl(curUrl)) {
+        await io.navigateTab(opened.id, SELLER_HOME_URL);
+        await io.waitForTabFinishLoad(opened.id, 20_000, signal);
+        curUrl = io.getTabUrl(opened.id) ?? SELLER_HOME_URL;
+      }
+      const alert = classifyShopeeTabAlert(curUrl);
+      if (alert === 'verify') {
+        io.activateTab(opened.id);
+        return {
+          ok: false,
+          needsHuman: true,
+          tabId: opened.id,
+          message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
+        };
+      }
+      if (alert === 'login') {
+        io.activateTab(opened.id);
+        return {
+          ok: false,
+          needsHuman: true,
+          tabId: opened.id,
+          message: 'Phiên Kênh Người bán yêu cầu đăng nhập — hãy đăng nhập trực tiếp.'
+        };
+      }
+      return finishOk(opened.id, 'Đã mở Kênh Người bán (banhang.shopee.vn).');
     }
 
     const cds = await io.readShopeeCookie(profile.partitionKey, 'SPC_CDS');
@@ -202,36 +267,70 @@ export async function openAndOptionallyReadShopList(
       message: readRes.message
     };
   }
+  if (profile.loginType !== 'subaccount' && io.readDirectShop) {
+    const directRes = await io.readDirectShop(profile, entry.tabId, opts.signal);
+    if (directRes.ok) {
+      return {
+        ok: true,
+        tabId: directRes.tabId ?? entry.tabId,
+        message: directRes.message
+      };
+    }
+  }
   return entry;
 }
 
 export class SubaccountAutoSsoCoordinator {
-  private readonly pendingProfiles = new Set<number>();
-  private readonly inFlightProfiles = new Set<number>();
+  private readonly pendingKeys = new Set<string>();
+  private readonly inFlightKeys = new Set<string>();
 
-  markPending(profileId: number): void {
-    this.pendingProfiles.add(profileId);
+  private keyOf(profileId: number, lane: ProfileLane): string {
+    return `${profileId}:${lane}`;
   }
 
-  clearPending(profileId: number): void {
-    this.pendingProfiles.delete(profileId);
+  markPending(profileId: number, lane: ProfileLane = 'xem'): void {
+    this.pendingKeys.add(this.keyOf(profileId, lane));
   }
 
-  clearAllPending(): void {
-    this.pendingProfiles.clear();
+  clearPending(profileId: number, lane?: ProfileLane): void {
+    if (lane) {
+      this.pendingKeys.delete(this.keyOf(profileId, lane));
+      return;
+    }
+    const prefix = `${profileId}:`;
+    for (const key of [...this.pendingKeys]) {
+      if (key.startsWith(prefix)) {
+        this.pendingKeys.delete(key);
+      }
+    }
   }
 
-  isPending(profileId: number): boolean {
-    return this.pendingProfiles.has(profileId);
+  clearAllPending(lane?: ProfileLane): void {
+    if (!lane) {
+      this.pendingKeys.clear();
+      return;
+    }
+    const suffix = `:${lane}`;
+    for (const key of [...this.pendingKeys]) {
+      if (key.endsWith(suffix)) {
+        this.pendingKeys.delete(key);
+      }
+    }
+  }
+
+  isPending(profileId: number, lane: ProfileLane = 'xem'): boolean {
+    return this.pendingKeys.has(this.keyOf(profileId, lane));
   }
 
   async handleSubaccountSettled(
     profileId: number,
     tabId: string,
     url: string,
-    deps: SubaccountAutoSsoDeps
+    deps: SubaccountAutoSsoDeps,
+    lane: ProfileLane = 'xem'
   ): Promise<boolean> {
-    if (!this.pendingProfiles.has(profileId) || this.inFlightProfiles.has(profileId)) {
+    const key = this.keyOf(profileId, lane);
+    if (!this.pendingKeys.has(key) || this.inFlightKeys.has(key)) {
       return false;
     }
     if (!isSubaccountUrl(url) || classifyShopeeTabAlert(url) !== null) {
@@ -240,21 +339,21 @@ export class SubaccountAutoSsoCoordinator {
     if (deps.isFlowRunning()) {
       return false;
     }
-    if (deps.hasValidPickerTab(profileId)) {
-      this.pendingProfiles.delete(profileId);
+    if (deps.hasValidPickerTab(profileId, lane)) {
+      this.pendingKeys.delete(key);
       return false;
     }
 
-    this.inFlightProfiles.add(profileId);
+    this.inFlightKeys.add(key);
     try {
       const stillLogin = await deps.isLoginFormVisible(tabId).catch(() => true);
       if (stillLogin) {
         return false;
       }
-      if (!this.pendingProfiles.has(profileId) || deps.isFlowRunning()) {
+      if (!this.pendingKeys.has(key) || deps.isFlowRunning()) {
         return false;
       }
-      this.pendingProfiles.delete(profileId);
+      this.pendingKeys.delete(key);
       deps.onLog(
         'info',
         'sso',
@@ -262,11 +361,11 @@ export class SubaccountAutoSsoCoordinator {
       );
       const res = await deps.triggerSsoToShopList(profileId, tabId);
       if (res.needsHuman) {
-        this.pendingProfiles.add(profileId);
+        this.pendingKeys.add(key);
       }
       return true;
     } finally {
-      this.inFlightProfiles.delete(profileId);
+      this.inFlightKeys.delete(key);
     }
   }
 }

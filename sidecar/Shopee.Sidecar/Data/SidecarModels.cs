@@ -42,16 +42,30 @@ public sealed record BrowserProfileDto(
     string PartitionKey,
     int ShopCount,
     string CreatedAt,
-    string UpdatedAt);
+    string UpdatedAt,
+    string? Password = null,
+    string? Phone = null,
+    string? VerifyEmail = null,
+    string? VerifyEmailPassword = null);
 
 public sealed record ProfileSaveInput(
     long? Id,
     string Name,
-    string Lane,
+    string? Lane,
     string LoginType,
     string? SubaccountUser = null,
     string? ProxyUrl = null,
-    string? Notes = null);
+    string? Notes = null,
+    string? Password = null,
+    string? Phone = null,
+    string? VerifyEmail = null,
+    string? VerifyEmailPassword = null);
+
+public sealed record AddManualShopInput(
+    long ProfileId,
+    string ShopLogin,
+    string? ShopName = null,
+    long? ShopId = null);
 
 public sealed record DiscoveredShopDto(
     long Id,

@@ -1,31 +1,33 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  formatMaskedProxyHv,
   parseStrictIntHv,
-  type BrowserProfileDto,
+  type HarvestAccountsBundleDto,
   type HarvestSettingsDto
 } from './types';
 
 interface HarvestSettingsSubTabProps {
   sidecarConnected: boolean;
-  profiles: BrowserProfileDto[];
+  accountsBundle: HarvestAccountsBundleDto;
   settings: HarvestSettingsDto;
   onSaveSettings: (
     next: HarvestSettingsDto,
     opts?: { rescan?: boolean; noticeText?: string }
   ) => Promise<HarvestSettingsDto | null>;
   onPickDirectory: (defaultPath?: string, title?: string) => Promise<string | null>;
+  onNavigateToAccounts: () => void;
 }
 
 export function HarvestSettingsSubTab({
   sidecarConnected,
-  profiles,
+  accountsBundle,
   settings,
   onSaveSettings,
-  onPickDirectory
+  onPickDirectory,
+  onNavigateToAccounts
 }: HarvestSettingsSubTabProps): React.ReactElement {
   const [maxAgeDaysDraft, setMaxAgeDaysDraft] = useState(String(settings.maxAgeDays));
   const [rowsPerAccountDraft, setRowsPerAccountDraft] = useState(String(settings.rowsPerAccount));
+  const [parallelCountDraft, setParallelCountDraft] = useState(String(settings.parallelCount ?? 1));
   const [restMinDraft, setRestMinDraft] = useState(String(settings.restMinSeconds));
   const [restMaxDraft, setRestMaxDraft] = useState(String(settings.restMaxSeconds));
   const [autoSaveMedia, setAutoSaveMedia] = useState(settings.autoSaveMedia);
@@ -40,6 +42,7 @@ export function HarvestSettingsSubTab({
   useEffect(() => {
     setMaxAgeDaysDraft(String(settings.maxAgeDays));
     setRowsPerAccountDraft(String(settings.rowsPerAccount));
+    setParallelCountDraft(String(settings.parallelCount ?? 1));
     setRestMinDraft(String(settings.restMinSeconds));
     setRestMaxDraft(String(settings.restMaxSeconds));
     setAutoSaveMedia(settings.autoSaveMedia);
@@ -48,10 +51,19 @@ export function HarvestSettingsSubTab({
     setLocalVideosDir(settings.localVideosDir);
   }, [settings]);
 
-  const harvestProfiles = useMemo(
-    () => profiles.filter((p) => p.lane === 'harvest'),
-    [profiles]
-  );
+  const summary = useMemo(() => {
+    let usable = 0;
+    let errored = 0;
+    for (const acc of accountsBundle.accounts) {
+      if (acc.disabled || acc.lastError || acc.captchaUrl) errored++;
+      else usable++;
+    }
+    return {
+      usable,
+      errored,
+      total: accountsBundle.accounts.length
+    };
+  }, [accountsBundle.accounts]);
 
   const handlePickImagesDir = async () => {
     const picked = await onPickDirectory(localImagesDir || undefined, 'Chọn thư mục lưu ảnh gốc cục bộ');
@@ -76,6 +88,7 @@ export function HarvestSettingsSubTab({
     const errors: string[] = [];
     const maxAgeDays = parseStrictIntHv(maxAgeDaysDraft);
     const rowsPerAccount = parseStrictIntHv(rowsPerAccountDraft);
+    const parallelCount = parseStrictIntHv(parallelCountDraft);
     const restMinSeconds = parseStrictIntHv(restMinDraft);
     const restMaxSeconds = parseStrictIntHv(restMaxDraft);
 
@@ -84,6 +97,9 @@ export function HarvestSettingsSubTab({
     }
     if (rowsPerAccount === null || rowsPerAccount < 1) {
       errors.push('Số dòng mỗi tài khoản trước khi xoay phải là số nguyên >= 1.');
+    }
+    if (parallelCount === null || parallelCount < 1 || parallelCount > 5) {
+      errors.push('Số tiến trình chạy song song phải là số nguyên từ 1 đến 5.');
     }
     if (restMinSeconds === null || restMinSeconds < 0) {
       errors.push('Nghỉ tối thiểu giữa 2 SP (giây) phải là số nguyên >= 0.');
@@ -106,6 +122,7 @@ export function HarvestSettingsSubTab({
         ...settings,
         maxAgeDays: maxAgeDays!,
         rowsPerAccount: rowsPerAccount!,
+        parallelCount: parallelCount!,
         restMinSeconds: restMinSeconds!,
         restMaxSeconds: restMaxSeconds!,
         autoSaveMedia,
@@ -128,7 +145,7 @@ export function HarvestSettingsSubTab({
   return (
     <div className="hv-settings-wrap">
       <form className="card" onSubmit={(e) => void handleSubmit(e)}>
-        <div className="card-title">Tham số cào & xoay tài khoản</div>
+        <div className="card-title">Tham số cào &amp; xoay tài khoản</div>
 
         <div className="hv-cfg-grid">
           <div className="field">
@@ -155,6 +172,20 @@ export function HarvestSettingsSubTab({
               className="input hv-tabular"
               value={rowsPerAccountDraft}
               onChange={(e) => setRowsPerAccountDraft(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="hv-parallel-count">Số tiến trình chạy song song (1–5, parallelCount)</label>
+            <input
+              id="hv-parallel-count"
+              type="number"
+              min={1}
+              max={5}
+              step={1}
+              className="input hv-tabular"
+              value={parallelCountDraft}
+              onChange={(e) => setParallelCountDraft(e.target.value)}
             />
           </div>
 
@@ -269,42 +300,44 @@ export function HarvestSettingsSubTab({
         </div>
       </form>
 
-      {/* Quick overview table of harvest profiles & masked proxy URLs */}
+      {/* Summary card of isolated Harvest Buyer accounts & KiotProxy pool */}
       <section className="card">
         <div className="card-title-row">
-          <span className="card-title">Tổng quan hồ sơ Harvest ({harvestProfiles.length})</span>
-          <span className="muted">Quản lý chi tiết ở tab Hồ sơ & Shop</span>
+          <span className="card-title">Kho Tài khoản Shopee Buyer &amp; KiotProxy</span>
+          <button
+            type="button"
+            className="btn btn-xs btn-primary"
+            onClick={onNavigateToAccounts}
+          >
+            Mở Tài khoản &amp; KiotProxy
+          </button>
         </div>
 
-        {harvestProfiles.length === 0 ? (
-          <div className="hv-empty-box">
-            Chưa có hồ sơ <strong>lane = harvest</strong> nào. Hãy tạo hồ sơ mới ở tab{' '}
-            <strong>Hồ sơ & Shop</strong>.
+        <div className="hv-stats-grid">
+          <div className="hv-stat-card">
+            <div className="hv-stat-label">Acc Buyer khả dụng</div>
+            <div className="hv-stat-value hv-tone-ok-text">{summary.usable}</div>
+            <div className="hv-stat-sub">Tổng {summary.total} acc</div>
           </div>
-        ) : (
-          <div className="hv-table-wrap">
-            <table className="hv-table">
-              <thead>
-                <tr>
-                  <th>Tên hồ sơ</th>
-                  <th>Kiểu đăng nhập</th>
-                  <th>Proxy (đã che mật khẩu)</th>
-                  <th>Ghi chú</th>
-                </tr>
-              </thead>
-              <tbody>
-                {harvestProfiles.map((p) => (
-                  <tr key={p.id}>
-                    <td style={{ fontWeight: 600 }}>{p.name}</td>
-                    <td>{p.loginType === 'subaccount' ? 'Subaccount' : 'Đăng nhập thẳng'}</td>
-                    <td className="mono">{formatMaskedProxyHv(p.proxyUrl)}</td>
-                    <td className="muted">{p.notes?.trim() || '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="hv-stat-card">
+            <div className="hv-stat-label">Lỗi / Captcha</div>
+            <div className={`hv-stat-value ${summary.errored > 0 ? 'hv-tone-warn-text' : ''}`}>
+              {summary.errored}
+            </div>
+            <div className="hv-stat-sub">Tách riêng khỏi hồ sơ Seller</div>
           </div>
-        )}
+          <div className="hv-stat-card">
+            <div className="hv-stat-label">Kho KiotProxy chung</div>
+            <div className="hv-stat-value hv-tone-info-text">
+              {accountsBundle.proxyPool.entries.length}
+            </div>
+            <div className="hv-stat-sub">
+              {accountsBundle.proxyPool.overrideAccountProxy
+                ? 'Xoay vòng cho mọi acc'
+                : 'Chỉ cấp cho acc chưa gắn'}
+            </div>
+          </div>
+        </div>
       </section>
     </div>
   );

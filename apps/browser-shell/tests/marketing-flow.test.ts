@@ -40,7 +40,6 @@ function makeProfile(overrides: Partial<MktProfileSummaryDto> = {}): MktProfileS
       lanChayCuoi: null,
       lanThuTuDong: null,
       cfgUpdatedAt: null,
-      ownerMachine: 'DEV',
       comboBat: true,
       comboGioBatDau: '09:00',
       comboGioKetThuc: '23:00',

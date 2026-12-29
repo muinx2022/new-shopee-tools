@@ -23,12 +23,15 @@ public sealed class HarvestSidecarManager : IAsyncDisposable
     private readonly SidecarDb _db;
     private readonly HubSyncClient _hubClient;
     private readonly HarvestOutboxWorker _worker;
+    private readonly HarvestKiotProxyService _proxyService;
+    private readonly bool _ownsProxyService;
     private readonly HttpClient _videoHttpClient;
     private readonly bool _ownsVideoHttpClient;
     private readonly Func<DateTimeOffset> _clock;
     private readonly Action<string>? _log;
 
     public HarvestOutboxWorker Worker => _worker;
+    public HarvestKiotProxyService ProxyService => _proxyService;
 
     public HarvestSidecarManager(
         SidecarDb db,
@@ -37,12 +40,15 @@ public sealed class HarvestSidecarManager : IAsyncDisposable
         Func<DateTimeOffset>? clock = null,
         Action<string>? log = null,
         bool startWorker = true,
-        HttpClient? videoHttpClient = null)
+        HttpClient? videoHttpClient = null,
+        HarvestKiotProxyService? proxyService = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _hubClient = hubClient ?? throw new ArgumentNullException(nameof(hubClient));
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _log = log;
+        _ownsProxyService = proxyService is null;
+        _proxyService = proxyService ?? new HarvestKiotProxyService(clock: _clock);
         _ownsVideoHttpClient = videoHttpClient is null;
         _videoHttpClient = videoHttpClient ?? CreateDefaultVideoHttpClient();
         _worker = worker ?? new HarvestOutboxWorker(db, hubClient, log, clock: _clock);
@@ -544,9 +550,52 @@ public sealed class HarvestSidecarManager : IAsyncDisposable
         return new HarvestClearKeysResultDto(0, clearedFailed, keys.Count);
     }
 
+    public HarvestAccountsBundleDto GetAccountsBundle()
+    {
+        var accounts = _db.ListHarvestBuyerAccounts();
+        var pool = _db.GetHarvestProxyPoolConfig();
+        var (legacyAvailable, legacySummary) = _db.DetectLegacyHarvestSource();
+        return new HarvestAccountsBundleDto(accounts, pool, legacyAvailable, legacySummary);
+    }
+
+    public async Task<HarvestTestProxiesResultDto> TestProxiesAsync(
+        HarvestTestProxiesInput? req = null,
+        CancellationToken ct = default)
+    {
+        var pool = _db.GetHarvestProxyPoolConfig();
+        var rawText = req?.RawText ?? pool.RawText;
+        var region = req?.Region ?? pool.Region;
+        var proxyType = req?.ProxyType ?? pool.ProxyType;
+        return await _proxyService.TestProxiesAsync(rawText, region, proxyType, ct).ConfigureAwait(false);
+    }
+
+    public async Task<HarvestResolveAccountProxyResultDto> ResolveAccountProxyAsync(
+        HarvestResolveAccountProxyInput req,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(req);
+        var rows = _db.ListHarvestBuyerAccountRows();
+        var acc = rows.FirstOrDefault(r => r.Id == req.AccountId)
+            ?? throw new SidecarValidationException($"Harvest account id {req.AccountId} was not found.");
+        var pool = _db.GetHarvestProxyPoolConfig();
+        return await _proxyService.ResolveForBuyerAccountAsync(
+                acc, rows, pool, req.PreferFresh, req.AvoidProxyUrl, ct)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<HarvestAcquireCheckProxyResultDto> AcquireFreshCheckProxyAsync(
+        HarvestAcquireCheckProxyInput? req = null,
+        CancellationToken ct = default)
+    {
+        var rawLines = req?.RawLines ?? [];
+        return await _proxyService.AcquireFreshCheckProxyAsync(rawLines, req?.Region, req?.ProxyType, ct)
+            .ConfigureAwait(false);
+    }
+
     public async ValueTask DisposeAsync()
     {
         await _worker.DisposeAsync().ConfigureAwait(false);
+        if (_ownsProxyService) _proxyService.Dispose();
         if (_ownsVideoHttpClient) _videoHttpClient.Dispose();
     }
 

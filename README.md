@@ -49,3 +49,34 @@ pnpm dev
    - **2. Đọc DS Shop** (quét mọi trang `/portal/shop` và lưu vào SQLite).
    - **3. Đồng bộ SP chọn** (đọc **chỉ GET** danh sách live/draft/tuỳ chọn bằng lõi `seller-sync-core.js` nguyên bản).
 5. Tùy chọn **Đẩy lên Hub sau khi đọc** mặc định **TẮT**; chỉ bật sau khi đã lưu và kiểm tra kết nối trong tab **Hub & Cài đặt**.
+
+## Đóng gói bộ cài `.exe` & Phát hành bản cập nhật (Auto-Update)
+
+Ứng dụng sử dụng `electron-builder` (NSIS `oneClick`, `perMachine: false`, kèm `Shopee.Sidecar.exe` self-contained `win-x64`) và tự kiểm tra/tải sẵn bản cập nhật qua **GitHub Releases** (`muinx2022/new-shopee-tools`).
+
+### Đóng gói local
+
+```powershell
+# Publish riêng Sidecar self-contained win-x64
+pnpm sidecar:publish
+
+# Chỉ tạo bản thư mục unpacked (win-unpacked)
+pnpm package:dir
+
+# Build bộ cài NSIS + latest.yml (tự xử lý winCodeSign không cần Developer Mode)
+pnpm dist:win
+```
+
+Kết quả nằm tại `apps/browser-shell/release/`:
+- `New-Shopee-Tools-Setup-x.y.z.exe`
+- `latest.yml`
+
+### Quy trình phát hành bản cập nhật mới
+
+1. Tăng đồng bộ `version` lên `x.y.z` ở 3 nơi:
+   - `package.json`
+   - `apps/browser-shell/package.json`
+   - `sidecar/Shopee.Sidecar/Shopee.Sidecar.csproj` (`<Version>`)
+2. Chạy `pnpm dist:win` để xuất `New-Shopee-Tools-Setup-x.y.z.exe` và `latest.yml`.
+3. Tạo Release `vx.y.z` trên `https://github.com/muinx2022/new-shopee-tools/releases` và upload cả 2 file `New-Shopee-Tools-Setup-x.y.z.exe` + `latest.yml` (hoặc đặt biến môi trường `GH_TOKEN` rồi chạy `pnpm release:win`).
+4. Máy người dùng đang chạy bản cài đặt `.exe` sẽ tự kiểm tra nền (sau 6 giây khi mở app và mỗi 30 phút), tự tải sẵn bộ cài và xác thực chữ ký `MZ` + `SHA-512`; khi tải xong, nút **🔄 Cập nhật & Khởi động lại (vx.y.z)** sẽ sáng lên ở thanh header.

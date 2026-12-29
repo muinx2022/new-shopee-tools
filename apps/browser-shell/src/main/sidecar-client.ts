@@ -3,6 +3,7 @@ import { existsSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  AddManualShopInput,
   BrowserProfileDto,
   CreateDeleteRequestInput,
   DeleteClaimResponseDto,
@@ -14,25 +15,46 @@ import type {
   DiscoveredShopDto,
   ExportGridXlsxRequestDto,
   ExportGridXlsxResultDto,
+  HarvestAcquireCheckProxyInput,
+  HarvestAcquireCheckProxyResultDto,
+  HarvestAccountsBundleDto,
+  HarvestBulkImportAccountsInput,
+  HarvestBulkImportAccountsResultDto,
+  HarvestBuyerAccountDto,
+  HarvestCheckOkRowDto,
+  HarvestCheckSettingsDto,
   HarvestDownloadVideoInput,
   HarvestDownloadVideoResultDto,
   HarvestFlushOutboxResultDto,
   HarvestGetStatsInput,
+  HarvestImportLegacyResultDto,
+  HarvestMarkAccountStateInput,
   HarvestPlanRunInput,
   HarvestPlanRunResultDto,
+  HarvestPromoteCheckOkItemDto,
+  HarvestReadLegacyProfileCookiesInput,
+  HarvestReadLegacyProfileCookiesResultDto,
+  HarvestRecordCheckOkInput,
   HarvestRecordFailureInput,
   HarvestRecordFailureResultDto,
   HarvestRequeueFailedResultDto,
   HarvestResetSheetsInput,
   HarvestResetSheetsResultDto,
+  HarvestResolveAccountProxyInput,
+  HarvestResolveAccountProxyResultDto,
+  HarvestSaveBuyerAccountInput,
   HarvestSaveFetchedMediaInput,
   HarvestSaveFetchedMediaResultDto,
   HarvestSaveItemInput,
   HarvestSaveItemResultDto,
+  HarvestSaveProxyPoolInput,
+  HarvestSaveProxyPoolResultDto,
   HarvestScanWorkbookInput,
   HarvestScanWorkbookResultDto,
   HarvestSettingsDto,
   HarvestStatsDto,
+  HarvestTestProxiesInput,
+  HarvestTestProxiesResultDto,
   HubConfigDto,
   HubSellerShopInfoDto,
   HubSellerShopProductDto,
@@ -56,9 +78,6 @@ import type {
   OrdersGetSlipInfoInput,
   OrdersGsheetConfigDto,
   OrdersGsheetPushResultDto,
-  OrdersLeaseHeartbeatResultDto,
-  OrdersLeaseReleaseResultDto,
-  OrdersLeaseReserveResultDto,
   OrdersListMissingSlipsInput,
   OrdersListPickupAlertsInput,
   OrdersListPickupAlertsResultDto,
@@ -66,9 +85,12 @@ import type {
   OrdersListReturnCodesResultDto,
   OrdersListShopStatesInput,
   OrdersMissingSlipsResultDto,
+  OrdersNotifyConfigDto,
   OrdersPersistSyncInput,
   OrdersPersistSyncResultDto,
   OrdersPollHubHeartbeatResultDto,
+  OrdersPreparedByDayInput,
+  OrdersPreparedByDayResultDto,
   OrdersPrepareFinalsInput,
   OrdersPrepareFinalsResultDto,
   OrdersProfileSettingsDto,
@@ -89,6 +111,8 @@ import type {
   OrdersReturnCheckStateDto,
   OrdersSaveGsheetConfigInput,
   OrdersSaveGsheetConfigResultDto,
+  OrdersSaveNotifyConfigInput,
+  OrdersSaveNotifyConfigResultDto,
   OrdersSaveProfileSettingsInput,
   OrdersSaveProfileSettingsResultDto,
   OrdersSaveSlipPdfInput,
@@ -101,6 +125,8 @@ import type {
   OrdersSyncDirectoryInput,
   OrdersSyncDirectoryResultDto,
   OrdersSyncPickupAlertsResultDto,
+  OrdersTestNotifyWebhookInput,
+  OrdersTestNotifyWebhookResultDto,
   MktBuildProgramPlanInput,
   MktCheckDueSchedulesInput,
   MktCheckDueSchedulesResponseDto,
@@ -243,7 +269,8 @@ export function resolveSidecarLaunchTarget(
   const uniqueRoots = [...new Set(candidateRoots)];
   const relExeCandidates = [
     'sidecar/Shopee.Sidecar/bin/Release/net8.0/Shopee.Sidecar.exe',
-    'sidecar/Shopee.Sidecar/bin/Debug/net8.0/Shopee.Sidecar.exe'
+    'sidecar/Shopee.Sidecar/bin/Debug/net8.0/Shopee.Sidecar.exe',
+    'sidecar/Shopee.Sidecar/bin/Publish/win-x64/Shopee.Sidecar.exe'
   ];
   const relDllCandidates = [
     'sidecar/Shopee.Sidecar/bin/Release/net8.0/Shopee.Sidecar.dll',
@@ -293,7 +320,7 @@ export class SidecarClient {
 
   getStatus(): { connected: boolean; lastError: string | null; info: SidecarPingResultDto | null } {
     return {
-      connected: this.child !== null && !this.child.killed && this.child.exitCode === null,
+      connected: !this.stopping && this.child !== null && !this.child.killed && this.child.exitCode === null,
       lastError: this.lastError,
       info: this.lastInfo
     };
@@ -341,6 +368,10 @@ export class SidecarClient {
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
+
+    child.stdin.on('error', (err) => {
+      this.logger.warn('sidecar:stdin', `Lỗi ghi stdin Sidecar: ${err.message}`);
+    });
 
     child.stdout.on('data', (chunk: string) => {
       this.handleStdoutChunk(chunk);
@@ -485,8 +516,23 @@ export class SidecarClient {
   }
 
   async call<T>(method: string, params?: unknown, timeoutMs = 30_000): Promise<T> {
-    if (!this.child || this.child.exitCode !== null || this.child.killed) {
-      throw new Error(`Sidecar chưa kết nối khi gọi ${method}`);
+    const stdin = this.child?.stdin;
+    if (
+      this.stopping ||
+      !this.child ||
+      this.child.exitCode !== null ||
+      this.child.killed ||
+      !stdin ||
+      stdin.destroyed ||
+      stdin.writableEnded ||
+      stdin.writableFinished ||
+      !stdin.writable
+    ) {
+      throw new Error(
+        this.stopping
+          ? `Sidecar đang đóng khi gọi ${method}`
+          : `Sidecar chưa kết nối khi gọi ${method}`
+      );
     }
 
     const id = this.nextId++;
@@ -510,16 +556,26 @@ export class SidecarClient {
         timer
       });
 
-      this.child!.stdin.write(payload, 'utf8', (err) => {
-        if (err) {
-          const pendingReq = this.pending.get(id);
-          if (pendingReq) {
-            clearTimeout(pendingReq.timer);
-            this.pending.delete(id);
-            rejectCall(new Error(`Không ghi được stdin Sidecar (${method}): ${err.message}`));
+      try {
+        stdin.write(payload, 'utf8', (err) => {
+          if (err) {
+            const pendingReq = this.pending.get(id);
+            if (pendingReq) {
+              clearTimeout(pendingReq.timer);
+              this.pending.delete(id);
+              rejectCall(new Error(`Không ghi được stdin Sidecar (${method}): ${err.message}`));
+            }
           }
-        }
-      });
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        rejectCall(
+          new Error(
+            `Không ghi được stdin Sidecar (${method}): ${err instanceof Error ? err.message : String(err)}`
+          )
+        );
+      }
     });
   }
 
@@ -563,6 +619,19 @@ export class SidecarClient {
     shopName?: string | null;
   }): Promise<{ updated: boolean }> {
     return this.call<{ updated: boolean }>('shops.updateShopInfo', params);
+  }
+
+  async addManualShop(input: AddManualShopInput): Promise<DiscoveredShopDto> {
+    const res = await this.call<{ shop: DiscoveredShopDto }>('shops.addManual', input);
+    return res.shop;
+  }
+
+  deleteShop(profileId: number, discoveredShopId: number): Promise<{ deleted: boolean }> {
+    return this.call<{ deleted: boolean }>('shops.delete', { profileId, discoveredShopId });
+  }
+
+  forgetPinnedShops(profileId: number): Promise<{ deletedCount: number }> {
+    return this.call<{ deletedCount: number }>('shops.forgetPinned', { profileId });
   }
 
   getHubConfig(): Promise<HubConfigDto> {
@@ -1101,27 +1170,23 @@ export class SidecarClient {
     );
   }
 
-  ordersLeaseReserve(profileId: number): Promise<OrdersLeaseReserveResultDto> {
-    return this.call<OrdersLeaseReserveResultDto>(
-      'orders.leaseReserve',
-      { profileId },
-      20_000
-    );
+  ordersGetNotifyConfig(): Promise<OrdersNotifyConfigDto> {
+    return this.call<OrdersNotifyConfigDto>('orders.getNotifyConfig', {}, 15_000);
   }
 
-  ordersLeaseHeartbeat(profileId: number): Promise<OrdersLeaseHeartbeatResultDto> {
-    return this.call<OrdersLeaseHeartbeatResultDto>(
-      'orders.leaseHeartbeat',
-      { profileId },
-      15_000
-    );
+  ordersSaveNotifyConfig(
+    input: OrdersSaveNotifyConfigInput
+  ): Promise<OrdersSaveNotifyConfigResultDto> {
+    return this.call<OrdersSaveNotifyConfigResultDto>('orders.saveNotifyConfig', input, 15_000);
   }
 
-  ordersLeaseRelease(profileId: number): Promise<OrdersLeaseReleaseResultDto> {
-    return this.call<OrdersLeaseReleaseResultDto>(
-      'orders.leaseRelease',
-      { profileId },
-      15_000
+  ordersTestNotifyWebhook(
+    input: OrdersTestNotifyWebhookInput
+  ): Promise<OrdersTestNotifyWebhookResultDto> {
+    return this.call<OrdersTestNotifyWebhookResultDto>(
+      'orders.testNotifyWebhook',
+      input,
+      35_000
     );
   }
 
@@ -1257,9 +1322,122 @@ export class SidecarClient {
     return this.call<HarvestDownloadVideoResultDto>('harvest.downloadVideo', input, 180_000);
   }
 
+  // Harvest Buyer Accounts, KiotProxy Pool & Check Account RPC methods
+  harvestGetAccountsBundle(): Promise<HarvestAccountsBundleDto> {
+    return this.call<HarvestAccountsBundleDto>('harvest.getAccountsBundle', {}, 15_000);
+  }
+
+  harvestSaveAccount(input: HarvestSaveBuyerAccountInput): Promise<HarvestBuyerAccountDto> {
+    return this.call<HarvestBuyerAccountDto>('harvest.saveAccount', input, 15_000);
+  }
+
+  harvestDeleteAccounts(accountIds: number[]): Promise<{ deleted: number }> {
+    return this.call<{ deleted: number }>('harvest.deleteAccounts', { accountIds }, 15_000);
+  }
+
+  harvestReenableAccounts(accountIds: number[]): Promise<{ updated: number }> {
+    return this.call<{ updated: number }>('harvest.reenableAccounts', { accountIds }, 15_000);
+  }
+
+  harvestMarkAccountState(input: HarvestMarkAccountStateInput): Promise<HarvestBuyerAccountDto> {
+    return this.call<HarvestBuyerAccountDto>('harvest.markAccountState', input, 15_000);
+  }
+
+  harvestBulkImportAccounts(
+    input: HarvestBulkImportAccountsInput
+  ): Promise<HarvestBulkImportAccountsResultDto> {
+    return this.call<HarvestBulkImportAccountsResultDto>(
+      'harvest.bulkImportAccounts',
+      input,
+      30_000
+    );
+  }
+
+  harvestImportLegacyAccounts(
+    customFilePath?: string | null
+  ): Promise<HarvestImportLegacyResultDto> {
+    return this.call<HarvestImportLegacyResultDto>(
+      'harvest.importLegacyAccounts',
+      { customFilePath: customFilePath ?? null },
+      30_000
+    );
+  }
+
+  harvestReadLegacyProfileCookies(
+    input: HarvestReadLegacyProfileCookiesInput = {}
+  ): Promise<HarvestReadLegacyProfileCookiesResultDto> {
+    return this.call<HarvestReadLegacyProfileCookiesResultDto>(
+      'harvest.readLegacyProfileCookies',
+      input,
+      60_000
+    );
+  }
+
+  harvestSaveProxyPool(input: HarvestSaveProxyPoolInput): Promise<HarvestSaveProxyPoolResultDto> {
+    return this.call<HarvestSaveProxyPoolResultDto>('harvest.saveProxyPool', input, 15_000);
+  }
+
+  harvestTestProxies(input: HarvestTestProxiesInput = {}): Promise<HarvestTestProxiesResultDto> {
+    return this.call<HarvestTestProxiesResultDto>('harvest.testProxies', input, 60_000);
+  }
+
+  harvestResolveAccountProxy(
+    input: HarvestResolveAccountProxyInput
+  ): Promise<HarvestResolveAccountProxyResultDto> {
+    return this.call<HarvestResolveAccountProxyResultDto>(
+      'harvest.resolveAccountProxy',
+      input,
+      35_000
+    );
+  }
+
+  harvestAcquireFreshCheckProxy(
+    input: HarvestAcquireCheckProxyInput
+  ): Promise<HarvestAcquireCheckProxyResultDto> {
+    return this.call<HarvestAcquireCheckProxyResultDto>(
+      'harvest.acquireFreshCheckProxy',
+      input,
+      35_000
+    );
+  }
+
+  harvestGetCheckSettings(): Promise<HarvestCheckSettingsDto> {
+    return this.call<HarvestCheckSettingsDto>('harvest.getCheckSettings', {}, 15_000);
+  }
+
+  harvestSaveCheckSettings(input: HarvestCheckSettingsDto): Promise<HarvestCheckSettingsDto> {
+    return this.call<HarvestCheckSettingsDto>('harvest.saveCheckSettings', input, 15_000);
+  }
+
+  async harvestListCheckOk(): Promise<HarvestCheckOkRowDto[]> {
+    const res = await this.call<{ rows: HarvestCheckOkRowDto[] }>('harvest.listCheckOk', {}, 15_000);
+    return res.rows ?? [];
+  }
+
+  harvestRecordCheckOk(input: HarvestRecordCheckOkInput): Promise<HarvestCheckOkRowDto> {
+    return this.call<HarvestCheckOkRowDto>('harvest.recordCheckOk', input, 15_000);
+  }
+
+  harvestDeleteCheckOk(ids: number[]): Promise<{ deleted: number }> {
+    return this.call<{ deleted: number }>('harvest.deleteCheckOk', { ids }, 15_000);
+  }
+
+  async harvestPromoteCheckOk(ids: number[]): Promise<HarvestPromoteCheckOkItemDto[]> {
+    const res = await this.call<{ items: HarvestPromoteCheckOkItemDto[] }>(
+      'harvest.promoteCheckOk',
+      { ids },
+      30_000
+    );
+    return res.items ?? [];
+  }
+
   // Stage 6 Orders dashboard, auto-loop & Hub command RPC methods
   ordersGetDashboardStats(input: OrdersDashboardStatsInput): Promise<OrdersDashboardStatsDto> {
     return this.call<OrdersDashboardStatsDto>('orders.getDashboardStats', input, 30_000);
+  }
+
+  ordersGetPreparedByDay(input: OrdersPreparedByDayInput): Promise<OrdersPreparedByDayResultDto> {
+    return this.call<OrdersPreparedByDayResultDto>('orders.getPreparedByDay', input, 30_000);
   }
 
   ordersGetAutoLoopSettings(): Promise<OrdersAutoLoopSettingsDto> {

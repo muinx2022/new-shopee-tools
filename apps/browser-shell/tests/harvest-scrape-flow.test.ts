@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import type {
-  BrowserProfileDto,
+  HarvestBuyerAccountDto,
   HarvestPlanRunResultDto,
+  HarvestResolveAccountProxyResultDto,
   HarvestSaveItemInput,
   HarvestSaveItemResultDto,
   HarvestSettingsDto,
@@ -32,16 +33,29 @@ import {
 } from '../src/main/flows/harvest-scrape-flow';
 import type { WebContents } from 'electron';
 
-function makeProfile(overrides: Partial<BrowserProfileDto> & { id: number }): BrowserProfileDto {
+function makeBuyerAccount(
+  overrides: Partial<HarvestBuyerAccountDto> & { id: number }
+): HarvestBuyerAccountDto {
   return {
-    name: `Harvest #${overrides.id}`,
-    lane: 'harvest',
-    loginType: 'direct',
-    subaccountUser: null,
-    proxyUrl: null,
-    notes: null,
-    partitionKey: `persist:harvest-${overrides.id}`,
-    shopCount: 0,
+    label: `Buyer #${overrides.id}`,
+    shopeeAccountLogin: `buyer${overrides.id}|secret|.shopee.vn=SPC_F=spcf-${overrides.id}`,
+    username: `buyer${overrides.id}`,
+    displayName: `Buyer #${overrides.id}`,
+    hasPassword: true,
+    hasSpcF: true,
+    openWithShopeeAccount: false,
+    kiotProxyKey: '',
+    region: 'random',
+    proxyType: 'http',
+    manualProxy: '',
+    requireProxy: false,
+    ownProxySummary: 'IP trực tiếp',
+    effectiveProxySummary: 'IP trực tiếp',
+    disabled: false,
+    lastError: null,
+    captchaUrl: null,
+    lastUsedTick: 0,
+    partitionKey: `persist:harvest-buyer-${overrides.id}`,
     createdAt: '2026-12-24T00:00:00Z',
     updatedAt: '2026-12-24T00:00:00Z',
     ...overrides
@@ -65,7 +79,12 @@ function makeSettings(overrides: Partial<HarvestSettingsDto> = {}): HarvestSetti
   };
 }
 
-function makeTodoRow(itemId: number, rowNumber: number, shopId = 1001, sheet = 'Sheet1'): HarvestTodoRowDto {
+function makeTodoRow(
+  itemId: number,
+  rowNumber: number,
+  shopId = 1001,
+  sheet = 'Sheet1'
+): HarvestTodoRowDto {
   return {
     sheetKey: sheet,
     sheet,
@@ -130,14 +149,20 @@ function makePlan(todoRows: HarvestTodoRowDto[]): HarvestPlanRunResultDto {
 }
 
 interface HarnessOptions {
-  profiles?: BrowserProfileDto[];
+  accounts?: HarvestBuyerAccountDto[];
   settings?: HarvestSettingsDto;
   plan?: HarvestPlanRunResultDto;
-  onNavigate?: (tabId: string, url: string, captureEvents: CdpPdpCaptureEvent[], navCount: number) => void;
+  onNavigate?: (
+    tabId: string,
+    url: string,
+    captureEvents: CdpPdpCaptureEvent[],
+    navCount: number
+  ) => void;
   onReload?: (tabId: string, captureEvents: CdpPdpCaptureEvent[]) => void;
   getTabUrl?: (tabId: string, currentUrl: string) => string;
   fetchImage?: (tabId: string, url: string) => Promise<HarvestTabImageFetchResult>;
   saveItem?: (input: HarvestSaveItemInput) => Promise<HarvestSaveItemResultDto>;
+  resolveProxy?: (accountId: number) => Promise<HarvestResolveAccountProxyResultDto>;
   pdpWaitMs?: number;
   pdpPollMs?: number;
   errorRecheckMs?: number;
@@ -153,12 +178,20 @@ function createHarness(opts: HarnessOptions) {
   const attentionCalls: Array<{ tabId: string; attention: 'login' | 'verify' }> = [];
   const reloadCalls: string[] = [];
   const disposedTabs: string[] = [];
+  const closedTabs: string[] = [];
   const sleepCalls: number[] = [];
   const savedItems: HarvestSaveItemInput[] = [];
-  const failureCalls: Array<{ link?: string | null; reason?: string | null; runId?: string | null; itemId?: number | null; shopId?: number | null }> = [];
+  const failureCalls: Array<{
+    link?: string | null;
+    reason?: string | null;
+    runId?: string | null;
+    itemId?: number | null;
+    shopId?: number | null;
+  }> = [];
   const savedMedia: unknown[] = [];
-  const openedTabs: Array<{ profileId: number; tabId: string }> = [];
+  const openedTabs: Array<{ profileId: number; partitionKey: string; tabId: string }> = [];
 
+  const accounts = opts.accounts ?? [makeBuyerAccount({ id: 1 })];
   const sidecar: HarvestSidecarApi = {
     harvestGetSettings: vi.fn(async () => opts.settings ?? makeSettings()),
     harvestPlanRun: vi.fn(async () => opts.plan ?? makePlan([])),
@@ -205,18 +238,52 @@ function createHarness(opts: HarnessOptions) {
       pending: 0,
       failed: 0,
       lastError: null
-    }))
+    })),
+    harvestGetAccountsBundle: vi.fn(async () => ({
+      accounts,
+      proxyPool: {
+        entries: [],
+        rawText: '',
+        region: 'random' as const,
+        proxyType: 'http' as const,
+        overrideAccountProxy: true,
+        kiotCount: 0,
+        staticCount: 0,
+        warnings: []
+      },
+      legacyAvailable: false,
+      legacySourceSummary: null
+    })),
+    harvestMarkAccountState: vi.fn(async (input) => {
+      const found = accounts.find((a) => a.id === input.accountId) ?? accounts[0];
+      return found;
+    }),
+    harvestResolveAccountProxy: vi.fn(async (input) => {
+      if (opts.resolveProxy) return opts.resolveProxy(input.accountId);
+      return {
+        ok: true,
+        source: 'direct' as const,
+        proxyUrl: null,
+        maskedProxy: 'IP trực tiếp',
+        realIp: null,
+        ttlSeconds: null,
+        isKeyFatal: false,
+        error: null
+      };
+    })
   };
 
   const deps: HarvestScrapeFlowDeps = {
     sidecar,
-    listProfiles: vi.fn(async () => opts.profiles ?? [makeProfile({ id: 1 })]),
     openTabForProfile: vi.fn(async (profile, initialUrl) => {
       const tabId = `tab-${++tabSeq}`;
       tabUrl.set(tabId, initialUrl);
       tabCaptures.set(tabId, []);
-      openedTabs.push({ profileId: profile.id, tabId });
+      openedTabs.push({ profileId: profile.id, partitionKey: profile.partitionKey, tabId });
       return { tabId };
+    }),
+    closeTab: vi.fn((tabId) => {
+      closedTabs.push(tabId);
     }),
     navigateTab: vi.fn(async (tabId, url) => {
       navCount++;
@@ -242,13 +309,19 @@ function createHarness(opts: HarnessOptions) {
         disposedTabs.push(tabId);
       }
     })),
-    fetchImageInTab: vi.fn(async (tabId: string, url: string): Promise<HarvestTabImageFetchResult> => {
-      if (opts.fetchImage) return opts.fetchImage(tabId, url);
-      return { ok: true, base64: 'AA==', contentType: 'image/jpeg', size: 1 };
-    }),
+    fetchImageInTab: vi.fn(
+      async (tabId: string, url: string): Promise<HarvestTabImageFetchResult> => {
+        if (opts.fetchImage) return opts.fetchImage(tabId, url);
+        return { ok: true, base64: 'AA==', contentType: 'image/jpeg', size: 1 };
+      }
+    ),
     markTabAttention: vi.fn((tabId, attention) => {
       attentionCalls.push({ tabId, attention });
     }),
+    ensureBuyerLoggedIn: vi.fn(async () => ({
+      outcome: 'logged_in' as const,
+      alreadyLoggedIn: true
+    })),
     sleep: async (ms) => {
       sleepCalls.push(ms);
       clock += ms;
@@ -267,6 +340,7 @@ function createHarness(opts: HarnessOptions) {
     attentionCalls,
     reloadCalls,
     disposedTabs,
+    closedTabs,
     sleepCalls,
     savedItems,
     failureCalls,
@@ -277,7 +351,9 @@ function createHarness(opts: HarnessOptions) {
 
 describe('harvest-pdp-core', () => {
   it('extractProductIds parses all supported Shopee URL formats and ignores wifi i.2.4G', () => {
-    expect(extractProductIds('https://shopee.vn/Wifi-i.2.4G-Router-i.12345.67890?sp_atk=abc')).toEqual({
+    expect(
+      extractProductIds('https://shopee.vn/Wifi-i.2.4G-Router-i.12345.67890?sp_atk=abc')
+    ).toEqual({
       shopId: '12345',
       itemId: '67890'
     });
@@ -301,17 +377,23 @@ describe('harvest-pdp-core', () => {
   });
 
   it('checkPdpBody handles error 0/null/undefined, bot block 90309999, and item mismatch', () => {
-    expect(checkPdpBody(JSON.stringify({ error: 0, data: { item: { item_id: 99, shop_id: 10 } } }), '99')).toEqual({
+    expect(
+      checkPdpBody(JSON.stringify({ error: 0, data: { item: { item_id: 99, shop_id: 10 } } }), '99')
+    ).toEqual({
       ok: true,
       itemId: '99',
       shopId: '10'
     });
-    expect(checkPdpBody(JSON.stringify({ error: null, data: { item: { item_id: '99' } } }), 99)).toEqual({
+    expect(
+      checkPdpBody(JSON.stringify({ error: null, data: { item: { item_id: '99' } } }), 99)
+    ).toEqual({
       ok: true,
       itemId: '99',
       shopId: null
     });
-    expect(checkPdpBody(JSON.stringify({ data: { item: { item_id: 99, shop_id: 12 } } }))).toEqual({
+    expect(
+      checkPdpBody(JSON.stringify({ data: { item: { item_id: 99, shop_id: 12 } } }))
+    ).toEqual({
       ok: true,
       itemId: '99',
       shopId: '12'
@@ -325,7 +407,9 @@ describe('harvest-pdp-core', () => {
       ok: false,
       reason: 'error=2'
     });
-    expect(checkPdpBody(JSON.stringify({ error: 0, data: { item: { item_id: 88 } } }), 99)).toEqual({
+    expect(
+      checkPdpBody(JSON.stringify({ error: 0, data: { item: { item_id: 88 } } }), 99)
+    ).toEqual({
       ok: false,
       reason: 'item-mismatch(88)'
     });
@@ -386,7 +470,9 @@ describe('harvest-pdp-core', () => {
 
     expect(isVerifyOrTrafficUrl('https://shopee.vn/verify/captcha')).toBe(true);
     expect(isVerifyOrTrafficUrl('https://shopee.vn/verify/traffic/error')).toBe(true);
-    expect(isVerifyOrTrafficUrl('https://shopee.vn/buyer/login?next=%2Fverify%2Fcaptcha')).toBe(false);
+    expect(isVerifyOrTrafficUrl('https://shopee.vn/buyer/login?next=%2Fverify%2Fcaptcha')).toBe(
+      false
+    );
     expect(isShopeeProductUrl('https://shopee.vn/ao-thun-i.100.200')).toBe(true);
     expect(isShopeeProductUrl('https://shopee.vn/verify/captcha')).toBe(false);
   });
@@ -400,7 +486,12 @@ describe('runHarvestScrapeFlow', () => {
       plan: makePlan([row1]),
       settings: makeSettings({ restMinSeconds: 2, restMaxSeconds: 2 }),
       onNavigate: (_tabId, url, buf) => {
-        buf.push({ url: 'https://shopee.vn/api/v4/pdp/get_pc?item_id=10001', status: 200, body: makePdpJson(10001), receivedAtMs: 1 });
+        buf.push({
+          url: 'https://shopee.vn/api/v4/pdp/get_pc?item_id=10001',
+          status: 200,
+          body: makePdpJson(10001),
+          receivedAtMs: 1
+        });
         expect(url).toBe(row1.link);
       },
       saveItem: async () => ({
@@ -425,7 +516,7 @@ describe('runHarvestScrapeFlow', () => {
       })
     });
 
-    const result = await runHarvestScrapeFlow({ profileIds: [1] }, h.deps);
+    const result = await runHarvestScrapeFlow({ accountIds: [1] }, h.deps);
 
     expect(result.ok).toBe(true);
     expect(result.saved).toBe(1);
@@ -437,6 +528,9 @@ describe('runHarvestScrapeFlow', () => {
     expect(h.savedMedia).toHaveLength(1);
     expect(h.sidecar.harvestFlushOutbox).toHaveBeenCalledTimes(1);
     expect(h.disposedTabs).toHaveLength(1);
+    expect(h.closedTabs).toHaveLength(1);
+    expect(h.openedTabs[0].profileId).toBe(-1);
+    expect(h.openedTabs[0].partitionKey).toBe('persist:harvest-buyer-1');
   });
 
   it('timeout on first wait reloads tab ONCE and recovers when reload captures get_pc', async () => {
@@ -444,11 +538,16 @@ describe('runHarvestScrapeFlow', () => {
     const h = createHarness({
       plan: makePlan([row1]),
       onReload: (_tabId, buf) => {
-        buf.push({ url: 'https://shopee.vn/api/v4/pdp/get_pc?item_id=20001', status: 200, body: makePdpJson(20001), receivedAtMs: 2 });
+        buf.push({
+          url: 'https://shopee.vn/api/v4/pdp/get_pc?item_id=20001',
+          status: 200,
+          body: makePdpJson(20001),
+          receivedAtMs: 2
+        });
       }
     });
 
-    const result = await runHarvestScrapeFlow({ profileIds: [1] }, h.deps);
+    const result = await runHarvestScrapeFlow({ accountIds: [1] }, h.deps);
 
     expect(result.ok).toBe(true);
     expect(result.saved).toBe(1);
@@ -457,41 +556,48 @@ describe('runHarvestScrapeFlow', () => {
     expect(h.failureCalls).toHaveLength(0);
   });
 
-  it('/buyer/login marks profile loginRequired, rotates to healthy profile, and NEVER calls recordFailure', async () => {
+  it('/buyer/login marks account loginRequired/quarantined, rotates to healthy buyer account, and NEVER calls recordFailure', async () => {
     const row1 = makeTodoRow(30001, 1);
     let firstTabId: string | null = null;
     const h = createHarness({
-      profiles: [makeProfile({ id: 1 }), makeProfile({ id: 2 })],
+      accounts: [makeBuyerAccount({ id: 1 }), makeBuyerAccount({ id: 2 })],
       plan: makePlan([row1]),
       onNavigate: (tabId, _url, buf) => {
         if (!firstTabId) {
           firstTabId = tabId;
           return;
         }
-        buf.push({ url: 'https://shopee.vn/api/v4/pdp/get_pc?item_id=30001', status: 200, body: makePdpJson(30001), receivedAtMs: 3 });
+        buf.push({
+          url: 'https://shopee.vn/api/v4/pdp/get_pc?item_id=30001',
+          status: 200,
+          body: makePdpJson(30001),
+          receivedAtMs: 3
+        });
       },
       getTabUrl: (tabId, cur) =>
         tabId === firstTabId ? 'https://shopee.vn/buyer/login?next=product' : cur
     });
 
-    const result = await runHarvestScrapeFlow({ profileIds: [1, 2] }, h.deps);
+    const result = await runHarvestScrapeFlow({ accountIds: [1, 2] }, h.deps);
 
     expect(result.ok).toBe(true);
     expect(result.saved).toBe(1);
     expect(result.failed).toBe(0);
     expect(result.loginRequiredProfileIds).toEqual([1]);
+    expect(result.quarantinedAccountIds).toEqual([1]);
     expect(h.attentionCalls).toEqual([{ tabId: 'tab-1', attention: 'login' }]);
     expect(h.failureCalls).toHaveLength(0);
     expect(h.savedItems[0].accountId).toBe('2');
+    expect(h.closedTabs).not.toContain('tab-1');
   });
 
-  it('stops cleanly on /verify URL or error=90309999 without calling recordFailure', async () => {
+  it('stops cleanly on /verify URL or error=90309999 on last remaining account without calling recordFailure', async () => {
     const row1 = makeTodoRow(40001, 1);
     const hVerify = createHarness({
       plan: makePlan([row1]),
       getTabUrl: () => 'https://shopee.vn/verify/captcha'
     });
-    const resVerify = await runHarvestScrapeFlow({ profileIds: [1] }, hVerify.deps);
+    const resVerify = await runHarvestScrapeFlow({ accountIds: [1] }, hVerify.deps);
     expect(resVerify.ok).toBe(false);
     expect(resVerify.blockedByVerify).toBe(true);
     expect(hVerify.attentionCalls).toEqual([{ tabId: 'tab-1', attention: 'verify' }]);
@@ -508,7 +614,7 @@ describe('runHarvestScrapeFlow', () => {
         });
       }
     });
-    const resBot = await runHarvestScrapeFlow({ profileIds: [1] }, hBot.deps);
+    const resBot = await runHarvestScrapeFlow({ accountIds: [1] }, hBot.deps);
     expect(resBot.ok).toBe(false);
     expect(resBot.blockedByVerify).toBe(true);
     expect(hBot.attentionCalls).toEqual([{ tabId: 'tab-1', attention: 'verify' }]);
@@ -517,11 +623,6 @@ describe('runHarvestScrapeFlow', () => {
 
   it('fails closed when redactPrivate throws: never calls saveItem and records failure', async () => {
     const row1 = makeTodoRow(50001, 1);
-    // Valid JSON.parse result with duplicate key structure that triggers overlapping/invalid edge case:
-    // Actually easiest deterministic trigger: raw body containing unescaped bad control inside custom?
-    // Wait: redactPrivate throws on overlapping rules or bad key/escape; trigger via escaped invalid surrogate?
-    // Even simpler: mock JSON body where data.account key contains escaped unicode that produces bad JSON when parsed as rawKey,
-    // wait JSON.parse checks validity first. Instead use a spy on harvest-pdp-core.redactPrivate?
     const core = await import('../src/main/flows/harvest-pdp-core');
     const spy = vi.spyOn(core, 'redactPrivate').mockImplementationOnce(() => {
       throw new Error('redact-failed: simulated');
@@ -531,11 +632,16 @@ describe('runHarvestScrapeFlow', () => {
       const h = createHarness({
         plan: makePlan([row1]),
         onNavigate: (_tabId, _url, buf) => {
-          buf.push({ url: 'https://shopee.vn/api/v4/pdp/get_pc?item_id=50001', status: 200, body: makePdpJson(50001), receivedAtMs: 5 });
+          buf.push({
+            url: 'https://shopee.vn/api/v4/pdp/get_pc?item_id=50001',
+            status: 200,
+            body: makePdpJson(50001),
+            receivedAtMs: 5
+          });
         }
       });
 
-      const result = await runHarvestScrapeFlow({ profileIds: [1] }, h.deps);
+      const result = await runHarvestScrapeFlow({ accountIds: [1] }, h.deps);
 
       expect(result.saved).toBe(0);
       expect(result.failed).toBe(1);
@@ -581,7 +687,7 @@ describe('runHarvestScrapeFlow', () => {
       })
     });
 
-    const result = await runHarvestScrapeFlow({ profileIds: [1] }, h.deps);
+    const result = await runHarvestScrapeFlow({ accountIds: [1] }, h.deps);
 
     expect(result.failed).toBe(1);
     expect(result.rejected).toBe(1);
@@ -592,7 +698,7 @@ describe('runHarvestScrapeFlow', () => {
     expect(h.failureCalls[1].reason).toBe('permanent-invalid-item');
   });
 
-  it('rotates across harvest profiles every rowsPerAccount items and ignores non-harvest profiles', async () => {
+  it('rotates across Buyer accounts in LRU order every rowsPerAccount items and skips disabled/missing IDs', async () => {
     const rows = [
       makeTodoRow(70001, 1),
       makeTodoRow(70002, 2),
@@ -600,10 +706,10 @@ describe('runHarvestScrapeFlow', () => {
       makeTodoRow(70004, 4)
     ];
     const h = createHarness({
-      profiles: [
-        makeProfile({ id: 99, lane: 'xem' }),
-        makeProfile({ id: 1, lane: 'harvest' }),
-        makeProfile({ id: 2, lane: 'harvest' })
+      accounts: [
+        makeBuyerAccount({ id: 99, lastUsedTick: 10 }),
+        makeBuyerAccount({ id: 1, lastUsedTick: 2 }),
+        makeBuyerAccount({ id: 2, disabled: true, lastUsedTick: 0 })
       ],
       settings: makeSettings({ rowsPerAccount: 2 }),
       plan: makePlan(rows),
@@ -618,11 +724,15 @@ describe('runHarvestScrapeFlow', () => {
       }
     });
 
-    const result = await runHarvestScrapeFlow({ profileIds: [99, 1, 2] }, h.deps);
+    const result = await runHarvestScrapeFlow({ accountIds: [999, 99, 1, 2] }, h.deps);
 
     expect(result.ok).toBe(true);
     expect(result.saved).toBe(4);
-    expect(h.savedItems.map((x) => x.accountId)).toEqual(['1', '1', '2', '2']);
+    expect(h.savedItems.map((x) => x.accountId)).toEqual(['1', '1', '99', '99']);
+    expect(h.openedTabs.map((t) => ({ id: t.profileId, pk: t.partitionKey }))).toEqual([
+      { id: -1, pk: 'persist:harvest-buyer-1' },
+      { id: -99, pk: 'persist:harvest-buyer-99' }
+    ]);
   });
 
   it('stops cleanly when AbortSignal is aborted mid-run and returns idle status helper defaults', async () => {
@@ -644,7 +754,7 @@ describe('runHarvestScrapeFlow', () => {
       }
     });
 
-    const result = await runHarvestScrapeFlow({ profileIds: [1] }, h.deps);
+    const result = await runHarvestScrapeFlow({ accountIds: [1] }, h.deps);
 
     expect(result.ok).toBe(false);
     expect(result.running).toBe(false);
@@ -682,7 +792,10 @@ describe('runHarvestScrapeFlow', () => {
           listeners.set(event, [...(listeners.get(event) ?? []), fn]);
         }),
         removeListener: vi.fn((event: string, fn: Listener) => {
-          listeners.set(event, (listeners.get(event) ?? []).filter((f) => f !== fn));
+          listeners.set(
+            event,
+            (listeners.get(event) ?? []).filter((f) => f !== fn)
+          );
         })
       }
     } as unknown as WebContents;
@@ -722,5 +835,247 @@ describe('runHarvestScrapeFlow', () => {
     handle.dispose();
     expect(listeners.get('message') ?? []).toHaveLength(0);
     expect(() => handle.dispose()).not.toThrow();
+  });
+
+  it('runs 2 accounts concurrently when parallelCount is 2 and saves all rows without duplicates', async () => {
+    const accounts = [
+      makeBuyerAccount({ id: 10, lastUsedTick: 1 }),
+      makeBuyerAccount({ id: 20, lastUsedTick: 2 }),
+      makeBuyerAccount({ id: 30, lastUsedTick: 3 })
+    ];
+    const rows = [
+      makeTodoRow(1001, 1),
+      makeTodoRow(1002, 2),
+      makeTodoRow(1003, 3),
+      makeTodoRow(1004, 4)
+    ];
+
+    let activeNavs = 0;
+    let maxActiveNavs = 0;
+    const savedRows: number[] = [];
+    const h = createHarness({
+      accounts,
+      settings: makeSettings({ parallelCount: 2, rowsPerAccount: 10 }),
+      plan: makePlan(rows),
+      onNavigate: (_tabId, url, events) => {
+        activeNavs++;
+        if (activeNavs > maxActiveNavs) maxActiveNavs = activeNavs;
+        const m = url.match(/\.(\d+)$/);
+        const itemId = m ? Number(m[1]) : 1001;
+        events.push({
+          url: `https://shopee.vn/api/v4/pdp/get_pc?item_id=${itemId}`,
+          status: 200,
+          body: makePdpJson(itemId),
+          receivedAtMs: Date.now()
+        });
+      }
+    });
+
+    const origSave = h.sidecar.harvestSaveItem;
+    h.sidecar.harvestSaveItem = vi.fn(async (input: HarvestSaveItemInput) => {
+      savedRows.push(input.rowNumber);
+      await new Promise((r) => setTimeout(r, 15));
+      activeNavs = Math.max(0, activeNavs - 1);
+      return origSave(input);
+    });
+
+    const origNav = h.deps.navigateTab;
+    h.deps.navigateTab = vi.fn(async (tabId, url) => {
+      await origNav(tabId, url);
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    const status = await runHarvestScrapeFlow(
+      { sheetKeys: ['Sheet1'], parallelCount: 2 },
+      h.deps
+    );
+
+    expect(status.ok).toBe(true);
+    expect(status.parallelCount).toBe(2);
+    expect(status.saved).toBe(4);
+    expect(maxActiveNavs).toBe(2);
+    expect(savedRows.sort((a, b) => a - b)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('clamps parallelCount to healthyAccounts.length', async () => {
+    const accounts = [makeBuyerAccount({ id: 1, lastUsedTick: 1 })];
+    const rows = [makeTodoRow(2001, 1), makeTodoRow(2002, 2), makeTodoRow(2003, 3)];
+
+    const h = createHarness({
+      accounts,
+      settings: makeSettings({ parallelCount: 5 }),
+      plan: makePlan(rows),
+      onNavigate: (_tabId, url, events) => {
+        const m = url.match(/\.(\d+)$/);
+        const itemId = m ? Number(m[1]) : 2001;
+        events.push({
+          url: `https://shopee.vn/api/v4/pdp/get_pc?item_id=${itemId}`,
+          status: 200,
+          body: makePdpJson(itemId),
+          receivedAtMs: Date.now()
+        });
+      }
+    });
+
+    const status = await runHarvestScrapeFlow(
+      { sheetKeys: ['Sheet1'], parallelCount: 5 },
+      h.deps
+    );
+
+    expect(status.ok).toBe(true);
+    expect(status.parallelCount).toBe(1);
+    expect(status.saved).toBe(3);
+  });
+
+  it('persists errored account state and emits updated flags immediately on login expiry and /verify/traffic', async () => {
+    const accounts = [
+      makeBuyerAccount({ id: 1, lastUsedTick: 1 }),
+      makeBuyerAccount({ id: 2, lastUsedTick: 2 })
+    ];
+    const rows = [makeTodoRow(3001, 1)];
+
+    const emittedFlags: Array<{ failed: number[]; quarantined: number[]; loginReq: number[] }> = [];
+    let currentMockUrl = 'https://shopee.vn/buyer/login';
+    const h = createHarness({
+      accounts,
+      settings: makeSettings({ parallelCount: 1 }),
+      plan: makePlan(rows),
+      getTabUrl: () => currentMockUrl,
+      onNavigate: (_tabId, _url, _events, navCount) => {
+        if (navCount === 1) {
+          currentMockUrl = 'https://shopee.vn/buyer/login';
+        } else {
+          currentMockUrl = 'https://shopee.vn/verify/traffic?x=1';
+        }
+      }
+    });
+
+    h.deps.onStatusChange = (st) => {
+      emittedFlags.push({
+        failed: [...(st.failedAccountIds ?? [])],
+        quarantined: [...(st.quarantinedAccountIds ?? [])],
+        loginReq: [...(st.loginRequiredProfileIds ?? [])]
+      });
+    };
+
+    const status = await runHarvestScrapeFlow(
+      { sheetKeys: ['Sheet1'], parallelCount: 1 },
+      h.deps
+    );
+
+    expect(status.ok).toBe(false);
+    expect(h.sidecar.harvestMarkAccountState).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: 1,
+        lastError: expect.stringContaining('Phiên đăng nhập hết hạn')
+      })
+    );
+    expect(h.sidecar.harvestMarkAccountState).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: 2,
+        lastError: expect.stringContaining('verify')
+      })
+    );
+    expect(
+      emittedFlags.some((f) => f.loginReq.includes(1) && f.quarantined.includes(1))
+    ).toBe(true);
+    expect(status.failedAccountIds).toContain(2);
+  });
+
+  it('marks checked-out account lastUsed immediately even if aborted mid-row before saving', async () => {
+    const controller = new AbortController();
+    const accounts = [
+      makeBuyerAccount({ id: 101, lastUsedTick: 1 }),
+      makeBuyerAccount({ id: 102, lastUsedTick: 2 })
+    ];
+    const rows = [makeTodoRow(4001, 1)];
+
+    const h = createHarness({
+      accounts,
+      settings: makeSettings({ parallelCount: 1 }),
+      plan: makePlan(rows),
+      signal: controller.signal,
+      onNavigate: () => {
+        controller.abort();
+      }
+    });
+
+    const status = await runHarvestScrapeFlow(
+      { sheetKeys: ['Sheet1'], parallelCount: 1 },
+      h.deps
+    );
+
+    expect(status.ok).toBe(false);
+    expect(status.saved).toBe(0);
+    expect(h.sidecar.harvestMarkAccountState).toHaveBeenCalledWith({
+      accountId: 101,
+      touchLastUsed: true
+    });
+  });
+
+  it('evicts an active account mid-wait, requeues its row without stopping the run, and completes on next account', async () => {
+    const accounts = [
+      makeBuyerAccount({ id: 11, lastUsedTick: 1 }),
+      makeBuyerAccount({ id: 22, lastUsedTick: 2 })
+    ];
+    const rows = [makeTodoRow(5001, 1)];
+    let evictFn: ((accountId: number, reason: string) => boolean) | null = null;
+    let navCount = 0;
+
+    const h = createHarness({
+      accounts,
+      settings: makeSettings({ parallelCount: 1 }),
+      plan: makePlan(rows),
+      onNavigate: (_tabId, url, events) => {
+        navCount++;
+        if (navCount === 1) {
+          // Wait for eviction while acc 11 is polling
+          setTimeout(() => {
+            evictFn?.(11, '403');
+          }, 15);
+        } else {
+          const m = url.match(/\.(\d+)$/);
+          const itemId = m ? Number(m[1]) : 5001;
+          events.push({
+            url: `https://shopee.vn/api/v4/pdp/get_pc?item_id=${itemId}`,
+            status: 200,
+            body: makePdpJson(itemId),
+            receivedAtMs: Date.now()
+          });
+        }
+      }
+    });
+
+    h.deps.registerEvictAccount = (fn) => {
+      evictFn = fn;
+    };
+    h.deps.sleep = (ms, signal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error('Đã dừng'));
+          return;
+        }
+        const t = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, Math.min(ms, 20));
+        const onAbort = () => {
+          clearTimeout(t);
+          reject(new Error('Đã dừng'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+
+    const status = await runHarvestScrapeFlow(
+      { sheetKeys: ['Sheet1'], parallelCount: 1 },
+      h.deps
+    );
+
+    expect(status.ok).toBe(true);
+    expect(status.saved).toBe(1);
+    expect(status.quarantinedAccountIds).toContain(11);
+    expect(h.sidecar.harvestSaveItem).toHaveBeenCalledWith(
+      expect.objectContaining({ accountId: '22', rowNumber: 1 })
+    );
   });
 });

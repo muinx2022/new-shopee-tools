@@ -12,6 +12,10 @@ public sealed partial class SidecarDb
     public const string SettingKeyOrdersAutoLoop = "orders_auto_loop_settings";
     public const string SettingKeyOrdersSeenHubCommandIds = "orders_seen_hub_command_ids";
     public const int MaxSeenHubCommandIds = 200;
+    public const string SettingKeyNotifyWebhookLoiApp = "notify_webhook_url_loi_app";
+    public const string SettingKeyNotifyWebhookDonMoi = "notify_webhook_url_don_moi";
+    public const string SettingKeyNotifyWebhookDonTra = "notify_webhook_url_don_tra";
+    public const string SettingKeyNotifyWebhookUpdatedAt = "notify_webhook_updated_at";
 
     private static void InitializeOrdersSchema(SqliteConnection conn)
     {
@@ -775,7 +779,8 @@ public sealed partial class SidecarDb
         bool docDuSau,
         int? totalCount,
         string? sotLyDo,
-        out ShopReturnStateRecord finalState)
+        out ShopReturnStateRecord finalState,
+        ICollection<(string MaDon, string MaYeuCau)>? insertedPairs = null)
     {
         var nowStr = nowUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
         var normShopId = NullIfEmpty(shopId);
@@ -880,6 +885,7 @@ public sealed partial class SidecarDb
                 ins.Parameters.AddWithValue("@now", nowStr);
                 ins.ExecuteNonQuery();
                 inserted++;
+                insertedPairs?.Add((sn, code));
             }
             else
             {
@@ -1352,7 +1358,8 @@ public sealed partial class SidecarDb
                 IntervalMinutes: 15,
                 ProfileIds: [],
                 AutoPushDirectory: true,
-                EnableHubCommands: false);
+                EnableHubCommands: false,
+                ParallelCount: 1);
         }
 
         try
@@ -1360,7 +1367,7 @@ public sealed partial class SidecarDb
             var parsed = JsonSerializer.Deserialize<OrdersAutoLoopSettingsDto>(raw, SidecarJson.Options);
             if (parsed is null)
             {
-                return new OrdersAutoLoopSettingsDto(false, 15, [], true, false);
+                return new OrdersAutoLoopSettingsDto(false, 15, [], true, false, 1);
             }
 
             return new OrdersAutoLoopSettingsDto(
@@ -1368,11 +1375,12 @@ public sealed partial class SidecarDb
                 IntervalMinutes: Math.Clamp(parsed.IntervalMinutes <= 0 ? 15 : parsed.IntervalMinutes, 1, 1440),
                 ProfileIds: NormalizeProfileIds(parsed.ProfileIds),
                 AutoPushDirectory: parsed.AutoPushDirectory,
-                EnableHubCommands: parsed.EnableHubCommands);
+                EnableHubCommands: parsed.EnableHubCommands,
+                ParallelCount: Math.Clamp(parsed.ParallelCount <= 0 ? 1 : parsed.ParallelCount, 1, 4));
         }
         catch (JsonException)
         {
-            return new OrdersAutoLoopSettingsDto(false, 15, [], true, false);
+            return new OrdersAutoLoopSettingsDto(false, 15, [], true, false, 1);
         }
     }
 
@@ -1384,7 +1392,8 @@ public sealed partial class SidecarDb
             IntervalMinutes: Math.Clamp(input.IntervalMinutes, 1, 1440),
             ProfileIds: NormalizeProfileIds(input.ProfileIds),
             AutoPushDirectory: input.AutoPushDirectory,
-            EnableHubCommands: input.EnableHubCommands);
+            EnableHubCommands: input.EnableHubCommands,
+            ParallelCount: Math.Clamp(input.ParallelCount <= 0 ? 1 : input.ParallelCount, 1, 4));
         SetAppSetting(SettingKeyOrdersAutoLoop, JsonSerializer.Serialize(normalized, SidecarJson.Options));
         return normalized;
     }
@@ -1450,7 +1459,7 @@ public sealed partial class SidecarDb
         var normShopId = NullIfEmpty(req.ShopId);
         if (normShopId is not null)
         {
-            where.Append(" AND shop_id = @shopId");
+            where.Append(" AND rc.shop_id = @shopId");
             countCmd.Parameters.AddWithValue("@shopId", normShopId);
             dataCmd.Parameters.AddWithValue("@shopId", normShopId);
         }
@@ -1458,34 +1467,36 @@ public sealed partial class SidecarDb
         var normRowKey = NullIfEmpty(req.ShopRowKey);
         if (normRowKey is not null)
         {
-            where.Append(" AND shop_row_key = @shopRowKey");
+            where.Append(" AND rc.shop_row_key = @shopRowKey");
             countCmd.Parameters.AddWithValue("@shopRowKey", normRowKey);
             dataCmd.Parameters.AddWithValue("@shopRowKey", normRowKey);
         }
+
+        AppendReturnCodesProfileFilter(where, req.ProfileId, "rc", countCmd, dataCmd);
 
         var q = NullIfEmpty(req.Search);
         if (q is not null)
         {
             var pattern = "%" + EscapeLikePattern(q) + "%";
             where.Append("""
-                 AND (return_code LIKE @q ESCAPE '\'
-                   OR order_sn LIKE @q ESCAPE '\'
-                   OR buyer_name LIKE @q ESCAPE '\'
-                   OR reason LIKE @q ESCAPE '\')
+                 AND (rc.return_code LIKE @q ESCAPE '\'
+                   OR rc.order_sn LIKE @q ESCAPE '\'
+                   OR rc.buyer_name LIKE @q ESCAPE '\'
+                   OR rc.reason LIKE @q ESCAPE '\')
                 """);
             countCmd.Parameters.AddWithValue("@q", pattern);
             dataCmd.Parameters.AddWithValue("@q", pattern);
         }
 
-        countCmd.CommandText = "SELECT COUNT(*) FROM return_codes" + where + ";";
+        countCmd.CommandText = "SELECT COUNT(*) FROM return_codes rc" + where + ";";
         var total = Convert.ToInt32(countCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
 
         dataCmd.CommandText = $"""
-            SELECT return_code, order_sn, shop_key, shop_id, shop_row_key, shop_name, shop_login,
-                   status, reason, buyer_name, request_date, first_seen_at, last_seen_at
-            FROM return_codes
+            SELECT rc.return_code, rc.order_sn, rc.shop_key, rc.shop_id, rc.shop_row_key, rc.shop_name, rc.shop_login,
+                   rc.status, rc.reason, rc.buyer_name, rc.request_date, rc.first_seen_at, rc.last_seen_at
+            FROM return_codes rc
             {where}
-            ORDER BY last_seen_at DESC, return_code ASC
+            ORDER BY rc.last_seen_at DESC, rc.return_code ASC
             LIMIT @limit OFFSET @offset;
             """;
         dataCmd.Parameters.AddWithValue("@limit", limit);
@@ -1702,21 +1713,46 @@ public sealed partial class SidecarDb
             cmd.Parameters.AddWithValue("@shopRowKey", normRowKey);
         }
 
-        if (profileId is > 0)
-        {
-            sql.Append("""
-                 AND EXISTS (
-                    SELECT 1 FROM orders_shop_return_state st
-                    WHERE st.profile_id = @profileId
-                      AND st.shop_key = rc.shop_key
-                 )
-                """);
-            cmd.Parameters.AddWithValue("@profileId", profileId.Value);
-        }
+        AppendReturnCodesProfileFilter(sql, profileId, "rc", cmd);
 
         sql.Append(';');
         cmd.CommandText = sql.ToString();
         return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    private static void AppendReturnCodesProfileFilter(
+        StringBuilder sql,
+        long? profileId,
+        string alias,
+        params SqliteCommand[] cmds)
+    {
+        if (profileId is not > 0)
+        {
+            return;
+        }
+
+        sql.Append($"""
+             AND (
+                EXISTS (
+                    SELECT 1 FROM orders_shop_return_state st
+                    WHERE st.profile_id = @profileId
+                      AND st.shop_key = {alias}.shop_key
+                )
+                OR EXISTS (
+                    SELECT 1 FROM discovered_shops ds
+                    WHERE ds.profile_id = @profileId
+                      AND (
+                          ({alias}.shop_row_key IS NOT NULL AND TRIM({alias}.shop_row_key) <> '' AND ds.row_key = {alias}.shop_row_key)
+                          OR ({alias}.shop_id IS NOT NULL AND TRIM({alias}.shop_id) <> '' AND ds.shop_id IS NOT NULL AND CAST(ds.shop_id AS TEXT) = {alias}.shop_id)
+                          OR ({alias}.shop_login IS NOT NULL AND TRIM({alias}.shop_login) <> '' AND ds.shop_login IS NOT NULL AND LOWER(TRIM(ds.shop_login)) = LOWER(TRIM({alias}.shop_login)))
+                      )
+                )
+             )
+            """);
+        foreach (var cmd in cmds)
+        {
+            cmd.Parameters.AddWithValue("@profileId", profileId.Value);
+        }
     }
 
     private static void BindOrderCommonParameters(
@@ -1791,6 +1827,46 @@ public sealed partial class SidecarDb
         GsheetFileUrl: r.IsDBNull(29) ? null : r.GetString(29),
         GsheetTab: r.IsDBNull(30) ? null : r.GetString(30));
 
+    internal OrdersNotifyConfigDto GetOrdersNotifyConfig()
+    {
+        using var conn = OpenConnection();
+        var loiApp = GetAppSettingCore(conn, null, SettingKeyNotifyWebhookLoiApp) ?? string.Empty;
+        var donMoi = GetAppSettingCore(conn, null, SettingKeyNotifyWebhookDonMoi) ?? string.Empty;
+        var donTra = GetAppSettingCore(conn, null, SettingKeyNotifyWebhookDonTra) ?? string.Empty;
+        var updatedAt = NullIfEmpty(GetAppSettingCore(conn, null, SettingKeyNotifyWebhookUpdatedAt));
+        return new OrdersNotifyConfigDto(loiApp, donMoi, donTra, updatedAt);
+    }
+
+    internal OrdersNotifyConfigDto SaveOrdersNotifyConfig(
+        string? loiApp,
+        string? donMoi,
+        string? donTra,
+        bool hasLoiApp,
+        bool hasDonMoi,
+        bool hasDonTra,
+        DateTimeOffset nowUtc)
+    {
+        var nowStr = nowUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+        using var conn = OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        var existingLoiApp = GetAppSettingCore(conn, tx, SettingKeyNotifyWebhookLoiApp) ?? string.Empty;
+        var existingDonMoi = GetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonMoi) ?? string.Empty;
+        var existingDonTra = GetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonTra) ?? string.Empty;
+
+        var nextLoiApp = hasLoiApp ? (loiApp ?? string.Empty).Trim() : existingLoiApp;
+        var nextDonMoi = hasDonMoi ? (donMoi ?? string.Empty).Trim() : existingDonMoi;
+        var nextDonTra = hasDonTra ? (donTra ?? string.Empty).Trim() : existingDonTra;
+
+        SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookLoiApp, nextLoiApp, nowStr);
+        SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonMoi, nextDonMoi, nowStr);
+        SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookDonTra, nextDonTra, nowStr);
+        SetAppSettingCore(conn, tx, SettingKeyNotifyWebhookUpdatedAt, nowStr, nowStr);
+
+        tx.Commit();
+        return new OrdersNotifyConfigDto(nextLoiApp, nextDonMoi, nextDonTra, nowStr);
+    }
+
     internal OrdersProfileSettingsDto GetOrdersProfileSettings(long profileId)
     {
         if (profileId <= 0)
@@ -1816,6 +1892,12 @@ public sealed partial class SidecarDb
 
         var existing = ReadOrdersProfileSettingsCore(conn, tx, req.ProfileId);
         var nextProvince = req.HasPickupProvince ? NullIfEmpty(req.PickupProvince) : existing.PickupProvince;
+        if (req.HasPickupProvince && nextProvince is not null && !OrdersPrepareRules.IsAllowedPickupProvince(nextProvince))
+        {
+            throw new SidecarValidationException(
+                "Tỉnh lấy hàng không hợp lệ. Chỉ cho phép chọn: Thanh Hóa, Hà Nội, TP Hồ Chí Minh.");
+        }
+
         var nextInvoiceDir = req.HasInvoiceDir ? NullIfEmpty(req.InvoiceDir) : existing.InvoiceDir;
         var nextAutoPrepare = req.AutoPrepare ?? existing.AutoPrepare;
         var nextAutoRedownload = req.AutoRedownloadMissingSlips ?? existing.AutoRedownloadMissingSlips;
@@ -2532,6 +2614,88 @@ public sealed partial class SidecarDb
             reader.IsDBNull(1) ? null : reader.GetString(1),
             reader.IsDBNull(2) ? null : reader.GetString(2),
             reader.IsDBNull(3) ? null : reader.GetString(3));
+    }
+
+    internal Dictionary<string, (int Count, string? ShopName, string? ShopLogin, string? ShopRowKey, long? ShopId)> GetPreparedCountsByDayLocal(
+        long profileId,
+        string dayKey)
+    {
+        if (profileId <= 0)
+        {
+            throw new SidecarValidationException("profileId must be greater than 0.");
+        }
+
+        var result = new Dictionary<string, (int Count, string? ShopName, string? ShopLogin, string? ShopRowKey, long? ShopId)>(
+            StringComparer.OrdinalIgnoreCase);
+        var targetDay = (dayKey ?? string.Empty).Trim();
+        if (targetDay.Length == 0)
+        {
+            return result;
+        }
+
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT prepared_at, shop_login, shop_row_key, shop_name, shop_id
+            FROM orders
+            WHERE profile_id = @profileId
+              AND prepared_at IS NOT NULL
+              AND TRIM(prepared_at) <> '';
+            """;
+        cmd.Parameters.AddWithValue("@profileId", profileId);
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var preparedAt = reader.IsDBNull(0) ? null : reader.GetString(0);
+            if (string.IsNullOrWhiteSpace(preparedAt))
+            {
+                continue;
+            }
+
+            if (!DateTimeOffset.TryParse(
+                    preparedAt.Trim(),
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal,
+                    out var dt))
+            {
+                continue;
+            }
+
+            var localDay = dt.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (!string.Equals(localDay, targetDay, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var shopLogin = reader.IsDBNull(1) ? null : NullIfEmpty(reader.GetString(1));
+            var shopRowKey = reader.IsDBNull(2) ? null : NullIfEmpty(reader.GetString(2));
+            var shopName = reader.IsDBNull(3) ? null : NullIfEmpty(reader.GetString(3));
+            var shopIdRaw = reader.IsDBNull(4) ? null : NullIfEmpty(reader.GetString(4));
+            var shopId = ParseShopIdLong(shopIdRaw);
+
+            var shopKey = shopLogin ?? shopRowKey ?? shopIdRaw;
+            if (string.IsNullOrWhiteSpace(shopKey))
+            {
+                continue;
+            }
+
+            if (result.TryGetValue(shopKey, out var existing))
+            {
+                result[shopKey] = (
+                    existing.Count + 1,
+                    existing.ShopName ?? shopName,
+                    existing.ShopLogin ?? shopLogin,
+                    existing.ShopRowKey ?? shopRowKey,
+                    existing.ShopId ?? shopId);
+            }
+            else
+            {
+                result[shopKey] = (1, shopName, shopLogin, shopRowKey, shopId);
+            }
+        }
+
+        return result;
     }
 
     internal IReadOnlyList<string> GetMissingSlipCandidates(

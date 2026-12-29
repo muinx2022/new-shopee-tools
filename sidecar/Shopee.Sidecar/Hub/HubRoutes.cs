@@ -7,9 +7,6 @@ public static class HubRoutes
 {
     public const string Health = "/health";
     public const string MachineHeartbeat = "/machines/heartbeat";
-    public const string AccountsReserve = "/accounts/reserve";
-    public const string AccountsRelease = "/accounts/release";
-    public const string AccountsHeartbeat = "/accounts/heartbeat";
     public const string OrdersConfig = "/orders-config";
     public const string SellerShops = "/api/seller-shops";
     public const string SellerShopOrdersShops = "/api/seller-shops/orders-shops";
@@ -34,9 +31,11 @@ public static class HubRoutes
     public const string OrdersPickupAlerts = "/api/orders/pickup-alerts";
     public const string OrdersPickupAlertsUpsert = "/api/orders/pickup-alerts/upsert";
     public const string OrdersPickupAlertsDismiss = "/api/orders/pickup-alerts/dismiss";
+    public const string OrdersAppAlert = "/api/orders/app-alert";
     public const string OrdersAccounts = "/orders/accounts";
     public const string OrdersAccountsDirectory = "/orders/accounts/directory";
     public const string OrdersCommandsAck = "/orders/commands/ack";
+    public const string PrepareStats = "/prepare-stats";
     public const string KmProfiles = "/orders/km";
     public const string Manifest = "/manifest";
     public const string Files = "/files/";

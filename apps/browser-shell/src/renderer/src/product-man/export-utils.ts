@@ -11,11 +11,28 @@ export interface SheetMatchResult {
 }
 
 /**
- * Trim + collapse whitespace runs into a single space, mirroring BulkExportSheetMatcher.Normalize.
+ * Trim whitespace and strip a matching pair of wrapping quotes ("..." or '...').
+ */
+export function sanitizeLocalFilePath(raw?: string | null): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed[0] === '"' && trimmed[trimmed.length - 1] === '"') ||
+      (trimmed[0] === "'" && trimmed[trimmed.length - 1] === "'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Trim + normalize Unicode NFC + collapse whitespace runs into a single space,
+ * mirroring BulkExportSheetMatcher.Normalize.
  */
 export function normalizeSheetToken(value?: string | null): string {
   if (!value) return '';
-  const trimmed = value.trim();
+  const trimmed = value.normalize('NFC').trim();
   return trimmed.length === 0 ? '' : trimmed.replace(/\s+/g, ' ');
 }
 
@@ -173,4 +190,39 @@ export function formatBytes(bytes: number): string {
   if (bytes >= GB) return `${(bytes / GB).toFixed(2)} GB`;
   if (bytes >= MB) return `${(bytes / MB).toFixed(1)} MB`;
   return `${(bytes / KB).toFixed(0)} KB`;
+}
+
+export function filterExportShopsForProfile(
+  allShops: readonly PmExportShopDto[],
+  profileId: number | null | undefined
+): PmExportShopDto[] {
+  return profileId ? allShops.filter((s) => s.profileId === profileId) : [];
+}
+
+export function resolveProfileActiveShopId(
+  profileShops: readonly PmExportShopDto[],
+  currentActiveShopId: number | null
+): number | null {
+  if (
+    currentActiveShopId !== null &&
+    profileShops.some((s) => s.discoveredShopId === currentActiveShopId)
+  ) {
+    return currentActiveShopId;
+  }
+  return profileShops[0]?.discoveredShopId ?? null;
+}
+
+export function clearProfileCheckedShopIds(
+  checkedShopIds: ReadonlySet<number>,
+  profileShops: readonly PmExportShopDto[]
+): Set<number> {
+  if (profileShops.length === 0 || checkedShopIds.size === 0) {
+    return new Set(checkedShopIds);
+  }
+  const removeIds = new Set(profileShops.map((s) => s.discoveredShopId));
+  const next = new Set<number>();
+  for (const id of checkedShopIds) {
+    if (!removeIds.has(id)) next.add(id);
+  }
+  return next;
 }

@@ -231,7 +231,7 @@ public sealed partial class SidecarDb
                 p.created_at, p.updated_at,
                 (SELECT COUNT(*) FROM discovered_shops s WHERE s.profile_id = p.id) AS shop_count,
                 c.tu_dong, c.so_ngay, c.phan_tram, c.gio_bat_dau, c.gio_ket_thuc,
-                c.lan_chay_cuoi, c.lan_thu_tu_dong, c.cfg_updated_at, c.owner_machine,
+                c.lan_chay_cuoi, c.lan_thu_tu_dong, c.cfg_updated_at,
                 c.combo_bat, c.combo_gio_bat_dau, c.combo_gio_ket_thuc, c.combo_loai,
                 c.combo_mua_sl, c.combo_giam, c.combo_gioi_han,
                 c.combo_lan_chay_cuoi, c.combo_lan_thu_tu_dong,
@@ -241,7 +241,6 @@ public sealed partial class SidecarDb
                 c.auto_attempt_day, c.auto_attempts_km, c.auto_attempts_combo, c.auto_attempts_flash
             FROM browser_profiles p
             LEFT JOIN marketing_configs c ON c.profile_id = p.id
-            WHERE p.lane = 'marketing'
             ORDER BY p.id ASC;
             """;
 
@@ -259,7 +258,7 @@ public sealed partial class SidecarDb
                 SubaccountUser: reader.IsDBNull(4) ? null : reader.GetString(4),
                 ProxyUrl: reader.IsDBNull(5) ? null : reader.GetString(5),
                 Notes: reader.IsDBNull(6) ? null : reader.GetString(6),
-                PartitionKey: $"persist:profile-{id}",
+                PartitionKey: $"persist:profile-{id}-marketing",
                 ShopCount: reader.GetInt32(9),
                 Config: cfg,
                 CreatedAt: reader.GetString(7),
@@ -270,146 +269,55 @@ public sealed partial class SidecarDb
     }
 
     /// <summary>
-    /// 1-way non-destructive clone of subaccount profiles from <c>lane IN ('orders', 'xem')</c>
-    /// into <c>lane = 'marketing'</c>. Skips profiles whose <c>subaccount_user</c> already exists
-    /// case-insensitively in <c>lane = 'marketing'</c>. Copies <c>discovered_shops</c> rows to each
-    /// newly created marketing profile without modifying source profiles or shops.
+    /// Idempotent compatibility endpoint on unified accounts: ensures every browser profile has a
+    /// <c>marketing_configs</c> row without cloning or duplicating profile rows.
     /// </summary>
     public MktImportProfilesResultDto ImportMarketingProfiles()
     {
-        var importedCount = 0;
-        var skippedCount = 0;
-        var now = UtcNowIso();
-
         using (var conn = OpenConnection())
-        using (var tx = conn.BeginTransaction(deferred: false))
+        using (var cmd = conn.CreateCommand())
         {
-            var existingUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var existingNamesWithoutUser = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (var existingCmd = conn.CreateCommand())
-            {
-                existingCmd.Transaction = tx;
-                existingCmd.CommandText = """
-                    SELECT name, subaccount_user
-                    FROM browser_profiles
-                    WHERE lane = 'marketing';
-                    """;
-                using var r = existingCmd.ExecuteReader();
-                while (r.Read())
-                {
-                    var name = r.IsDBNull(0) ? string.Empty : r.GetString(0).Trim();
-                    var user = r.IsDBNull(1) ? string.Empty : r.GetString(1).Trim();
-                    if (user.Length > 0)
-                    {
-                        existingUsers.Add(user);
-                    }
-                    else if (name.Length > 0)
-                    {
-                        existingNamesWithoutUser.Add(name);
-                    }
-                }
-            }
-
-            var sources = new List<(long Id, string Name, string? SubUser, string? ProxyUrl, string? Notes)>();
-            using (var srcCmd = conn.CreateCommand())
-            {
-                srcCmd.Transaction = tx;
-                srcCmd.CommandText = """
-                    SELECT id, name, subaccount_user, proxy_url, notes
-                    FROM browser_profiles
-                    WHERE lane IN ('orders', 'xem')
-                      AND login_type = 'subaccount'
-                    ORDER BY id ASC;
-                    """;
-                using var r = srcCmd.ExecuteReader();
-                while (r.Read())
-                {
-                    sources.Add((
-                        r.GetInt64(0),
-                        r.GetString(1),
-                        r.IsDBNull(2) ? null : r.GetString(2),
-                        r.IsDBNull(3) ? null : r.GetString(3),
-                        r.IsDBNull(4) ? null : r.GetString(4)));
-                }
-            }
-
-            foreach (var src in sources)
-            {
-                var subUser = NullIfEmpty(src.SubUser);
-                var normName = src.Name.Trim();
-
-                if (subUser is not null)
-                {
-                    if (!existingUsers.Add(subUser))
-                    {
-                        skippedCount++;
-                        continue;
-                    }
-                }
-                else
-                {
-                    if (!existingNamesWithoutUser.Add(normName))
-                    {
-                        skippedCount++;
-                        continue;
-                    }
-                }
-
-                long newProfileId;
-                using (var insertCmd = conn.CreateCommand())
-                {
-                    insertCmd.Transaction = tx;
-                    insertCmd.CommandText = """
-                        INSERT INTO browser_profiles (
-                            name, lane, login_type, subaccount_user, proxy_url, notes, created_at, updated_at
-                        )
-                        VALUES (
-                            @name, 'marketing', 'subaccount', @subUser, @proxyUrl, @notes, @now, @now
-                        );
-                        SELECT last_insert_rowid();
-                        """;
-                    insertCmd.Parameters.AddWithValue("@name", normName);
-                    insertCmd.Parameters.AddWithValue("@subUser", DbValue(subUser));
-                    insertCmd.Parameters.AddWithValue("@proxyUrl", DbValue(NullIfEmpty(src.ProxyUrl)));
-                    insertCmd.Parameters.AddWithValue("@notes", DbValue(NullIfEmpty(src.Notes)));
-                    insertCmd.Parameters.AddWithValue("@now", now);
-                    newProfileId = Convert.ToInt64(insertCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
-                }
-
-                using (var copyShopsCmd = conn.CreateCommand())
-                {
-                    copyShopsCmd.Transaction = tx;
-                    copyShopsCmd.CommandText = """
-                        INSERT OR IGNORE INTO discovered_shops (
-                            profile_id, row_key, shop_id, shop_name, shop_login,
-                            last_seen_at, last_sync_at, live_count, draft_count, violation_count, reviewing_count
-                        )
-                        SELECT
-                            @newProfileId, row_key, shop_id, shop_name, shop_login,
-                            last_seen_at, last_sync_at, live_count, draft_count, violation_count, reviewing_count
-                        FROM discovered_shops
-                        WHERE profile_id = @srcProfileId;
-                        """;
-                    copyShopsCmd.Parameters.AddWithValue("@newProfileId", newProfileId);
-                    copyShopsCmd.Parameters.AddWithValue("@srcProfileId", src.Id);
-                    copyShopsCmd.ExecuteNonQuery();
-                }
-
-                using (var initCfgCmd = conn.CreateCommand())
-                {
-                    initCfgCmd.Transaction = tx;
-                    initCfgCmd.CommandText = "INSERT OR IGNORE INTO marketing_configs (profile_id) VALUES (@id);";
-                    initCfgCmd.Parameters.AddWithValue("@id", newProfileId);
-                    initCfgCmd.ExecuteNonQuery();
-                }
-
-                importedCount++;
-            }
-
-            tx.Commit();
+            cmd.CommandText = "INSERT OR IGNORE INTO marketing_configs (profile_id) SELECT id FROM browser_profiles;";
+            cmd.ExecuteNonQuery();
         }
 
-        return new MktImportProfilesResultDto(importedCount, skippedCount, ListMarketingProfiles());
+        var profiles = ListMarketingProfiles();
+        return new MktImportProfilesResultDto(0, profiles.Count, profiles);
+    }
+
+    public int CopyShopsFromMatchingSubaccount(long targetProfileId, string subaccountUser)
+    {
+        if (targetProfileId <= 0)
+        {
+            throw new SidecarValidationException("targetProfileId must be greater than 0.");
+        }
+
+        if (string.IsNullOrWhiteSpace(subaccountUser))
+        {
+            return 0;
+        }
+
+        using var conn = OpenConnection();
+        EnsureProfileExists(conn, targetProfileId);
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT OR IGNORE INTO discovered_shops (
+                profile_id, row_key, shop_id, shop_name, shop_login,
+                last_seen_at, last_sync_at, live_count, draft_count, violation_count, reviewing_count
+            )
+            SELECT
+                @targetProfileId, ds.row_key, ds.shop_id, ds.shop_name, ds.shop_login,
+                ds.last_seen_at, ds.last_sync_at, ds.live_count, ds.draft_count, ds.violation_count, ds.reviewing_count
+            FROM discovered_shops ds
+            INNER JOIN browser_profiles bp ON bp.id = ds.profile_id
+            WHERE bp.id <> @targetProfileId
+              AND bp.subaccount_user IS NOT NULL
+              AND LOWER(TRIM(bp.subaccount_user)) = LOWER(TRIM(@subUser));
+            """;
+        cmd.Parameters.AddWithValue("@targetProfileId", targetProfileId);
+        cmd.Parameters.AddWithValue("@subUser", subaccountUser.Trim());
+        return cmd.ExecuteNonQuery();
     }
 
     // ── marketing_configs ─────────────────────────────────────────────────────
@@ -428,7 +336,7 @@ public sealed partial class SidecarDb
         cmd.CommandText = """
             SELECT
                 tu_dong, so_ngay, phan_tram, gio_bat_dau, gio_ket_thuc,
-                lan_chay_cuoi, lan_thu_tu_dong, cfg_updated_at, owner_machine,
+                lan_chay_cuoi, lan_thu_tu_dong, cfg_updated_at,
                 combo_bat, combo_gio_bat_dau, combo_gio_ket_thuc, combo_loai,
                 combo_mua_sl, combo_giam, combo_gioi_han,
                 combo_lan_chay_cuoi, combo_lan_thu_tu_dong,
@@ -453,7 +361,7 @@ public sealed partial class SidecarDb
             SELECT
                 profile_id,
                 tu_dong, so_ngay, phan_tram, gio_bat_dau, gio_ket_thuc,
-                lan_chay_cuoi, lan_thu_tu_dong, cfg_updated_at, owner_machine,
+                lan_chay_cuoi, lan_thu_tu_dong, cfg_updated_at,
                 combo_bat, combo_gio_bat_dau, combo_gio_ket_thuc, combo_loai,
                 combo_mua_sl, combo_giam, combo_gioi_han,
                 combo_lan_chay_cuoi, combo_lan_thu_tu_dong,
@@ -495,7 +403,7 @@ public sealed partial class SidecarDb
         cmd.CommandText = """
             INSERT INTO marketing_configs (
                 profile_id, tu_dong, so_ngay, phan_tram, gio_bat_dau, gio_ket_thuc,
-                lan_chay_cuoi, lan_thu_tu_dong, cfg_updated_at, owner_machine,
+                lan_chay_cuoi, lan_thu_tu_dong, cfg_updated_at,
                 combo_bat, combo_gio_bat_dau, combo_gio_ket_thuc, combo_loai,
                 combo_mua_sl, combo_giam, combo_gioi_han,
                 combo_lan_chay_cuoi, combo_lan_thu_tu_dong,
@@ -506,7 +414,7 @@ public sealed partial class SidecarDb
             )
             VALUES (
                 @id, @td, @sn, @pt, @gb, @gk,
-                @lc, @ltd, @cua, @om,
+                @lc, @ltd, @cua,
                 @cbat, @cgb, @cgk, @cloai,
                 @cmua, @cgiam, @cgh,
                 @clc, @cltd,
@@ -524,7 +432,6 @@ public sealed partial class SidecarDb
                 lan_chay_cuoi = excluded.lan_chay_cuoi,
                 lan_thu_tu_dong = excluded.lan_thu_tu_dong,
                 cfg_updated_at = excluded.cfg_updated_at,
-                owner_machine = excluded.owner_machine,
                 combo_bat = excluded.combo_bat,
                 combo_gio_bat_dau = excluded.combo_gio_bat_dau,
                 combo_gio_ket_thuc = excluded.combo_gio_ket_thuc,
@@ -558,7 +465,6 @@ public sealed partial class SidecarDb
         cmd.Parameters.AddWithValue("@lc", DbValue(FormatMoc(cf.LanChayCuoi)));
         cmd.Parameters.AddWithValue("@ltd", DbValue(FormatMoc(cf.LanThuTuDong)));
         cmd.Parameters.AddWithValue("@cua", DbValue(FormatMoc(cf.CfgUpdatedAt)));
-        cmd.Parameters.AddWithValue("@om", cf.OwnerMachine ?? string.Empty);
         cmd.Parameters.AddWithValue("@cbat", cf.ComboBat ? 1 : 0);
         cmd.Parameters.AddWithValue("@cgb", cf.ComboGioBatDau ?? KmConfig.MacDinhComboGioBatDau);
         cmd.Parameters.AddWithValue("@cgk", cf.ComboGioKetThuc ?? KmConfig.MacDinhComboGioKetThuc);
@@ -1379,29 +1285,28 @@ public sealed partial class SidecarDb
         LanThuTuDong: r.IsDBNull(startCol + 6) ? null : ParseMoc(r.GetString(startCol + 6)))
     {
         CfgUpdatedAt = r.IsDBNull(startCol + 7) ? null : ParseMoc(r.GetString(startCol + 7)),
-        OwnerMachine = r.IsDBNull(startCol + 8) ? string.Empty : r.GetString(startCol + 8),
-        ComboBat = !r.IsDBNull(startCol + 9) && r.GetInt32(startCol + 9) != 0,
-        ComboGioBatDau = r.IsDBNull(startCol + 10) ? KmConfig.MacDinhComboGioBatDau : r.GetString(startCol + 10),
-        ComboGioKetThuc = r.IsDBNull(startCol + 11) ? KmConfig.MacDinhComboGioKetThuc : r.GetString(startCol + 11),
-        ComboLoai = r.IsDBNull(startCol + 12) ? KmConfig.MacDinhComboLoai : r.GetInt32(startCol + 12),
-        ComboMuaSl = r.IsDBNull(startCol + 13) ? KmConfig.MacDinhComboMuaSl : r.GetInt32(startCol + 13),
-        ComboGiam = r.IsDBNull(startCol + 14) ? KmConfig.MacDinhComboGiam : r.GetInt32(startCol + 14),
-        ComboGioiHan = r.IsDBNull(startCol + 15) ? KmConfig.MacDinhComboGioiHan : r.GetInt32(startCol + 15),
-        ComboLanChayCuoi = r.IsDBNull(startCol + 16) ? null : ParseMoc(r.GetString(startCol + 16)),
-        ComboLanThuTuDong = r.IsDBNull(startCol + 17) ? null : ParseMoc(r.GetString(startCol + 17)),
-        FlashBat = !r.IsDBNull(startCol + 18) && r.GetInt32(startCol + 18) != 0,
-        FlashLanChayCuoi = r.IsDBNull(startCol + 19) ? null : ParseMoc(r.GetString(startCol + 19)),
-        FlashLanThuTuDong = r.IsDBNull(startCol + 20) ? null : ParseMoc(r.GetString(startCol + 20)),
-        FlashPhanTramGiam = r.IsDBNull(startCol + 21) ? KmConfig.MacDinhFlashPhanTramGiam : r.GetInt32(startCol + 21),
-        FlashSoLuongThamGia = r.IsDBNull(startCol + 22) ? KmConfig.MacDinhFlashSoLuongThamGia : r.GetInt32(startCol + 22),
-        FlashCheDo = r.IsDBNull(startCol + 23) ? KmConfig.MacDinhFlashCheDo : KmConfig.NormalizeFlashCheDo(r.GetInt32(startCol + 23)),
-        ChonKm = r.IsDBNull(startCol + 24) || r.GetInt32(startCol + 24) != 0,
-        ChonCombo = !r.IsDBNull(startCol + 25) && r.GetInt32(startCol + 25) != 0,
-        ChonFlash = !r.IsDBNull(startCol + 26) && r.GetInt32(startCol + 26) != 0,
-        AutoAttemptDay = r.IsDBNull(startCol + 27) ? null : r.GetString(startCol + 27),
-        AutoAttemptsKm = r.IsDBNull(startCol + 28) ? 0 : r.GetInt32(startCol + 28),
-        AutoAttemptsCombo = r.IsDBNull(startCol + 29) ? 0 : r.GetInt32(startCol + 29),
-        AutoAttemptsFlash = r.IsDBNull(startCol + 30) ? 0 : r.GetInt32(startCol + 30),
+        ComboBat = !r.IsDBNull(startCol + 8) && r.GetInt32(startCol + 8) != 0,
+        ComboGioBatDau = r.IsDBNull(startCol + 9) ? KmConfig.MacDinhComboGioBatDau : r.GetString(startCol + 9),
+        ComboGioKetThuc = r.IsDBNull(startCol + 10) ? KmConfig.MacDinhComboGioKetThuc : r.GetString(startCol + 10),
+        ComboLoai = r.IsDBNull(startCol + 11) ? KmConfig.MacDinhComboLoai : r.GetInt32(startCol + 11),
+        ComboMuaSl = r.IsDBNull(startCol + 12) ? KmConfig.MacDinhComboMuaSl : r.GetInt32(startCol + 12),
+        ComboGiam = r.IsDBNull(startCol + 13) ? KmConfig.MacDinhComboGiam : r.GetInt32(startCol + 13),
+        ComboGioiHan = r.IsDBNull(startCol + 14) ? KmConfig.MacDinhComboGioiHan : r.GetInt32(startCol + 14),
+        ComboLanChayCuoi = r.IsDBNull(startCol + 15) ? null : ParseMoc(r.GetString(startCol + 15)),
+        ComboLanThuTuDong = r.IsDBNull(startCol + 16) ? null : ParseMoc(r.GetString(startCol + 16)),
+        FlashBat = !r.IsDBNull(startCol + 17) && r.GetInt32(startCol + 17) != 0,
+        FlashLanChayCuoi = r.IsDBNull(startCol + 18) ? null : ParseMoc(r.GetString(startCol + 18)),
+        FlashLanThuTuDong = r.IsDBNull(startCol + 19) ? null : ParseMoc(r.GetString(startCol + 19)),
+        FlashPhanTramGiam = r.IsDBNull(startCol + 20) ? KmConfig.MacDinhFlashPhanTramGiam : r.GetInt32(startCol + 20),
+        FlashSoLuongThamGia = r.IsDBNull(startCol + 21) ? KmConfig.MacDinhFlashSoLuongThamGia : r.GetInt32(startCol + 21),
+        FlashCheDo = r.IsDBNull(startCol + 22) ? KmConfig.MacDinhFlashCheDo : KmConfig.NormalizeFlashCheDo(r.GetInt32(startCol + 22)),
+        ChonKm = r.IsDBNull(startCol + 23) || r.GetInt32(startCol + 23) != 0,
+        ChonCombo = !r.IsDBNull(startCol + 24) && r.GetInt32(startCol + 24) != 0,
+        ChonFlash = !r.IsDBNull(startCol + 25) && r.GetInt32(startCol + 25) != 0,
+        AutoAttemptDay = r.IsDBNull(startCol + 26) ? null : r.GetString(startCol + 26),
+        AutoAttemptsKm = r.IsDBNull(startCol + 27) ? 0 : r.GetInt32(startCol + 27),
+        AutoAttemptsCombo = r.IsDBNull(startCol + 28) ? 0 : r.GetInt32(startCol + 28),
+        AutoAttemptsFlash = r.IsDBNull(startCol + 29) ? 0 : r.GetInt32(startCol + 29),
     };
 
     private static string? FormatMoc(DateTime? dt)

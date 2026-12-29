@@ -28,7 +28,7 @@ function copyVendorSyncCorePlugin() {
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin(), copyVendorSyncCorePlugin()],
+    plugins: [externalizeDepsPlugin({ exclude: ['@new-shopee-tools/shared-contracts'] }), copyVendorSyncCorePlugin()],
     build: {
       rollupOptions: {
         input: {
@@ -38,7 +38,7 @@ export default defineConfig({
     }
   },
   preload: {
-    plugins: [externalizeDepsPlugin()],
+    plugins: [externalizeDepsPlugin({ exclude: ['@new-shopee-tools/shared-contracts'] })],
     build: {
       rollupOptions: {
         input: {

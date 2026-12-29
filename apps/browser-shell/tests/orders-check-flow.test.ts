@@ -8,15 +8,23 @@ import type {
 } from '@new-shopee-tools/shared-contracts';
 import {
   DEFAULT_ORDERS_CHECK_TIMINGS,
+  createIdleOrdersCheckStatus,
   dismissBlockingModals,
   parseReturnSummaryCount,
+  resolveTargetShopRowKeysForProfile,
   runCheckOrdersForShop,
   runCheckOrdersMultiShop,
+  runCheckOrdersParallelProfiles,
+  validateOrdersCheckPreRunConfig,
   type OrdersCheckDeps,
   type OrdersCheckSidecarOps,
   type OrdersCheckTabOps,
   type OrdersDetailTabOps
 } from '../src/main/flows/orders-check-flow';
+import {
+  DEFAULT_ORDERS_PREPARE_TIMINGS,
+  type OrdersPrepareTabOps
+} from '../src/main/flows/orders-prepare-flow';
 import {
   pageReadFinalAmount,
   pageReadOrderProducts,
@@ -725,79 +733,8 @@ describe('runCheckOrdersForShop', () => {
   });
 });
 
-describe('O4 lease, pre-sync, and GSheet wiring', () => {
-  it('finishes immediately without opening shops or calling leaseRelease when lease is blocked', async () => {
-    const clock = makeClock();
-    const openShop = vi.fn(async () => ({ ok: true, tabId: 'tab-1', message: 'ok' }));
-    const leaseReserve = vi.fn(async () => ({
-      granted: false,
-      blocked: true,
-      accountKey: 'acc-1',
-      mode: 'hub' as const,
-      error: null
-    }));
-    const leaseHeartbeat = vi.fn(async () => ({ ok: true, accountKey: 'acc-1', error: null }));
-    const leaseRelease = vi.fn(async () => ({ released: true, accountKey: 'acc-1', error: null }));
-    const syncPickupAlerts = vi.fn(async () => ({
-      pushed: 0,
-      pulledApplied: 0,
-      keptLocal: 0,
-      activeCount: 0,
-      error: null
-    }));
-    const pullGsheetConfigFromHub = vi.fn(async () => ({
-      fetched: false,
-      applied: false,
-      config: { webAppUrl: '', tabName: '', sheet2: '', effectiveAutoTab: 'T12', updatedAt: null },
-      message: 'none'
-    }));
-
-    const status = await runCheckOrdersMultiShop(
-      {
-        input: { profileId: 7, shopRowKeys: ['s1', 's2'] },
-        targets: [
-          { rowKey: 's1', shopId: 1, shopName: 'Shop 1' },
-          { rowKey: 's2', shopId: 2, shopName: 'Shop 2' }
-        ]
-      },
-      {
-        openShop,
-        createTabOps: () => createMockTabOps(),
-        openBackgroundDetailTab: async () => ({ tabId: 'bg', ops: createMockDetailTab() }),
-        sidecar: createMockSidecar({
-          leaseReserve,
-          leaseHeartbeat,
-          leaseRelease,
-          syncPickupAlerts,
-          pullGsheetConfigFromHub
-        }),
-        sleep: clock.sleep,
-        now: clock.now,
-        timings: FAST_TIMINGS
-      }
-    );
-
-    expect(status.running).toBe(false);
-    expect(status.error).toContain('lease blocked');
-    expect(status.results).toHaveLength(0);
-    expect(leaseReserve).toHaveBeenCalledWith({ profileId: 7 });
-    expect(openShop).not.toHaveBeenCalled();
-    expect(leaseHeartbeat).not.toHaveBeenCalled();
-    expect(leaseRelease).not.toHaveBeenCalled();
-    expect(syncPickupAlerts).not.toHaveBeenCalled();
-    expect(pullGsheetConfigFromHub).not.toHaveBeenCalled();
-  });
-
-  it('sends leaseHeartbeat and ALWAYS calls leaseRelease in finally when a shop throws', async () => {
-    const leaseReserve = vi.fn(async () => ({
-      granted: true,
-      blocked: false,
-      accountKey: 'acc-hub',
-      mode: 'hub' as const,
-      error: null
-    }));
-    const leaseHeartbeat = vi.fn(async () => ({ ok: true, accountKey: 'acc-hub', error: null }));
-    const leaseRelease = vi.fn(async () => ({ released: true, accountKey: 'acc-hub', error: null }));
+describe('O4 pre-sync and GSheet wiring', () => {
+  it('ignores transient syncPickupAlerts and pullGsheetConfigFromHub errors before opening shops', async () => {
     const syncPickupAlerts = vi.fn(async () => {
       throw new Error('alert sync transient failure');
     });
@@ -820,37 +757,21 @@ describe('O4 lease, pre-sync, and GSheet wiring', () => {
           createTabOps: () => createMockTabOps(),
           openBackgroundDetailTab: async () => ({ tabId: 'bg', ops: createMockDetailTab() }),
           sidecar: createMockSidecar({
-            leaseReserve,
-            leaseHeartbeat,
-            leaseRelease,
             syncPickupAlerts,
             pullGsheetConfigFromHub
           }),
-          timings: { ...FAST_TIMINGS, leaseHeartbeatMs: 15 }
+          timings: FAST_TIMINGS
         }
       )
     ).rejects.toThrow('unexpected shop crash');
 
-    expect(leaseReserve).toHaveBeenCalledWith({ profileId: 9 });
     expect(syncPickupAlerts).toHaveBeenCalledWith({ profileId: 9 });
     expect(pullGsheetConfigFromHub).toHaveBeenCalledTimes(1);
-    expect(leaseHeartbeat).toHaveBeenCalled();
-    expect(leaseHeartbeat).toHaveBeenCalledWith({ profileId: 9 });
-    expect(leaseRelease).toHaveBeenCalledTimes(1);
-    expect(leaseRelease).toHaveBeenCalledWith({ profileId: 9 });
+    expect(openShop).toHaveBeenCalledWith('s1', undefined);
   });
 
-  it('calls leaseRelease in finally when aborted mid-run', async () => {
+  it('stops cleanly when aborted mid-run', async () => {
     const controller = new AbortController();
-    const leaseReserve = vi.fn(async () => ({
-      granted: true,
-      blocked: false,
-      accountKey: 'acc-abort',
-      mode: 'hub' as const,
-      error: null
-    }));
-    const leaseHeartbeat = vi.fn(async () => ({ ok: true, accountKey: 'acc-abort', error: null }));
-    const leaseRelease = vi.fn(async () => ({ released: true, accountKey: 'acc-abort', error: null }));
     const detailOps = createMockDetailTab({
       waitFinishLoad: vi.fn(async () => {
         await new Promise((r) => setTimeout(r, 35));
@@ -871,16 +792,13 @@ describe('O4 lease, pre-sync, and GSheet wiring', () => {
         openShop: async (rk) => ({ ok: true, tabId: `tab-${rk}`, message: 'ok' }),
         createTabOps: () => createMockTabOps(),
         openBackgroundDetailTab: async () => ({ tabId: 'bg', ops: detailOps }),
-        sidecar: createMockSidecar({ leaseReserve, leaseHeartbeat, leaseRelease }),
-        timings: { ...FAST_TIMINGS, leaseHeartbeatMs: 15 }
+        sidecar: createMockSidecar(),
+        timings: FAST_TIMINGS
       }
     );
 
     expect(status.running).toBe(false);
     expect(status.message).toContain('Đã dừng');
-    expect(leaseHeartbeat).toHaveBeenCalledWith({ profileId: 11 });
-    expect(leaseRelease).toHaveBeenCalledTimes(1);
-    expect(leaseRelease).toHaveBeenCalledWith({ profileId: 11 });
   });
 
   it('populates gsheetSent / gsheetAdded / gsheetErrors and warnings on happy path', async () => {
@@ -965,5 +883,504 @@ describe('O4 lease, pre-sync, and GSheet wiring', () => {
     expect(res.gsheetAdded).toBe(0);
     expect(res.gsheetErrors).toBe(0);
     expect(res.warnings.some((w) => w.includes('GSheet HTTP 500'))).toBe(true);
+  });
+});
+
+describe('runCheckOrdersParallelProfiles', () => {
+  it('runs 3 profiles with parallelCount=2, caps overlap at 2, and merges results in stable job order', async () => {
+    let current = 0;
+    let maxConcurrent = 0;
+    const snapshots: Array<{ phaseText: string; running: boolean }> = [];
+
+    const gates = new Map<number, { entered: () => void; release: () => void }>();
+    const waitEntered = (pid: number) =>
+      new Promise<void>((res) => {
+        const g = gates.get(pid);
+        if (g) g.entered = res;
+      });
+    const makeGate = (pid: number) => {
+      let releaseFn!: () => void;
+      const promise = new Promise<void>((res) => {
+        releaseFn = res;
+      });
+      const gate = { entered: () => undefined, release: releaseFn };
+      gates.set(pid, gate);
+      return { gate, promise };
+    };
+
+    const g1 = makeGate(1);
+    const g2 = makeGate(2);
+    const g3 = makeGate(3);
+    const gatePromises = new Map([
+      [1, g1.promise],
+      [2, g2.promise],
+      [3, g3.promise]
+    ]);
+    const p1Entered = waitEntered(1);
+    const p2Entered = waitEntered(2);
+    const p3Entered = waitEntered(3);
+
+    const runPromise = runCheckOrdersParallelProfiles({
+      jobs: [
+        { profileId: 1, profileName: 'Acc A' },
+        { profileId: 2, profileName: 'Acc B' },
+        { profileId: 3, profileName: 'Acc C' }
+      ],
+      parallelCount: 2,
+      onStatusChange: (s) => snapshots.push({ phaseText: s.phaseText, running: s.running }),
+      runOneProfile: async (job, _sig, onProfileStatus) => {
+        current++;
+        maxConcurrent = Math.max(maxConcurrent, current);
+        onProfileStatus({
+          ...createIdleOrdersCheckStatus(),
+          running: true,
+          profileId: job.profileId,
+          currentShopIndex: 1,
+          totalShops: 2,
+          currentShopName: `Shop ${job.profileId}-1`,
+          phaseText: `Đang quét shop ${job.profileId}-1`,
+          message: `Đang quét shop ${job.profileId}-1`
+        });
+        gates.get(job.profileId)!.entered();
+        await gatePromises.get(job.profileId)!;
+        current--;
+        return {
+          ...createIdleOrdersCheckStatus(),
+          running: false,
+          profileId: job.profileId,
+          currentShopIndex: 2,
+          totalShops: 2,
+          phaseText: 'Hoàn tất',
+          message: 'Hoàn tất',
+          results: [
+            {
+              rowKey: `rk-${job.profileId}-1`,
+              shopId: job.profileId * 10 + 1,
+              shopName: `Shop ${job.profileId}-1`,
+              shopLogin: `s${job.profileId}_1`,
+              ok: true,
+              scannedCount: 5,
+              insertedCount: 1,
+              updatedCount: 0,
+              finalsRead: 1,
+              finalsTarget: 1,
+              warnings: []
+            }
+          ]
+        };
+      }
+    });
+
+    await Promise.all([p1Entered, p2Entered]);
+    expect(current).toBe(2);
+    expect(maxConcurrent).toBe(2);
+
+    // Finish profile 2 BEFORE profile 1 so we verify stable job-order merging (1, 2, 3)
+    g2.gate.release();
+    await p3Entered;
+    expect(maxConcurrent).toBe(2);
+    g3.gate.release();
+    g1.gate.release();
+
+    const final = await runPromise;
+    expect(final.running).toBe(false);
+    expect(final.parallelCount).toBe(2);
+    expect(final.totalProfiles).toBe(3);
+    expect(final.completedProfiles).toBe(3);
+    expect(final.error).toBeNull();
+    expect(final.profileProgress?.map((p) => p.status)).toEqual(['done', 'done', 'done']);
+    expect(final.results.map((r) => [r.profileId, r.profileName, r.rowKey])).toEqual([
+      [1, 'Acc A', 'rk-1-1'],
+      [2, 'Acc B', 'rk-2-1'],
+      [3, 'Acc C', 'rk-3-1']
+    ]);
+    expect(snapshots.some((s) => s.phaseText.includes('Đang chạy song song 2/3 hồ sơ'))).toBe(true);
+  });
+
+  it('isolates needs_human (/verify) and lease-blocked errors while sibling profiles finish cleanly', async () => {
+    const final = await runCheckOrdersParallelProfiles({
+      jobs: [
+        { profileId: 1, profileName: 'Verify Acc' },
+        { profileId: 2, profileName: 'Lease Acc' },
+        { profileId: 3, profileName: 'Good Acc' }
+      ],
+      parallelCount: 3,
+      getProfileAbortReason: (pid) => (pid === 1 ? 'verify' : null),
+      runOneProfile: async (job) => {
+        if (job.profileId === 1) {
+          return {
+            ...createIdleOrdersCheckStatus(),
+            running: false,
+            profileId: 1,
+            phaseText: 'Phát hiện /verify',
+            message: 'Phát hiện /verify',
+            error: 'Phát hiện trang xác minh (/verify)'
+          };
+        }
+        if (job.profileId === 2) {
+          return {
+            ...createIdleOrdersCheckStatus(),
+            running: false,
+            profileId: 2,
+            phaseText: 'Không mở được shop',
+            message: 'Không mở được shop',
+            error: 'Không mở được shop từ danh sách (/portal/shop).'
+          };
+        }
+        return {
+          ...createIdleOrdersCheckStatus(),
+          running: false,
+          profileId: 3,
+          currentShopIndex: 2,
+          totalShops: 2,
+          phaseText: 'Hoàn tất 2/2',
+          message: 'Hoàn tất 2/2',
+          results: [
+            {
+              rowKey: 'rk-3-a',
+              shopId: 31,
+              shopName: 'Good Shop A',
+              shopLogin: 'gooda',
+              ok: true,
+              scannedCount: 3,
+              insertedCount: 2,
+              updatedCount: 1,
+              finalsRead: 2,
+              finalsTarget: 2,
+              warnings: []
+            },
+            {
+              rowKey: 'rk-3-b',
+              shopId: 32,
+              shopName: 'Good Shop B',
+              shopLogin: 'goodb',
+              ok: true,
+              scannedCount: 4,
+              insertedCount: 0,
+              updatedCount: 4,
+              finalsRead: 0,
+              finalsTarget: 0,
+              warnings: []
+            }
+          ]
+        };
+      }
+    });
+
+    expect(final.running).toBe(false);
+    expect(final.completedProfiles).toBe(3);
+    expect(final.profileProgress?.map((p) => p.status)).toEqual([
+      'needs_human',
+      'failed',
+      'done'
+    ]);
+    expect(final.profileProgress?.[0].error).toContain('/verify');
+    expect(final.profileProgress?.[1].error).toContain('Không mở được shop từ danh sách (/portal/shop).');
+    expect(final.results).toHaveLength(2);
+    expect(final.results.every((r) => r.ok && r.profileId === 3 && r.profileName === 'Good Acc')).toBe(
+      true
+    );
+    expect(final.error).toContain('Verify Acc');
+    expect(final.error).toContain('Lease Acc');
+  });
+
+  it('stops all workers and marks unstarted profiles as stopped on global AbortSignal', async () => {
+    const globalController = new AbortController();
+    const startedIds: number[] = [];
+
+    const final = await runCheckOrdersParallelProfiles({
+      jobs: [
+        { profileId: 1, profileName: 'Acc 1' },
+        { profileId: 2, profileName: 'Acc 2' },
+        { profileId: 3, profileName: 'Acc 3' }
+      ],
+      parallelCount: 1,
+      signal: globalController.signal,
+      runOneProfile: async (job) => {
+        startedIds.push(job.profileId);
+        globalController.abort();
+        return {
+          ...createIdleOrdersCheckStatus(),
+          running: false,
+          profileId: job.profileId,
+          phaseText: 'Đã dừng',
+          message: 'Đã dừng'
+        };
+      }
+    });
+
+    expect(startedIds).toEqual([1]);
+    expect(final.running).toBe(false);
+    expect(final.profileProgress?.map((p) => p.status)).toEqual([
+      'stopped',
+      'stopped',
+      'stopped'
+    ]);
+    expect(final.message).toContain('Đã dừng');
+  });
+});
+
+describe('resolveTargetShopRowKeysForProfile', () => {
+  const all = ['row-1', 'row-2', 'row-3'];
+
+  it('returns all row keys when map or profile entry is missing', () => {
+    expect(resolveTargetShopRowKeysForProfile(all, undefined, 1)).toEqual(all);
+    expect(resolveTargetShopRowKeysForProfile(all, null, 1)).toEqual(all);
+    expect(resolveTargetShopRowKeysForProfile(all, { 2: ['row-1'] }, 1)).toEqual(all);
+    expect(resolveTargetShopRowKeysForProfile(all, { 1: ['row-2'] }, undefined)).toEqual(all);
+  });
+
+  it('filters to custom subset preserving allRowKeys order', () => {
+    expect(resolveTargetShopRowKeysForProfile(all, { 1: ['row-3', 'row-1'] }, 1)).toEqual([
+      'row-1',
+      'row-3'
+    ]);
+  });
+
+  it('falls back to all row keys when custom subset is non-empty but stale', () => {
+    expect(resolveTargetShopRowKeysForProfile(all, { 1: ['removed-a', 'removed-b'] }, 1)).toEqual(
+      all
+    );
+  });
+
+  it('returns empty array when explicit empty array is provided', () => {
+    expect(resolveTargetShopRowKeysForProfile(all, { 1: [] }, 1)).toEqual([]);
+  });
+});
+
+describe('validateOrdersCheckPreRunConfig', () => {
+  const validGsheet = { webAppUrl: 'https://script.google.com/macros/s/abc/exec' };
+  const validNotify = { webhookLoiApp: 'https://hooks.slack.com/services/T00/B00/XXX' };
+  const validProfile = {
+    profileId: 1,
+    profileName: 'Acc One',
+    pickupProvince: 'Thanh Hóa',
+    invoiceDir: 'C:\\slips'
+  };
+
+  it('rejects missing or invalid Google Sheet Web App URL', () => {
+    const missing = validateOrdersCheckPreRunConfig({
+      gsheetConfig: { webAppUrl: '' },
+      notifyConfig: validNotify,
+      profiles: [validProfile]
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.errors.some((e) => e.includes('Google Sheet'))).toBe(true);
+
+    const invalid = validateOrdersCheckPreRunConfig({
+      gsheetConfig: { webAppUrl: 'https://docs.google.com/spreadsheets/d/123' },
+      notifyConfig: validNotify,
+      profiles: [validProfile]
+    });
+    expect(invalid.ok).toBe(false);
+    expect(invalid.errors.some((e) => e.includes('https://script.google.com/'))).toBe(true);
+  });
+
+  it('rejects missing or invalid Slack/Telegram webhook URL', () => {
+    const missing = validateOrdersCheckPreRunConfig({
+      gsheetConfig: validGsheet,
+      notifyConfig: { webhookLoiApp: '   ' },
+      profiles: [validProfile]
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.errors.some((e) => e.includes('Slack Webhook'))).toBe(true);
+
+    const tgGetUpdates = validateOrdersCheckPreRunConfig({
+      gsheetConfig: validGsheet,
+      notifyConfig: { webhookLoiApp: 'https://api.telegram.org/bot123/getUpdates' },
+      profiles: [validProfile]
+    });
+    expect(tgGetUpdates.ok).toBe(false);
+    expect(tgGetUpdates.errors.some((e) => e.includes('getUpdates'))).toBe(true);
+
+    const tgNoChatId = validateOrdersCheckPreRunConfig({
+      gsheetConfig: validGsheet,
+      notifyConfig: { webhookLoiApp: 'https://api.telegram.org/bot123/sendMessage' },
+      profiles: [validProfile]
+    });
+    expect(tgNoChatId.ok).toBe(false);
+    expect(tgNoChatId.errors.some((e) => e.includes('chat_id'))).toBe(true);
+  });
+
+  it('rejects missing or disallowed pickupProvince and missing invoiceDir', () => {
+    const missingProv = validateOrdersCheckPreRunConfig({
+      gsheetConfig: validGsheet,
+      notifyConfig: validNotify,
+      profiles: [{ ...validProfile, pickupProvince: '' }]
+    });
+    expect(missingProv.ok).toBe(false);
+    expect(missingProv.errors.some((e) => e.includes('chưa chọn Tỉnh lấy hàng'))).toBe(true);
+
+    const badProv = validateOrdersCheckPreRunConfig({
+      gsheetConfig: validGsheet,
+      notifyConfig: validNotify,
+      profiles: [{ ...validProfile, pickupProvince: 'Đà Nẵng' }]
+    });
+    expect(badProv.ok).toBe(false);
+    expect(badProv.errors.some((e) => e.includes('Đà Nẵng'))).toBe(true);
+
+    const missingDir = validateOrdersCheckPreRunConfig({
+      gsheetConfig: validGsheet,
+      notifyConfig: validNotify,
+      profiles: [{ ...validProfile, invoiceDir: '   ' }]
+    });
+    expect(missingDir.ok).toBe(false);
+    expect(missingDir.errors.some((e) => e.includes('Thư mục lưu phiếu PDF'))).toBe(true);
+  });
+
+  it('reports the specific profile name when one profile in a multi-profile run is missing config', () => {
+    const res = validateOrdersCheckPreRunConfig({
+      gsheetConfig: validGsheet,
+      notifyConfig: validNotify,
+      profiles: [
+        validProfile,
+        { profileId: 2, profileName: 'Acc Missing PDF', pickupProvince: 'Hà Nội', invoiceDir: '' }
+      ]
+    });
+    expect(res.ok).toBe(false);
+    expect(res.errors).toHaveLength(1);
+    expect(res.errors[0]).toContain('Acc Missing PDF');
+    expect(res.message).toContain('Không thể chạy Check đơn');
+  });
+
+  it('accepts all three allowed pickup provinces when all 4 config items are valid', () => {
+    for (const province of ['Thanh Hóa', 'Hà Nội', 'TP Hồ Chí Minh']) {
+      const res = validateOrdersCheckPreRunConfig({
+        gsheetConfig: validGsheet,
+        notifyConfig: validNotify,
+        profiles: [{ ...validProfile, pickupProvince: province }]
+      });
+      expect(res.ok).toBe(true);
+      expect(res.errors).toEqual([]);
+      expect(res.message).toBe('');
+    }
+  });
+});
+
+describe('runCheckOrdersMultiShop pickup address failure continuation', () => {
+  it('stops Shop 1 on pickup failure, continues Shop 2 to success, and records pickup error summary', async () => {
+    const clock = makeClock();
+    const fastPrepTimings = {
+      ...DEFAULT_ORDERS_PREPARE_TIMINGS,
+      pageLoadTimeoutMs: 100,
+      afterShippingLoadMs: 5,
+      addrTabTimeoutMs: 20,
+      afterAddrTabClickMs: 5,
+      addrFindTimeoutMs: 30,
+      addrPollMs: 10,
+      modalOpenTimeoutMs: 20,
+      modalPollMs: 10,
+      afterModalOpenMs: 5,
+      checkboxClickDelayMs: 5,
+      afterSaveClickMs: 5,
+      afterConfirmClickMs: 5,
+      verifyTagTimeoutMs: 20,
+      verifyTagPollMs: 10,
+      overlayWaitTimeoutMs: 20,
+      overlayPollMs: 5
+    };
+    const makePrepOps = (findAddressOk: boolean): OrdersPrepareTabOps => ({
+      isDestroyed: () => false,
+      getUrl: () => 'https://banhang.shopee.vn/portal/all-settings/shipping',
+      loadUrl: vi.fn(async () => undefined),
+      waitFinishLoad: vi.fn(async () => undefined),
+      trustedClick: vi.fn(async () => undefined),
+      locateText: vi.fn(async () => null),
+      locateBlockingModalCheckbox: vi.fn(async () => null),
+      locateBlockingModalButton: vi.fn(async () => null),
+      checkOverlay: vi.fn(async () => ''),
+      findAddressEdit: vi.fn(async () =>
+        findAddressOk ? { found: true, hasTag: true, hasEdit: true, x: 100, y: 200 } : null
+      ),
+      findOtherAddressEdit: vi.fn(async () => ({ found: true, hasEdit: true, x: 150, y: 250 })),
+      modalHasTitle: vi.fn(async () => true),
+      anyModalVisible: vi.fn(async () => false),
+      locateInModal: vi.fn(async (_t, _s, re) => {
+        if (re === '^luu$') return { x: 400, y: 500, selected: false };
+        if (re === '^xac nhan$') return { x: 420, y: 520, selected: false };
+        return null;
+      }),
+      firstUncheckedBox: vi.fn(async () => null),
+      checkboxCount: vi.fn(async () => ({ total: 1, done: 1 })),
+      readOrderCount: vi.fn(async () => 1),
+      readListSignature: vi.fn(async () => '1|ORD1'),
+      findNextPage: vi.fn(async () => null),
+      findPrepareOrder: vi.fn(async () => null),
+      readModalTracking: vi.fn(async () => ''),
+      findPrintButton: vi.fn(async () => null),
+      findPrintInCardBySn: vi.fn(async () => ({ found: false, hasPrint: false, x: 0, y: 0 })),
+      dumpClickables: vi.fn(async () => '[]'),
+      getSelfTabId: () => 'tab',
+      listTabIds: () => ['tab'],
+      getTabUrl: () => '',
+      fetchSlipBase64: vi.fn(async () => ''),
+      closeTab: vi.fn(async () => undefined)
+    });
+
+    const prepByTab: Record<string, OrdersPrepareTabOps> = {
+      'tab-s1': makePrepOps(false),
+      'tab-s2': makePrepOps(true)
+    };
+    const recordPickupAlert = vi.fn(async () => ({
+      alert: {
+        profileId: 1,
+        shopLogin: 'shop_fail',
+        province: 'TP Hồ Chí Minh',
+        createdAt: '2026-12-29T00:00:00Z',
+        dismissedAt: null,
+        hubRev: 1,
+        choDay: false
+      },
+      hubPushed: false,
+      hubError: null,
+      slackSent: true
+    }));
+
+    const finalStatus = await runCheckOrdersMultiShop(
+      {
+        input: {
+          profileId: 1,
+          shopRowKeys: ['s1', 's2'],
+          readFinals: false,
+          checkReturns: false,
+          prepareOrders: true,
+          pickupProvince: 'TP Hồ Chí Minh',
+          invoiceDir: 'C:\\slips'
+        },
+        targets: [
+          { rowKey: 's1', shopId: 1, shopName: 'Shop Fail', shopLogin: 'shop_fail' },
+          { rowKey: 's2', shopId: 2, shopName: 'Shop OK', shopLogin: 'shop_ok' }
+        ]
+      },
+      {
+        openShop: async (rk) => ({ ok: true, tabId: `tab-${rk}`, message: 'ok' }),
+        createTabOps: () => createMockTabOps(),
+        prepareOps: (tabId) => prepByTab[tabId] ?? null,
+        openBackgroundDetailTab: async () => ({ tabId: 'bg', ops: createMockDetailTab() }),
+        sidecar: createMockSidecar({
+          decideAddressStep: vi.fn(async () => ({
+            step: 'dat_roi_xu_don' as const,
+            hasActiveAlert: false,
+            pickupProvince: 'TP Hồ Chí Minh',
+            invoiceDir: 'C:\\slips'
+          })),
+          recordPickupAlert
+        }),
+        sleep: clock.sleep,
+        now: clock.now,
+        timings: FAST_TIMINGS,
+        prepareTimings: fastPrepTimings
+      }
+    );
+
+    expect(finalStatus.running).toBe(false);
+    expect(finalStatus.results).toHaveLength(2);
+    expect(finalStatus.results[0].ok).toBe(false);
+    expect(finalStatus.results[0].pickupAddressStatus).toBe('failed');
+    expect(finalStatus.results[0].error).toContain('Không đặt được địa chỉ lấy hàng');
+    expect(finalStatus.results[1].ok).toBe(true);
+    expect(finalStatus.results[1].pickupAddressStatus).toBe('ok');
+    expect(finalStatus.error).toBe('Lỗi đặt địa chỉ lấy hàng tại 1 shop: Shop Fail');
+    expect(recordPickupAlert).toHaveBeenCalledTimes(1);
   });
 });
