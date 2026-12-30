@@ -1708,6 +1708,10 @@ textarea {
   background: rgba(245, 158, 11, 0.1);
 }
 
+.av-shop-row.is-restricted {
+  background: rgba(245, 158, 11, 0.1);
+}
+
 .av-shop-row.is-failed {
   background: rgba(239, 68, 68, 0.1);
 }
@@ -1749,6 +1753,13 @@ textarea {
 .av-status-pill.skipped {
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(245, 158, 11, 0.5);
+  color: var(--fg-warn);
+}
+
+.av-round-badge.restricted,
+.av-status-pill.restricted {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.55);
   color: var(--fg-warn);
 }
 

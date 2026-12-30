@@ -151,8 +151,14 @@ describe('FlowCoordinator (Stage 6 multi-lane)', () => {
       action: 'productMan:startAttachVideo',
       profileIds: [42]
     });
+    const liveVideoConflict = fc.tryStart({
+      lane: 'xem_live_video',
+      action: 'productMan:startLiveVideoUpload',
+      profileIds: [42]
+    });
     expect(uploadConflict.ok).toBe(false);
     expect(videoConflict.ok).toBe(false);
+    expect(liveVideoConflict.ok).toBe(false);
     expect(uploadConflict.ok ? '' : uploadConflict.message).toContain('#42');
 
     if (!orders.ok || !marketing.ok || !harvest.ok || !xem.ok) return;
@@ -311,6 +317,9 @@ describe('FlowCoordinator (Stage 6 multi-lane)', () => {
     expect(
       fc.tryStart({ lane: 'xem_video', action: 'productMan:startAttachVideo', profileIds: [105], subaccountUsers: ['shared@shop.vn'] }).ok
     ).toBe(false);
+    expect(
+      fc.tryStart({ lane: 'xem_live_video', action: 'productMan:startLiveVideoUpload', profileIds: [106], subaccountUsers: ['shared@shop.vn'] }).ok
+    ).toBe(false);
 
     if (m.ok) fc.finish(m.handle);
 
@@ -344,6 +353,50 @@ describe('FlowCoordinator (Stage 6 multi-lane)', () => {
     expect(o.handle.signal.aborted).toBe(false);
     expect(m.handle.signal.aborted).toBe(false);
     expect(h.handle.signal.aborted).toBe(false);
+  });
+
+  it('supports xem_live_video slot isolation, profile/subaccount conflicts, and targeted abortLane', () => {
+    const fc = new FlowCoordinator();
+    const o = fc.tryStart({ lane: 'orders', action: 'orders:startCheck', profileIds: [1], subaccountUsers: ['s1@shop.vn'] });
+    const m = fc.tryStart({ lane: 'marketing', action: 'marketing:run', profileIds: [2], subaccountUsers: ['mkt@shop.vn'] });
+    const h = fc.tryStart({ lane: 'harvest', action: 'harvest:run', profileIds: [3] });
+    const x = fc.tryStart({ lane: 'xem', action: 'flows:readShopList', profileIds: [4], subaccountUsers: ['xem@shop.vn'] });
+    const u = fc.tryStart({ lane: 'xem_upload', action: 'productMan:startAutoUpload', profileIds: [5], subaccountUsers: ['upload@shop.vn'] });
+    const v = fc.tryStart({ lane: 'xem_video', action: 'productMan:startAttachVideo', profileIds: [6], subaccountUsers: ['video@shop.vn'] });
+    const lv = fc.tryStart({
+      lane: 'xem_live_video',
+      action: 'productMan:startLiveVideoUpload',
+      profileIds: [7],
+      subaccountUsers: ['  LiveVid@Shop.VN ']
+    });
+
+    expect(o.ok && m.ok && h.ok && x.ok && u.ok && v.ok && lv.ok).toBe(true);
+    if (!o.ok || !m.ok || !h.ok || !x.ok || !u.ok || !v.ok || !lv.ok) return;
+
+    expect(fc.listActive()).toHaveLength(7);
+    expect(fc.getBusyProfileIdsByModule().xem).toEqual([4, 5, 6, 7]);
+    expect(fc.isSubaccountBusyInSlots(['xem', 'xem_upload', 'xem_video', 'xem_live_video'], 'livevid@shop.vn')).toBe(true);
+
+    // Same profileId across orders/harvest/marketing allowed while same module (xem) is blocked
+    expect(fc.tryStart({ lane: 'xem', action: 'dup', profileIds: [7] }).ok).toBe(false);
+    expect(fc.tryStart({ lane: 'xem_upload', action: 'dup', profileIds: [7] }).ok).toBe(false);
+    expect(fc.tryStart({ lane: 'xem_video', action: 'dup', profileIds: [7] }).ok).toBe(false);
+
+    // Subaccount conflict against xem, xem_upload, xem_video, marketing
+    expect(fc.tryStart({ lane: 'xem', action: 'dupSub', profileIds: [99], subaccountUsers: ['LIVEVID@SHOP.VN'] }).ok).toBe(false);
+    expect(fc.tryStart({ lane: 'xem_upload', action: 'dupSub', profileIds: [99], subaccountUsers: ['LIVEVID@SHOP.VN'] }).ok).toBe(false);
+    expect(fc.tryStart({ lane: 'xem_video', action: 'dupSub', profileIds: [99], subaccountUsers: ['LIVEVID@SHOP.VN'] }).ok).toBe(false);
+    expect(fc.tryStart({ lane: 'marketing', action: 'dupSub', profileIds: [99], subaccountUsers: ['LIVEVID@SHOP.VN'] }).ok).toBe(false);
+
+    // abortLane('xem_live_video') only aborts xem_live_video
+    expect(fc.abortLane('xem_live_video')).toBe(true);
+    expect(lv.handle.signal.aborted).toBe(true);
+    expect(o.handle.signal.aborted).toBe(false);
+    expect(m.handle.signal.aborted).toBe(false);
+    expect(h.handle.signal.aborted).toBe(false);
+    expect(x.handle.signal.aborted).toBe(false);
+    expect(u.handle.signal.aborted).toBe(false);
+    expect(v.handle.signal.aborted).toBe(false);
   });
 
   it('supports per-profile abort in multi-profile orders lane without aborting siblings until last profile aborts', () => {

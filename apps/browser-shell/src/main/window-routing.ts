@@ -2,37 +2,85 @@ import type { ProfileLane, ViewportBounds } from '@new-shopee-tools/shared-contr
 
 export type AppWindowKind = 'control' | 'browser';
 
-export const DEFAULT_MAIN_WINDOW_WIDTH = 1360;
-export const DEFAULT_MAIN_WINDOW_HEIGHT = 1200;
-export const MIN_MAIN_WINDOW_WIDTH = 960;
-export const MIN_MAIN_WINDOW_HEIGHT = 680;
+export const DEFAULT_MAIN_WINDOW_WIDTH = 960;
+export const DEFAULT_MAIN_WINDOW_HEIGHT = 1080;
+export const MIN_MAIN_WINDOW_WIDTH = 480;
+export const MIN_MAIN_WINDOW_HEIGHT = 420;
 
-export function resolveInitialMainWindowSize(
-  workArea?: { width: number; height: number } | null
-): { width: number; height: number } {
+export const DEFAULT_BROWSER_WINDOW_WIDTH = 960;
+export const DEFAULT_BROWSER_WINDOW_HEIGHT = 1080;
+export const MIN_BROWSER_WINDOW_WIDTH = 480;
+export const MIN_BROWSER_WINDOW_HEIGHT = 420;
+
+export interface BrowserWindowBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+}
+
+export function resolveInitialBrowserWindowBounds(
+  workArea?: { x?: number; y?: number; width: number; height: number } | null
+): BrowserWindowBounds {
   const hasValidWorkArea =
     Boolean(workArea) &&
     Number.isFinite(workArea!.width) &&
     workArea!.width > 0 &&
     Number.isFinite(workArea!.height) &&
     workArea!.height > 0;
-
   if (!hasValidWorkArea) {
-    return {
-      width: DEFAULT_MAIN_WINDOW_WIDTH,
-      height: DEFAULT_MAIN_WINDOW_HEIGHT
-    };
+    return { width: DEFAULT_BROWSER_WINDOW_WIDTH, height: DEFAULT_BROWSER_WINDOW_HEIGHT };
   }
-
+  const originX =
+    typeof workArea!.x === 'number' && Number.isFinite(workArea!.x) ? Math.floor(workArea!.x) : 0;
+  const originY =
+    typeof workArea!.y === 'number' && Number.isFinite(workArea!.y) ? Math.floor(workArea!.y) : 0;
   const availWidth = Math.floor(workArea!.width);
   const availHeight = Math.floor(workArea!.height);
-  const maxFitWidth = Math.max(MIN_MAIN_WINDOW_WIDTH, availWidth - 32);
-  const maxFitHeight = Math.max(MIN_MAIN_WINDOW_HEIGHT, availHeight - 32);
+  const width = Math.max(1, Math.floor(availWidth * 0.5));
+  const height = Math.max(1, availHeight);
+  const x = originX + availWidth - width;
+  const y = originY;
+  return { x, y, width, height };
+}
 
-  return {
-    width: Math.min(DEFAULT_MAIN_WINDOW_WIDTH, availWidth, maxFitWidth),
-    height: Math.min(DEFAULT_MAIN_WINDOW_HEIGHT, availHeight, maxFitHeight)
-  };
+export function resolveInitialBrowserWindowSize(
+  workArea?: { width: number; height: number } | null
+): { width: number; height: number } {
+  const b = resolveInitialBrowserWindowBounds(workArea);
+  return { width: b.width, height: b.height };
+}
+
+export function resolveInitialMainWindowBounds(
+  workArea?: { x?: number; y?: number; width: number; height: number } | null
+): BrowserWindowBounds {
+  const hasValidWorkArea =
+    Boolean(workArea) &&
+    Number.isFinite(workArea!.width) &&
+    workArea!.width > 0 &&
+    Number.isFinite(workArea!.height) &&
+    workArea!.height > 0;
+  if (!hasValidWorkArea) {
+    return { width: DEFAULT_MAIN_WINDOW_WIDTH, height: DEFAULT_MAIN_WINDOW_HEIGHT };
+  }
+  const originX =
+    typeof workArea!.x === 'number' && Number.isFinite(workArea!.x) ? Math.floor(workArea!.x) : 0;
+  const originY =
+    typeof workArea!.y === 'number' && Number.isFinite(workArea!.y) ? Math.floor(workArea!.y) : 0;
+  const availWidth = Math.floor(workArea!.width);
+  const availHeight = Math.floor(workArea!.height);
+  const width = Math.max(1, Math.floor(availWidth * 0.5));
+  const height = Math.max(1, availHeight);
+  const x = originX;
+  const y = originY;
+  return { x, y, width, height };
+}
+
+export function resolveInitialMainWindowSize(
+  workArea?: { width: number; height: number } | null
+): { width: number; height: number } {
+  const b = resolveInitialMainWindowBounds(workArea);
+  return { width: b.width, height: b.height };
 }
 
 export type RendererLoadTarget =

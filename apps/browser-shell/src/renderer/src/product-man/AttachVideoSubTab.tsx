@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   BrowserProfileDto,
   DiscoveredShopDto,
+  PmAttachVideoProfileJobInput,
   PmAttachVideoRunInput,
   PmAttachVideoRunStatusDto,
   PmAttachVideoShopProgressDto,
@@ -10,15 +11,24 @@ import type {
   PmVideoRoundShopDto,
   PmVideoSourceInspectResultDto
 } from '@new-shopee-tools/shared-contracts';
+import {
+  setSingleProfileCheckedShops,
+  type PmProfileShopPool
+} from '../components/acc-shop-selection';
 import { areExportSettingsEqual } from './export-utils';
 import { formatShortDateTime } from './types';
 
 interface AttachVideoSubTabProps {
+  profiles?: BrowserProfileDto[];
+  allShops?: DiscoveredShopDto[];
   selectedProfile: BrowserProfileDto | null;
   profilesVersion?: number;
   sharedSettings: PmExportSettingsDto | null;
   onSettingsUpdated: (next: PmExportSettingsDto) => void;
   onOpenSettings: () => void;
+  checkedShopIds?: Set<number>;
+  onCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
+  onPoolByProfileChange?: (map: Map<number, PmProfileShopPool>) => void;
   onError: (msg: string | null) => void;
 }
 
@@ -45,6 +55,9 @@ const IDLE_STATUS: PmAttachVideoRunStatusDto = {
   running: false,
   runId: null,
   profileId: null,
+  currentAccountIndex: 0,
+  totalAccounts: 0,
+  currentProfileName: null,
   currentShopIndex: 0,
   totalShops: 0,
   currentProductIndex: 0,
@@ -86,11 +99,16 @@ function statusPillLabel(status: PmAttachVideoShopStatus): string {
 }
 
 export function AttachVideoSubTab({
+  profiles,
+  allShops: allShopsProp,
   selectedProfile,
   profilesVersion,
   sharedSettings,
   onSettingsUpdated,
   onOpenSettings,
+  checkedShopIds: checkedShopIdsProp,
+  onCheckedShopIdsChange,
+  onPoolByProfileChange,
   onError
 }: AttachVideoSubTabProps): React.ReactElement {
   const api = window.shopeeApp;
@@ -106,11 +124,16 @@ export function AttachVideoSubTab({
   const [syncAfterShop, setSyncAfterShop] = useState(true);
   const [pushToHubAfterSync, setPushToHubAfterSync] = useState(false);
 
-  const [shops, setShops] = useState<DiscoveredShopDto[]>([]);
-  const [roundRows, setRoundRows] = useState<PmVideoRoundShopDto[]>([]);
+  const [allShopsState, setAllShopsState] = useState<DiscoveredShopDto[]>(() => allShopsProp ?? []);
+  const [roundsByProfile, setRoundsByProfile] = useState<Map<number, PmVideoRoundShopDto[]>>(
+    () => new Map()
+  );
+  const [roundsHydrated, setRoundsHydrated] = useState(false);
   const [loadingShops, setLoadingShops] = useState(false);
   const [search, setSearch] = useState('');
-  const [checkedRowKeys, setCheckedRowKeys] = useState<Set<string>>(() => new Set());
+  const [localCheckedShopIds, setLocalCheckedShopIds] = useState<Set<number>>(() => new Set());
+  const effectiveCheckedShopIds = checkedShopIdsProp ?? localCheckedShopIds;
+  const updateCheckedShopIds = onCheckedShopIdsChange ?? setLocalCheckedShopIds;
   const [confirmResetRound, setConfirmResetRound] = useState(false);
   const [resettingRound, setResettingRound] = useState(false);
 
@@ -122,8 +145,9 @@ export function AttachVideoSubTab({
 
   const hydratedSettingsRef = useRef(false);
   const lastSavedSettingsRef = useRef<PmExportSettingsDto | null>(null);
-  const lastAutoCheckedProfileIdRef = useRef<number | null>(null);
+  const didInitialAutoCheckRef = useRef(false);
   const shopsReqRef = useRef(0);
+  const roundsReqRef = useRef(0);
   const selectedProfileIdRef = useRef<number | null>(selectedProfile?.id ?? null);
   const prevRunningRef = useRef(false);
   const startingRef = useRef(false);
@@ -187,45 +211,54 @@ export function AttachVideoSubTab({
     }
   }, [api, applySettingsToLocalState, onError, onSettingsUpdated]);
 
-  const loadProfileShopsAndRound = useCallback(
-    async (profileId: number, opts?: { autoCheck?: boolean; silent?: boolean }) => {
+  const loadRoundsForProfileIds = useCallback(
+    async (profileIds: number[]) => {
+      const uniqueIds = [...new Set(profileIds)];
+      const reqId = ++roundsReqRef.current;
+      if (uniqueIds.length === 0) {
+        setRoundsByProfile(new Map());
+        setRoundsHydrated(true);
+        return;
+      }
+      try {
+        const entries = await Promise.all(
+          uniqueIds.map(async (pid) => {
+            const rows = await api.productMan.getVideoRound(pid).catch(() => [] as PmVideoRoundShopDto[]);
+            return [pid, rows] as const;
+          })
+        );
+        if (roundsReqRef.current !== reqId) return;
+        const map = new Map<number, PmVideoRoundShopDto[]>();
+        for (const [pid, rows] of entries) {
+          map.set(pid, rows);
+        }
+        setRoundsByProfile(map);
+        setRoundsHydrated(true);
+      } catch {
+        if (roundsReqRef.current === reqId) setRoundsHydrated(true);
+      }
+    },
+    [api]
+  );
+
+  const loadAllShopsAndRounds = useCallback(
+    async (opts?: { silent?: boolean }) => {
       const reqId = ++shopsReqRef.current;
       if (!opts?.silent) setLoadingShops(true);
       try {
-        const [shopList, roundList] = await Promise.all([
-          api.shops.list(profileId),
-          api.productMan.getVideoRound(profileId)
-        ]);
-        if (shopsReqRef.current !== reqId || selectedProfileIdRef.current !== profileId) return;
-        setShops(shopList);
-        setRoundRows(roundList);
-
-        const roundMap = new Map<string, PmVideoRoundShopDto>();
-        for (const row of roundList) {
-          roundMap.set(row.rowKey, row);
-        }
-
-        const shouldAutoCheck =
-          opts?.autoCheck === true || lastAutoCheckedProfileIdRef.current !== profileId;
-        if (shouldAutoCheck) {
-          lastAutoCheckedProfileIdRef.current = profileId;
-          setCheckedRowKeys(
-            new Set(
-              shopList
-                .filter((s) => {
-                  const r = roundMap.get(s.rowKey);
-                  return !r || (r.status !== 'done' && r.status !== 'rejected');
-                })
-                .map((s) => s.rowKey)
-            )
-          );
-        } else {
-          const validKeys = new Set(shopList.map((s) => s.rowKey));
-          setCheckedRowKeys((prev) => {
+        const shopList = await api.shops.list();
+        if (shopsReqRef.current !== reqId) return;
+        setAllShopsState(shopList);
+        const profileIds = [...new Set(shopList.map((s) => s.profileId))];
+        await loadRoundsForProfileIds(profileIds);
+        if (shopsReqRef.current !== reqId) return;
+        if (!onCheckedShopIdsChange) {
+          const validIds = new Set(shopList.map((s) => s.id));
+          setLocalCheckedShopIds((prev) => {
             let changed = false;
-            const next = new Set<string>();
-            for (const key of prev) {
-              if (validKeys.has(key)) next.add(key);
+            const next = new Set<number>();
+            for (const id of prev) {
+              if (validIds.has(id)) next.add(id);
               else changed = true;
             }
             return changed ? next : prev;
@@ -233,7 +266,7 @@ export function AttachVideoSubTab({
         }
         if (!opts?.silent) onError(null);
       } catch (err) {
-        if (shopsReqRef.current !== reqId || selectedProfileIdRef.current !== profileId) return;
+        if (shopsReqRef.current !== reqId) return;
         onError(err instanceof Error ? err.message : String(err));
       } finally {
         if (shopsReqRef.current === reqId && !opts?.silent) {
@@ -241,8 +274,20 @@ export function AttachVideoSubTab({
         }
       }
     },
-    [api, onError]
+    [api, loadRoundsForProfileIds, onCheckedShopIdsChange, onError]
   );
+
+  // Sync from App's lifted allShops when provided
+  useEffect(() => {
+    if (allShopsProp) {
+      setAllShopsState(allShopsProp);
+    }
+  }, [allShopsProp]);
+
+  const shopProfileIdsKey = useMemo(() => {
+    const ids = [...new Set(allShopsState.map((s) => s.profileId))].sort((a, b) => a - b);
+    return ids.join(',');
+  }, [allShopsState]);
 
   // Hydrate settings & pick up live run status once on mount
   useEffect(() => {
@@ -269,39 +314,40 @@ export function AttachVideoSubTab({
     applySettingsToLocalState(sharedSettings);
   }, [applySettingsToLocalState, sharedSettings]);
 
-  // Load shops & round state when selectedProfile changes
+  // Load shops on mount if parent didn't pass allShops
+  useEffect(() => {
+    if (!allShopsProp) {
+      void loadAllShopsAndRounds({ silent: false });
+    }
+  }, [allShopsProp, loadAllShopsAndRounds]);
+
+  // Load video rounds for all profiles that have shops
+  useEffect(() => {
+    const ids = shopProfileIdsKey
+      ? shopProfileIdsKey.split(',').map((s) => Number(s)).filter((n) => Number.isFinite(n))
+      : [];
+    void loadRoundsForProfileIds(ids);
+  }, [loadRoundsForProfileIds, shopProfileIdsKey]);
+
+  // Reset inline confirm box when switching viewed profile
   useEffect(() => {
     setConfirmResetRound(false);
-    if (!selectedProfile) {
-      shopsReqRef.current += 1;
-      lastAutoCheckedProfileIdRef.current = null;
-      setShops([]);
-      setRoundRows([]);
-      setCheckedRowKeys(new Set());
-      return;
-    }
-    void loadProfileShopsAndRound(selectedProfile.id, { autoCheck: true });
-  }, [loadProfileShopsAndRound, selectedProfile?.id]);
+  }, [selectedProfile?.id]);
 
-  // Refresh current profile's shop list when profiles change or shops are discovered/deleted
+  // Refresh when profiles change or shops are discovered/deleted
   useEffect(() => {
-    if (!profilesVersion || selectedProfileIdRef.current === null) return;
-    void loadProfileShopsAndRound(selectedProfileIdRef.current, {
-      autoCheck: false,
-      silent: true
-    });
-  }, [profilesVersion, loadProfileShopsAndRound]);
+    if (!profilesVersion) return;
+    void loadAllShopsAndRounds({ silent: true });
+  }, [profilesVersion, loadAllShopsAndRounds]);
 
   useEffect(() => {
-    const offShops = api.events.onShopsChanged((changedProfileId) => {
-      if (changedProfileId === selectedProfileIdRef.current) {
-        void loadProfileShopsAndRound(changedProfileId, { autoCheck: false, silent: true });
-      }
+    const offShops = api.events.onShopsChanged(() => {
+      void loadAllShopsAndRounds({ silent: true });
     });
     return () => {
       offShops();
     };
-  }, [api, loadProfileShopsAndRound]);
+  }, [api, loadAllShopsAndRounds]);
 
   // Reset stopping flag when run finishes
   useEffect(() => {
@@ -327,10 +373,7 @@ export function AttachVideoSubTab({
           setStatus(next);
           if (prevRunningRef.current && !next.running) {
             prevRunningRef.current = false;
-            const curPid = selectedProfileIdRef.current;
-            if (curPid !== null && (!next.profileId || next.profileId === curPid)) {
-              void loadProfileShopsAndRound(curPid, { autoCheck: false, silent: true });
-            }
+            void loadAllShopsAndRounds({ silent: true });
           } else {
             prevRunningRef.current = next.running;
           }
@@ -340,7 +383,33 @@ export function AttachVideoSubTab({
     return () => {
       window.clearInterval(timer);
     };
-  }, [api, loadProfileShopsAndRound, starting, status.running]);
+  }, [api, loadAllShopsAndRounds, starting, status.running]);
+
+  const sortedProfiles = useMemo(() => {
+    const list =
+      profiles && profiles.length > 0
+        ? [...profiles]
+        : selectedProfile
+          ? [selectedProfile]
+          : [];
+    list.sort((a, b) => a.name.localeCompare(b.name, 'vi'));
+    return list;
+  }, [profiles, selectedProfile]);
+
+  const profileNameById = useMemo(
+    () => new Map(sortedProfiles.map((p) => [p.id, p.name])),
+    [sortedProfiles]
+  );
+
+  const profileShops = useMemo(() => {
+    if (!selectedProfile) return [];
+    return allShopsState.filter((s) => s.profileId === selectedProfile.id);
+  }, [allShopsState, selectedProfile]);
+
+  const roundRows = useMemo(() => {
+    if (!selectedProfile) return [];
+    return roundsByProfile.get(selectedProfile.id) ?? [];
+  }, [roundsByProfile, selectedProfile]);
 
   const roundByRowKey = useMemo(() => {
     const map = new Map<string, PmVideoRoundShopDto>();
@@ -350,20 +419,72 @@ export function AttachVideoSubTab({
     return map;
   }, [roundRows]);
 
-  const progressByRowKey = useMemo(() => {
-    const map = new Map<string, PmAttachVideoShopProgressDto>();
-    if (selectedProfile && status.profileId === selectedProfile.id) {
-      for (const p of status.shops) {
-        map.set(p.rowKey, p);
-      }
+  const poolByProfile = useMemo(() => {
+    const map = new Map<number, PmProfileShopPool>();
+    const rawByProfile = new Map<number, DiscoveredShopDto[]>();
+    for (const s of allShopsState) {
+      const list = rawByProfile.get(s.profileId);
+      if (list) list.push(s);
+      else rawByProfile.set(s.profileId, [s]);
+    }
+    for (const [pid, list] of rawByProfile.entries()) {
+      const rRows = roundsByProfile.get(pid) ?? [];
+      const rMap = new Map(rRows.map((r) => [r.rowKey, r]));
+      const allIds = list.map((s) => s.id);
+      const pendingIds = list
+        .filter((s) => {
+          const r = rMap.get(s.rowKey);
+          return !r || (r.status !== 'done' && r.status !== 'rejected');
+        })
+        .map((s) => s.id);
+      map.set(pid, {
+        allIds,
+        defaultIds: pendingIds.length > 0 ? pendingIds : allIds
+      });
     }
     return map;
-  }, [selectedProfile, status.profileId, status.shops]);
+  }, [allShopsState, roundsByProfile]);
+
+  useEffect(() => {
+    onPoolByProfileChange?.(poolByProfile);
+  }, [onPoolByProfileChange, poolByProfile]);
+
+  // Auto-tick default shops of first viewed profile ONLY once on initial hydrate
+  useEffect(() => {
+    if (!roundsHydrated || !selectedProfile || didInitialAutoCheckRef.current) return;
+    didInitialAutoCheckRef.current = true;
+    if (effectiveCheckedShopIds.size === 0) {
+      const defaults = profileShops
+        .filter((s) => {
+          const r = roundByRowKey.get(s.rowKey);
+          return !r || (r.status !== 'done' && r.status !== 'rejected');
+        })
+        .map((s) => s.id);
+      if (defaults.length > 0) {
+        updateCheckedShopIds(new Set(defaults));
+      }
+    }
+  }, [
+    effectiveCheckedShopIds.size,
+    profileShops,
+    roundByRowKey,
+    roundsHydrated,
+    selectedProfile,
+    updateCheckedShopIds
+  ]);
+
+  const progressByShopId = useMemo(() => {
+    const map = new Map<number, PmAttachVideoShopProgressDto>();
+    for (const p of status.shops) {
+      map.set(p.discoveredShopId, p);
+    }
+    return map;
+  }, [status.shops]);
 
   const filteredShops = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return shops;
-    return shops.filter((s) => {
+    if (!q) return profileShops;
+    return profileShops.filter((s) => {
       const hay = [
         s.shopName ?? '',
         s.shopLogin ?? '',
@@ -374,18 +495,59 @@ export function AttachVideoSubTab({
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [search, shops]);
+  }, [profileShops, search]);
 
-  const selectedTargets = useMemo(() => {
-    return shops
-      .filter((s) => checkedRowKeys.has(s.rowKey))
-      .map((s) => ({
-        discoveredShopId: s.id,
-        rowKey: s.rowKey,
-        shopId: s.shopId,
-        label: shopDisplayName(s)
-      }));
-  }, [checkedRowKeys, shops]);
+  const selectedProfileJobs = useMemo<PmAttachVideoProfileJobInput[]>(() => {
+    const byProfile = new Map<number, DiscoveredShopDto[]>();
+    for (const s of allShopsState) {
+      if (!effectiveCheckedShopIds.has(s.id)) continue;
+      const list = byProfile.get(s.profileId);
+      if (list) list.push(s);
+      else byProfile.set(s.profileId, [s]);
+    }
+    const jobs: PmAttachVideoProfileJobInput[] = [];
+    const seen = new Set<number>();
+    const orderedIds = [
+      ...sortedProfiles.map((p) => p.id),
+      ...[...byProfile.keys()].filter((id) => !sortedProfiles.some((p) => p.id === id))
+    ];
+    for (const pid of orderedIds) {
+      if (seen.has(pid)) continue;
+      seen.add(pid);
+      const list = byProfile.get(pid);
+      if (!list || list.length === 0) continue;
+      const pName = profileNameById.get(pid) ?? `#${pid}`;
+      jobs.push({
+        profileId: pid,
+        profileName: pName,
+        targets: list.map((s) => ({
+          profileId: pid,
+          profileName: pName,
+          discoveredShopId: s.id,
+          rowKey: s.rowKey,
+          shopId: s.shopId,
+          label: shopDisplayName(s)
+        }))
+      });
+    }
+    return jobs;
+  }, [allShopsState, effectiveCheckedShopIds, profileNameById, sortedProfiles]);
+
+  const selectedTargets = useMemo(
+    () => selectedProfileJobs.flatMap((j) => j.targets),
+    [selectedProfileJobs]
+  );
+
+  const profileCheckedCount = useMemo(() => {
+    let count = 0;
+    for (const s of profileShops) {
+      if (effectiveCheckedShopIds.has(s.id)) count += 1;
+    }
+    return count;
+  }, [effectiveCheckedShopIds, profileShops]);
+
+  const showGlobalSelectionBadge =
+    selectedProfileJobs.length > 1 || selectedTargets.length > profileCheckedCount;
 
   const isBusy = starting || status.running;
   const effectiveVideoDir = (settings.localVideoDirectory ?? '').trim();
@@ -394,34 +556,40 @@ export function AttachVideoSubTab({
       ? Math.max(0, Math.min(100, Math.round((status.currentShopIndex / status.totalShops) * 100)))
       : 0;
 
-  const handleToggleShop = (rowKey: string) => {
-    setCheckedRowKeys((prev) => {
+  const handleToggleShop = (shopId: number) => {
+    updateCheckedShopIds((prev) => {
       const next = new Set(prev);
-      if (next.has(rowKey)) next.delete(rowKey);
-      else next.add(rowKey);
+      if (next.has(shopId)) next.delete(shopId);
+      else next.add(shopId);
       return next;
     });
   };
 
   const handleSelectAll = () => {
-    setCheckedRowKeys(new Set(filteredShops.map((s) => s.rowKey)));
-  };
-
-  const handleSelectNotDone = () => {
-    setCheckedRowKeys(
-      new Set(
-        filteredShops
-          .filter((s) => {
-            const r = roundByRowKey.get(s.rowKey);
-            return !r || (r.status !== 'done' && r.status !== 'rejected');
-          })
-          .map((s) => s.rowKey)
+    const allProfileIds = profileShops.map((s) => s.id);
+    updateCheckedShopIds((prev) =>
+      setSingleProfileCheckedShops(
+        prev,
+        allProfileIds,
+        filteredShops.map((s) => s.id)
       )
     );
   };
 
+  const handleSelectNotDone = () => {
+    const allProfileIds = profileShops.map((s) => s.id);
+    const pendingIds = filteredShops
+      .filter((s) => {
+        const r = roundByRowKey.get(s.rowKey);
+        return !r || (r.status !== 'done' && r.status !== 'rejected');
+      })
+      .map((s) => s.id);
+    updateCheckedShopIds((prev) => setSingleProfileCheckedShops(prev, allProfileIds, pendingIds));
+  };
+
   const handleClearSelection = () => {
-    setCheckedRowKeys(new Set());
+    const allProfileIds = profileShops.map((s) => s.id);
+    updateCheckedShopIds((prev) => setSingleProfileCheckedShops(prev, allProfileIds, []));
   };
 
   const handleConfirmResetRound = async () => {
@@ -430,7 +598,11 @@ export function AttachVideoSubTab({
     try {
       const res = await api.productMan.resetVideoRound(selectedProfile.id);
       setConfirmResetRound(false);
-      await loadProfileShopsAndRound(selectedProfile.id, { autoCheck: true });
+      await loadAllShopsAndRounds({ silent: false });
+      const allProfileIds = profileShops.map((s) => s.id);
+      updateCheckedShopIds((prev) =>
+        setSingleProfileCheckedShops(prev, allProfileIds, allProfileIds)
+      );
       setNotice({
         level: 'ok',
         text: `Đã reset vòng gắn video (đã xoá ${res.cleared} shop khỏi vòng hiện tại).`
@@ -516,12 +688,13 @@ export function AttachVideoSubTab({
   };
 
   const handleStartAttachVideo = async () => {
-    if (!selectedProfile || selectedTargets.length === 0 || isBusy) return;
+    if (selectedProfileJobs.length === 0 || isBusy) return;
 
     const trimmedSource = videoSourcePath.trim();
     const payload: PmAttachVideoRunInput = {
-      profileId: selectedProfile.id,
-      targets: selectedTargets,
+      profileId: selectedProfileJobs[0].profileId,
+      targets: selectedProfileJobs[0].targets,
+      profileJobs: selectedProfileJobs,
       sourcePath: trimmedSource || undefined,
       sourceSheet: trimmedSource ? videoSourceSheet.trim() || undefined : undefined,
       autoChainBatches,
@@ -541,13 +714,19 @@ export function AttachVideoSubTab({
       ...prev,
       running: true,
       needsHuman: false,
-      profileId: selectedProfile.id,
+      profileId: payload.profileId,
+      currentAccountIndex: 0,
+      totalAccounts: selectedProfileJobs.length,
+      currentProfileName: selectedProfileJobs[0].profileName ?? null,
       currentShopIndex: 0,
-      totalShops: payload.targets.length,
+      totalShops: selectedTargets.length,
       currentProductIndex: 0,
       totalProductsInBatch: 0,
       currentProductSku: '',
-      phaseText: 'Đang khởi chạy Gắn video…'
+      phaseText:
+        selectedProfileJobs.length > 1
+          ? `Đang khởi chạy Gắn video tuần tự ${selectedProfileJobs.length} tài khoản (${selectedTargets.length} shop)…`
+          : 'Đang khởi chạy Gắn video…'
     }));
 
     try {
@@ -555,10 +734,7 @@ export function AttachVideoSubTab({
       setStatus(finalStatus);
       if (prevRunningRef.current && !finalStatus.running) {
         prevRunningRef.current = false;
-        const pid = finalStatus.profileId ?? selectedProfile.id;
-        if (selectedProfileIdRef.current === pid) {
-          await loadProfileShopsAndRound(pid, { autoCheck: false, silent: true });
-        }
+        await loadAllShopsAndRounds({ silent: true });
         setNotice({
           level: finalStatus.ok ? 'ok' : 'warn',
           text: finalStatus.message
@@ -627,13 +803,18 @@ export function AttachVideoSubTab({
       <section className="card">
         <div className="card-title-row" style={{ flexWrap: 'wrap' }}>
           <span className="card-title">
-            1. Danh sách shop{selectedProfile ? ` — ${selectedProfile.name}` : ''} ({checkedRowKeys.size}/{shops.length} đã chọn)
+            1. Danh sách shop{selectedProfile ? ` — ${selectedProfile.name}` : ''} (
+            {profileCheckedCount}/{profileShops.length} đã chọn)
+            {showGlobalSelectionBadge
+              ? ` · Tổng ${selectedProfileJobs.length} acc: ${selectedTargets.length} shop`
+              : ''}
           </span>
         </div>
 
         {!selectedProfile ? (
           <div className="empty-profile-notice">
-            Chọn một tài khoản ở cột bên trái để gắn video.
+            Chọn một tài khoản ở cột bên trái để xem chi tiết vòng (vẫn có thể tick nhiều acc trực
+            tiếp ở cột TÀI KHOẢN).
           </div>
         ) : (
           <>
@@ -668,7 +849,7 @@ export function AttachVideoSubTab({
                 type="button"
                 className="btn btn-xs"
                 disabled={isBusy || loadingShops}
-                onClick={() => void loadProfileShopsAndRound(selectedProfile.id, { autoCheck: false })}
+                onClick={() => void loadAllShopsAndRounds({ silent: false })}
               >
                 {loadingShops ? 'Đang tải…' : 'Làm mới'}
               </button>
@@ -723,16 +904,16 @@ export function AttachVideoSubTab({
                   {filteredShops.length === 0 ? (
                     <tr>
                       <td colSpan={4} className="muted" style={{ textAlign: 'center', padding: 12 }}>
-                        {shops.length === 0
+                        {profileShops.length === 0
                           ? 'Acc này chưa có shop nào — hãy đọc danh sách shop ở tab Đồng bộ trước.'
                           : 'Không có shop nào khớp từ khoá tìm kiếm.'}
                       </td>
                     </tr>
                   ) : (
                     filteredShops.map((shop) => {
-                      const checked = checkedRowKeys.has(shop.rowKey);
+                      const checked = effectiveCheckedShopIds.has(shop.id);
                       const round = roundByRowKey.get(shop.rowKey);
-                      const liveProg = progressByRowKey.get(shop.rowKey);
+                      const liveProg = progressByShopId.get(shop.id);
                       const summaryText = liveProg?.summary || round?.summary || '—';
 
                       return (
@@ -746,7 +927,7 @@ export function AttachVideoSubTab({
                               checked={checked}
                               disabled={isBusy}
                               aria-label={`Chọn ${shopDisplayName(shop)}`}
-                              onChange={() => handleToggleShop(shop.rowKey)}
+                              onChange={() => handleToggleShop(shop.id)}
                             />
                           </td>
                           <td>
@@ -903,12 +1084,14 @@ export function AttachVideoSubTab({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={isBusy || !selectedProfile || selectedTargets.length === 0}
+            disabled={isBusy || selectedProfileJobs.length === 0}
             onClick={() => void handleStartAttachVideo()}
           >
             {isBusy
               ? 'Đang gắn video…'
-              : `Bắt đầu gắn video (${selectedTargets.length} shop)`}
+              : selectedProfileJobs.length > 1
+                ? `Bắt đầu gắn video (${selectedProfileJobs.length} acc · ${selectedTargets.length} shop)`
+                : `Bắt đầu gắn video (${selectedTargets.length} shop)`}
           </button>
           <button
             type="button"
@@ -926,6 +1109,15 @@ export function AttachVideoSubTab({
         </div>
 
         <div className="av-progress-meta">
+          {(status.totalAccounts ?? 0) > 1 && (
+            <span>
+              Acc:{' '}
+              <strong>
+                {status.currentAccountIndex ?? 0}/{status.totalAccounts}
+              </strong>
+              {status.currentProfileName ? ` (${status.currentProfileName})` : ''}
+            </span>
+          )}
           <span>
             Shop: <strong>{status.currentShopIndex}/{status.totalShops}</strong>
           </span>
@@ -978,12 +1170,19 @@ export function AttachVideoSubTab({
                 </tr>
               ) : (
                 status.shops.map((row) => (
-                  <tr key={`${row.discoveredShopId}-${row.rowKey}`} className={`av-shop-row is-${row.status}`}>
+                  <tr
+                    key={`${row.profileId ?? 0}-${row.discoveredShopId}-${row.rowKey}`}
+                    className={`av-shop-row is-${row.status}`}
+                  >
                     <td>
                       <div className="shop-name" title={row.label}>
                         {row.label}
                       </div>
-                      {row.stepLabel && <div className="shop-sub">{row.stepLabel}</div>}
+                      <div className="shop-sub">
+                        {(status.totalAccounts ?? 0) > 1 && row.profileName
+                          ? `${row.profileName}${row.stepLabel ? ` · ${row.stepLabel}` : ''}`
+                          : row.stepLabel || ''}
+                      </div>
                     </td>
                     <td>
                       <span className={`av-status-pill ${row.status}`}>

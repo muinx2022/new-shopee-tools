@@ -21,11 +21,16 @@ import {
   createInitialOrdersSelectionState,
   getExportProfileCheckMeta,
   getOrdersProfileCheckMeta,
+  getPmProfileCheckMeta,
+  isPmProfileCheckboxDisabled,
   setOrdersProfilesCheckedBulk,
+  setPmProfilesShopsBulk,
   syncOrdersSelectionProfiles,
   toggleExportProfileShops,
   toggleOrdersProfileChecked,
-  type OrdersAccShopSelectionState
+  togglePmProfileShops,
+  type OrdersAccShopSelectionState,
+  type PmProfileShopPool
 } from './components/acc-shop-selection';
 import { AccountInfoPanel } from './account-info/AccountInfoPanel';
 import type { AccountConfigSection } from './components/AccountConfigView';
@@ -147,6 +152,27 @@ export function App(): React.ReactElement {
   );
   const exportShopsByProfileRef = useRef<Map<number, number[]>>(exportShopsByProfile);
   exportShopsByProfileRef.current = exportShopsByProfile;
+
+  // Independent multi-account shop selection states for other Product Man sub-tabs
+  const [syncCheckedShopIds, setSyncCheckedShopIds] = useState<Set<number>>(() => new Set());
+  const [multiUploadCheckedShopIds, setMultiUploadCheckedShopIds] = useState<Set<number>>(
+    () => new Set()
+  );
+  const [multiUploadPoolByProfile, setMultiUploadPoolByProfile] = useState<
+    Map<number, PmProfileShopPool>
+  >(() => new Map());
+  const [attachVideoCheckedShopIds, setAttachVideoCheckedShopIds] = useState<Set<number>>(
+    () => new Set()
+  );
+  const [attachVideoPoolByProfile, setAttachVideoPoolByProfile] = useState<
+    Map<number, PmProfileShopPool>
+  >(() => new Map());
+  const [liveVideoCheckedShopIds, setLiveVideoCheckedShopIds] = useState<Set<number>>(
+    () => new Set()
+  );
+  const [liveVideoPoolByProfile, setLiveVideoPoolByProfile] = useState<
+    Map<number, PmProfileShopPool>
+  >(() => new Map());
 
   // Marketing single-run trigger from AccountConfigView
   const [mktExternalRunRequest, setMktExternalRunRequest] = useState<MktExternalRunRequest | null>(
@@ -443,17 +469,88 @@ export function App(): React.ReactElement {
         return changed ? next : prev;
       });
     }
+
+    const prunePoolMap = (prev: Map<number, PmProfileShopPool>): Map<number, PmProfileShopPool> => {
+      let changed = false;
+      const next = new Map<number, PmProfileShopPool>();
+      for (const [pid, pool] of prev.entries()) {
+        if (validSet.has(pid)) next.set(pid, pool);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    };
+    setMultiUploadPoolByProfile(prunePoolMap);
+    setAttachVideoPoolByProfile(prunePoolMap);
+    setLiveVideoPoolByProfile(prunePoolMap);
   }, [profiles]);
 
+  // Prune deleted shops from multi-account Product Man selection sets
+  useEffect(() => {
+    const validShopIds = new Set(shops.map((s) => s.id));
+    const pruneChecked = (prev: Set<number>): Set<number> => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (validShopIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    };
+    setSyncCheckedShopIds(pruneChecked);
+    setMultiUploadCheckedShopIds(pruneChecked);
+    setAttachVideoCheckedShopIds(pruneChecked);
+    setLiveVideoCheckedShopIds(pruneChecked);
+  }, [shops]);
+
+  const fallbackPmPoolByProfile = useMemo(() => {
+    const map = new Map<number, PmProfileShopPool>();
+    for (const s of shops) {
+      let entry = map.get(s.profileId);
+      if (!entry) {
+        entry = { allIds: [] };
+        map.set(s.profileId, entry);
+      }
+      entry.allIds.push(s.id);
+    }
+    return map;
+  }, [shops]);
+
+  const effectiveMultiUploadPool = useMemo(() => {
+    const map = new Map<number, PmProfileShopPool>(fallbackPmPoolByProfile);
+    for (const [pid, pool] of multiUploadPoolByProfile.entries()) {
+      map.set(pid, pool);
+    }
+    return map;
+  }, [fallbackPmPoolByProfile, multiUploadPoolByProfile]);
+
+  const effectiveAttachVideoPool = useMemo(() => {
+    const map = new Map<number, PmProfileShopPool>(fallbackPmPoolByProfile);
+    for (const [pid, pool] of attachVideoPoolByProfile.entries()) {
+      map.set(pid, pool);
+    }
+    return map;
+  }, [fallbackPmPoolByProfile, attachVideoPoolByProfile]);
+
+  const effectiveLiveVideoPool = useMemo(() => {
+    const map = new Map<number, PmProfileShopPool>(fallbackPmPoolByProfile);
+    for (const [pid, pool] of liveVideoPoolByProfile.entries()) {
+      map.set(pid, pool);
+    }
+    return map;
+  }, [fallbackPmPoolByProfile, liveVideoPoolByProfile]);
+
   const loadShops = useCallback(
-    async (profileId: number) => {
+    async (_profileId?: number) => {
       const reqId = ++loadShopsReqRef.current;
       try {
-        const list = await api.shops.list(profileId);
-        if (loadShopsReqRef.current !== reqId || selectedProfileIdRef.current !== profileId) return;
+        const list = await api.shops.list();
+        if (loadShopsReqRef.current !== reqId) return;
         setShops(list);
         setSelectedRowKeys((prev) => {
-          const validKeys = new Set(list.map((s) => s.rowKey));
+          const curPid = selectedProfileIdRef.current;
+          if (curPid === null) return prev.size === 0 ? prev : new Set();
+          const validKeys = new Set(list.filter((s) => s.profileId === curPid).map((s) => s.rowKey));
           let changed = false;
           const next = new Set<string>();
           for (const k of prev) {
@@ -463,9 +560,7 @@ export function App(): React.ReactElement {
           return changed ? next : prev;
         });
       } catch (err) {
-        if (loadShopsReqRef.current !== reqId || selectedProfileIdRef.current !== profileId) return;
-        setShops([]);
-        setSelectedRowKeys(new Set());
+        if (loadShopsReqRef.current !== reqId) return;
         setUiError(`Không tải được danh sách shop: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
@@ -489,6 +584,7 @@ export function App(): React.ReactElement {
         setSidecarStatus(st);
         if (st.connected) {
           void loadProfiles();
+          void loadShops();
           void loadHubConfig();
         }
       })
@@ -512,16 +608,15 @@ export function App(): React.ReactElement {
       setLogs((prev) => [...prev.slice(-499), entry]);
     });
     const offProgress = api.events.onProgress(setProgress);
-    const offShops = api.events.onShopsChanged((profileId) => {
-      if (selectedProfileIdRef.current === profileId) {
-        void loadShops(profileId);
-      }
+    const offShops = api.events.onShopsChanged(() => {
+      void loadShops();
       void loadProfiles();
     });
     const offSidecar = api.events.onSidecarStatus((status) => {
       setSidecarStatus(status);
       if (status.connected) {
         void loadProfiles();
+        void loadShops();
         void loadHubConfig();
       }
     });
@@ -549,13 +644,7 @@ export function App(): React.ReactElement {
     setSelectedRowKeys(new Set());
     setInspectedShopId(null);
     setInspectedSnapshot(null);
-    setShops([]);
-    if (selectedProfileId !== null) {
-      void loadShops(selectedProfileId);
-    } else {
-      loadShopsReqRef.current += 1;
-    }
-  }, [selectedProfileId, loadShops]);
+  }, [selectedProfileId]);
 
   useEffect(() => {
     const reqId = ++inspectReqRef.current;
@@ -1025,6 +1114,59 @@ export function App(): React.ReactElement {
       };
     }
 
+    if (activeControlTab === 'productMan' && pmActiveSubTab !== 'settings') {
+      const cfg =
+        pmActiveSubTab === 'syncDelete'
+          ? {
+              label: 'Đồng bộ & Xoá SP',
+              pool: fallbackPmPoolByProfile,
+              checked: syncCheckedShopIds,
+              setChecked: setSyncCheckedShopIds
+            }
+          : pmActiveSubTab === 'multiUpload'
+            ? {
+                label: 'Upload nhiều shop',
+                pool: effectiveMultiUploadPool,
+                checked: multiUploadCheckedShopIds,
+                setChecked: setMultiUploadCheckedShopIds
+              }
+            : pmActiveSubTab === 'attachVideo'
+              ? {
+                  label: 'Gắn video',
+                  pool: effectiveAttachVideoPool,
+                  checked: attachVideoCheckedShopIds,
+                  setChecked: setAttachVideoCheckedShopIds
+                }
+              : {
+                  label: 'Upload Video',
+                  pool: effectiveLiveVideoPool,
+                  checked: liveVideoCheckedShopIds,
+                  setChecked: setLiveVideoCheckedShopIds
+                };
+
+      return {
+        enabled: true,
+        moduleLabel: cfg.label,
+        getMeta: (p) => {
+          const m = getPmProfileCheckMeta(p.id, cfg.pool, cfg.checked, p.shopCount);
+          const badgeText =
+            m.totalCount > 0 && m.selectedCount > 0
+              ? `${m.selectedCount}/${m.totalCount} shop`
+              : `${m.totalCount} shop`;
+          return {
+            checked: m.checked,
+            indeterminate: m.indeterminate,
+            badgeText,
+            isCustomSubset: m.isCustomSubset
+          };
+        },
+        isCheckboxDisabled: (p) => isPmProfileCheckboxDisabled(p.id, cfg.pool, cfg.checked),
+        onToggle: (pid) => cfg.setChecked((prev) => togglePmProfileShops(pid, cfg.pool, prev)),
+        onBulkSet: (visibleIds, checked) =>
+          cfg.setChecked((prev) => setPmProfilesShopsBulk(visibleIds, checked, cfg.pool, prev))
+      };
+    }
+
     return { enabled: false };
   }, [
     activeControlTab,
@@ -1032,7 +1174,15 @@ export function App(): React.ReactElement {
     ordersSelection,
     mktCheckedIds,
     exportShopsByProfile,
-    exportCheckedShopIds
+    exportCheckedShopIds,
+    fallbackPmPoolByProfile,
+    syncCheckedShopIds,
+    effectiveMultiUploadPool,
+    multiUploadCheckedShopIds,
+    effectiveAttachVideoPool,
+    attachVideoCheckedShopIds,
+    effectiveLiveVideoPool,
+    liveVideoCheckedShopIds
   ]);
 
   const sidebarBusyIds = useMemo<ReadonlySet<number>>(() => {
@@ -1048,7 +1198,15 @@ export function App(): React.ReactElement {
     busyProfileIdSet
   ]);
 
-  const sidebarDisabled = activeControlTab === 'orders' && ordersBusyProfileIdSet.size > 0;
+  const sidebarDisabled =
+    (activeControlTab === 'orders' && ordersBusyProfileIdSet.size > 0) ||
+    (activeControlTab === 'productMan' &&
+      ((pmActiveSubTab === 'syncDelete' &&
+        (progress.running || Boolean(progress.activeSlots?.includes('xem')))) ||
+        (pmActiveSubTab === 'multiUpload' && Boolean(progress.activeSlots?.includes('xem_upload'))) ||
+        (pmActiveSubTab === 'attachVideo' && Boolean(progress.activeSlots?.includes('xem_video'))) ||
+        (pmActiveSubTab === 'liveVideoUpload' &&
+          Boolean(progress.activeSlots?.includes('xem_live_video')))));
   const activeConfigProfileId =
     activeControlTab === 'settings' &&
     settingsViewState.mode === 'edit' &&
@@ -1409,6 +1567,7 @@ export function App(): React.ReactElement {
                       selectedProfile={selectedProfile}
                       onSelectProfileId={setSelectedProfileId}
                       shops={selectedProfileShops}
+                      allShops={shops}
                       shopSearch={shopSearch}
                       onShopSearchChange={setShopSearch}
                       selectedRowKeys={selectedRowKeys}
@@ -1432,9 +1591,20 @@ export function App(): React.ReactElement {
                       onRunUiAction={runUiAction}
                       onError={setUiError}
                       onSubTabChange={setPmActiveSubTab}
+                      syncCheckedShopIds={syncCheckedShopIds}
+                      onSyncCheckedShopIdsChange={setSyncCheckedShopIds}
                       exportCheckedShopIds={exportCheckedShopIds}
                       onExportCheckedShopIdsChange={setExportCheckedShopIds}
                       onExportShopsByProfileChange={setExportShopsByProfile}
+                      multiUploadCheckedShopIds={multiUploadCheckedShopIds}
+                      onMultiUploadCheckedShopIdsChange={setMultiUploadCheckedShopIds}
+                      onMultiUploadPoolByProfileChange={setMultiUploadPoolByProfile}
+                      attachVideoCheckedShopIds={attachVideoCheckedShopIds}
+                      onAttachVideoCheckedShopIdsChange={setAttachVideoCheckedShopIds}
+                      onAttachVideoPoolByProfileChange={setAttachVideoPoolByProfile}
+                      liveVideoCheckedShopIds={liveVideoCheckedShopIds}
+                      onLiveVideoCheckedShopIdsChange={setLiveVideoCheckedShopIds}
+                      onLiveVideoPoolByProfileChange={setLiveVideoPoolByProfile}
                     />
                   </React.Suspense>
                 </div>

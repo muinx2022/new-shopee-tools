@@ -8,6 +8,8 @@ import {
   getEffectiveSelectedShopKeys,
   getExportProfileCheckMeta,
   getOrdersProfileCheckMeta,
+  getPmProfileCheckMeta,
+  isPmProfileCheckboxDisabled,
   isSplitHalf,
   MAX_SPLIT_PERCENT,
   MIN_SPLIT_PERCENT,
@@ -15,9 +17,13 @@ import {
   resolveSplitPercent,
   setOrdersProfilesCheckedBulk,
   setOrdersProfileShopSelection,
+  setPmProfilesShopsBulk,
+  setSingleProfileCheckedShops,
   syncOrdersSelectionProfiles,
   toggleExportProfileShops,
-  toggleOrdersProfileChecked
+  toggleOrdersProfileChecked,
+  togglePmProfileShops,
+  type PmProfileShopPool
 } from '../src/renderer/src/components/acc-shop-selection';
 
 describe('resolveSplitPercent', () => {
@@ -256,5 +262,81 @@ describe('Export Excel multi-account helpers', () => {
     // None checked -> check all shops of profile 2
     checked = toggleExportProfileShops(2, shopsByProfile, checked);
     expect([...checked].sort((a, b) => a - b)).toEqual([201, 202]);
+  });
+});
+
+describe('Product Man multi-account pool helpers', () => {
+  it('computes check meta, subset state, and disables empty or 100%-restricted profiles', () => {
+    const poolByProfile = new Map<number, PmProfileShopPool>([
+      [1, { allIds: [11, 12, 13], defaultIds: [11, 13] }], // shop 12 restricted
+      [2, { allIds: [21, 22], defaultIds: [] }], // 100% restricted
+      [3, { allIds: [], defaultIds: [] }] // no shops
+    ]);
+
+    expect(getPmProfileCheckMeta(99, poolByProfile, new Set([11]), 5)).toEqual({
+      checked: false,
+      indeterminate: false,
+      selectedCount: 0,
+      totalCount: 5,
+      isCustomSubset: false
+    });
+
+    expect(getPmProfileCheckMeta(1, poolByProfile, new Set([11]), 3)).toEqual({
+      checked: true,
+      indeterminate: true,
+      selectedCount: 1,
+      totalCount: 3,
+      isCustomSubset: true
+    });
+
+    expect(isPmProfileCheckboxDisabled(1, poolByProfile, new Set())).toBe(false);
+    expect(isPmProfileCheckboxDisabled(2, poolByProfile, new Set())).toBe(true);
+    // If user manually checked a restricted shop of profile 2, allow unchecking via sidebar
+    expect(isPmProfileCheckboxDisabled(2, poolByProfile, new Set([21]))).toBe(false);
+    expect(isPmProfileCheckboxDisabled(3, poolByProfile, new Set())).toBe(true);
+    expect(isPmProfileCheckboxDisabled(99, poolByProfile, new Set())).toBe(true);
+  });
+
+  it('toggles profile shops respecting defaultIds and clears manual restricted ticks', () => {
+    const poolByProfile = new Map<number, PmProfileShopPool>([
+      [1, { allIds: [11, 12, 13], defaultIds: [11, 13] }],
+      [2, { allIds: [21, 22], defaultIds: [] }]
+    ]);
+
+    // None checked -> checks only defaultIds (11, 13), skipping restricted 12
+    let checked = togglePmProfileShops(1, poolByProfile, new Set());
+    expect([...checked].sort((a, b) => a - b)).toEqual([11, 13]);
+
+    // All defaultIds checked -> clears ALL ids of profile 1 (including manual 12 if present)
+    checked.add(12);
+    checked = togglePmProfileShops(1, poolByProfile, checked);
+    expect([...checked]).toEqual([]);
+
+    // 100% restricted profile -> toggling clears any manually checked shop
+    checked = new Set([21, 999]);
+    checked = togglePmProfileShops(2, poolByProfile, checked);
+    expect([...checked]).toEqual([999]);
+  });
+
+  it('supports bulk toggling and scoping single-profile updates without losing other profiles', () => {
+    const poolByProfile = new Map<number, PmProfileShopPool>([
+      [1, { allIds: [11, 12], defaultIds: [11] }],
+      [2, { allIds: [21, 22] }],
+      [3, { allIds: [31], defaultIds: [] }]
+    ]);
+
+    let checked = setPmProfilesShopsBulk([1, 2, 3], true, poolByProfile, new Set([99]));
+    expect([...checked].sort((a, b) => a - b)).toEqual([11, 21, 22, 99]);
+
+    checked = setPmProfilesShopsBulk([2], false, poolByProfile, checked);
+    expect([...checked].sort((a, b) => a - b)).toEqual([11, 99]);
+
+    // Updating profile 1 only keeps profile 99 and ignores out-of-profile ids like 777
+    checked = setSingleProfileCheckedShops(checked, [11, 12], [12, 777]);
+    expect([...checked].sort((a, b) => a - b)).toEqual([12, 99]);
+
+    // Clearing profile 1 keeps profile 99
+    checked = setSingleProfileCheckedShops(checked, [11, 12], []);
+    expect([...checked]).toEqual([99]);
   });
 });

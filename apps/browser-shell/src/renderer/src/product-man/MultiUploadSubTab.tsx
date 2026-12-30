@@ -3,6 +3,7 @@ import {
   SHOPEE_UPLOAD_CATEGORIES,
   type BrowserProfileDto,
   type HubConfigDto,
+  type PmAutoUploadProfileJobInput,
   type PmAutoUploadRunInput,
   type PmAutoUploadRunStatusDto,
   type PmAutoUploadShopProgressDto,
@@ -11,6 +12,10 @@ import {
   type PmExportShopDto,
   type PmSharedSheetMode
 } from '@new-shopee-tools/shared-contracts';
+import {
+  setSingleProfileCheckedShops,
+  type PmProfileShopPool
+} from '../components/acc-shop-selection';
 import {
   areExportSettingsEqual,
   computeManualSheetToSave,
@@ -21,12 +26,16 @@ import {
 } from './export-utils';
 
 interface MultiUploadSubTabProps {
+  profiles?: BrowserProfileDto[];
   selectedProfile: BrowserProfileDto | null;
   profilesVersion?: number;
   isTabActive?: boolean;
   sharedSettings: PmExportSettingsDto | null;
   onSettingsUpdated: (next: PmExportSettingsDto) => void;
   onOpenSettings: () => void;
+  checkedShopIds?: Set<number>;
+  onCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
+  onPoolByProfileChange?: (map: Map<number, PmProfileShopPool>) => void;
   onError: (msg: string | null) => void;
 }
 
@@ -54,6 +63,9 @@ const IDLE_STATUS: PmAutoUploadRunStatusDto = {
   running: false,
   runId: null,
   profileId: null,
+  currentAccountIndex: 0,
+  totalAccounts: 0,
+  currentProfileName: null,
   categoryName: '',
   currentShopIndex: 0,
   totalShops: 0,
@@ -92,12 +104,16 @@ function statusPillLabel(status: PmAutoUploadShopStatus): string {
 }
 
 export function MultiUploadSubTab({
+  profiles,
   selectedProfile,
   profilesVersion,
   isTabActive,
   sharedSettings,
   onSettingsUpdated,
   onOpenSettings,
+  checkedShopIds: checkedShopIdsProp,
+  onCheckedShopIdsChange,
+  onPoolByProfileChange,
   onError
 }: MultiUploadSubTabProps): React.ReactElement {
   const api = window.shopeeApp;
@@ -114,7 +130,9 @@ export function MultiUploadSubTab({
   const [importingLegacy, setImportingLegacy] = useState(false);
 
   const [search, setSearch] = useState('');
-  const [checkedShopIds, setCheckedShopIds] = useState<Set<number>>(() => new Set());
+  const [localCheckedShopIds, setLocalCheckedShopIds] = useState<Set<number>>(() => new Set());
+  const effectiveCheckedShopIds = checkedShopIdsProp ?? localCheckedShopIds;
+  const updateCheckedShopIds = onCheckedShopIdsChange ?? setLocalCheckedShopIds;
 
   const [workbookPath, setWorkbookPath] = useState('');
   const [exportDirectory, setExportDirectory] = useState('');
@@ -150,7 +168,7 @@ export function MultiUploadSubTab({
   const lastSavedSettingsRef = useRef<PmExportSettingsDto | null>(null);
   const categoryDirtyRef = useRef(false);
   const configSectionRef = useRef<HTMLElement | null>(null);
-  const lastAutoSelectedProfileIdRef = useRef<number | null>(null);
+  const didInitialAutoCheckRef = useRef(false);
   const prevRunningRef = useRef(false);
   const startingRef = useRef(false);
   const preStartRunIdRef = useRef<string | null>(null);
@@ -453,41 +471,87 @@ export function MultiUploadSubTab({
     };
   }, [sheetsError, workbookPath]);
 
+  const sortedProfiles = useMemo(() => {
+    const list =
+      profiles && profiles.length > 0
+        ? [...profiles]
+        : selectedProfile
+          ? [selectedProfile]
+          : [];
+    list.sort((a, b) => a.name.localeCompare(b.name, 'vi'));
+    return list;
+  }, [profiles, selectedProfile]);
+
+  const profileNameById = useMemo(
+    () => new Map(sortedProfiles.map((p) => [p.id, p.name])),
+    [sortedProfiles]
+  );
+
   const profileShops = useMemo(() => {
     if (!selectedProfile) return [];
     return allShops.filter((s) => s.profileId === selectedProfile.id);
   }, [allShops, selectedProfile]);
 
-  // Tự tick các shop chưa export khi load lần đầu hoặc khi đổi acc
+  // Report per-profile shop pool for global sidebar checkboxes
+  const poolByProfile = useMemo(() => {
+    const map = new Map<number, PmProfileShopPool>();
+    const rawByProfile = new Map<number, PmExportShopDto[]>();
+    for (const s of allShops) {
+      const list = rawByProfile.get(s.profileId);
+      if (list) list.push(s);
+      else rawByProfile.set(s.profileId, [s]);
+    }
+    for (const [pid, list] of rawByProfile.entries()) {
+      const allIds = list.map((s) => s.discoveredShopId);
+      const notExportedIds = list.filter((s) => !s.isExcelExported).map((s) => s.discoveredShopId);
+      map.set(pid, {
+        allIds,
+        defaultIds: notExportedIds.length > 0 ? notExportedIds : allIds
+      });
+    }
+    return map;
+  }, [allShops]);
+
   useEffect(() => {
-    if (!selectedProfile) {
-      lastAutoSelectedProfileIdRef.current = null;
-      setCheckedShopIds(new Set());
-      return;
-    }
-    if (!shopsHydrated) {
-      setCheckedShopIds(new Set());
-      return;
-    }
-    if (lastAutoSelectedProfileIdRef.current !== selectedProfile.id) {
-      lastAutoSelectedProfileIdRef.current = selectedProfile.id;
-      setCheckedShopIds(
-        new Set(profileShops.filter((s) => !s.isExcelExported).map((s) => s.discoveredShopId))
-      );
-      return;
-    }
-    // Same profile: prune any deleted/removed shops
-    const validIds = new Set(profileShops.map((s) => s.discoveredShopId));
-    setCheckedShopIds((prev) => {
-      let changed = false;
-      const next = new Set<number>();
-      for (const id of prev) {
-        if (validIds.has(id)) next.add(id);
-        else changed = true;
+    onPoolByProfileChange?.(poolByProfile);
+  }, [onPoolByProfileChange, poolByProfile]);
+
+  // Tự tick các shop chưa export của acc đầu tiên CHỈ 1 lần khi hydrate; đổi acc không ghi đè tick đa acc
+  useEffect(() => {
+    if (!shopsHydrated) return;
+    if (!didInitialAutoCheckRef.current && selectedProfile) {
+      didInitialAutoCheckRef.current = true;
+      if (effectiveCheckedShopIds.size === 0) {
+        const defaults = profileShops
+          .filter((s) => !s.isExcelExported)
+          .map((s) => s.discoveredShopId);
+        if (defaults.length > 0) {
+          updateCheckedShopIds(new Set(defaults));
+        }
       }
-      return changed ? next : prev;
-    });
-  }, [profileShops, selectedProfile, shopsHydrated]);
+      return;
+    }
+    if (!onCheckedShopIdsChange) {
+      const validIds = new Set(allShops.map((s) => s.discoveredShopId));
+      setLocalCheckedShopIds((prev) => {
+        let changed = false;
+        const next = new Set<number>();
+        for (const id of prev) {
+          if (validIds.has(id)) next.add(id);
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [
+    allShops,
+    effectiveCheckedShopIds.size,
+    onCheckedShopIdsChange,
+    profileShops,
+    selectedProfile,
+    shopsHydrated,
+    updateCheckedShopIds
+  ]);
 
   const filteredShops = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -508,12 +572,12 @@ export function MultiUploadSubTab({
 
   const effectiveMatchByShopId = useMemo(() => {
     const map = new Map<number, EffectiveSheetMatch>();
-    for (const s of profileShops) {
+    for (const s of allShops) {
       const hubName = s.shopId ? hubShopNames.get(s.shopId) ?? null : null;
       map.set(s.discoveredShopId, resolveEffectiveSheetMatch(workbookSheets, s, hubName));
     }
     return map;
-  }, [hubShopNames, profileShops, workbookSheets]);
+  }, [allShops, hubShopNames, workbookSheets]);
 
   const progressByShopId = useMemo(() => {
     const map = new Map<number, PmAutoUploadShopProgressDto>();
@@ -537,20 +601,76 @@ export function MultiUploadSubTab({
     return items;
   }, [exportDirectory, hubConfig, sizeChartImagePath]);
 
-  const selectedTargets = useMemo(() => {
-    return profileShops
-      .filter((s) => checkedShopIds.has(s.discoveredShopId))
-      .map((s) => {
-        const matched = effectiveMatchByShopId.get(s.discoveredShopId)?.effectiveSheet ?? '';
-        const resolvedSheet = sheetMode === 'single' ? sharedSheet.trim() : matched;
-        return {
-          discoveredShopId: s.discoveredShopId,
-          rowKey: s.rowKey,
-          label: shopDisplayName(s),
-          sheet: resolvedSheet
-        };
+  const selectedProfileJobs = useMemo<PmAutoUploadProfileJobInput[]>(() => {
+    const byProfile = new Map<number, PmExportShopDto[]>();
+    for (const s of allShops) {
+      if (!effectiveCheckedShopIds.has(s.discoveredShopId)) continue;
+      const list = byProfile.get(s.profileId);
+      if (list) list.push(s);
+      else byProfile.set(s.profileId, [s]);
+    }
+    const jobs: PmAutoUploadProfileJobInput[] = [];
+    const seen = new Set<number>();
+    const orderedIds = [
+      ...sortedProfiles.map((p) => p.id),
+      ...[...byProfile.keys()].filter((id) => !sortedProfiles.some((p) => p.id === id))
+    ];
+    for (const pid of orderedIds) {
+      if (seen.has(pid)) continue;
+      seen.add(pid);
+      const list = byProfile.get(pid);
+      if (!list || list.length === 0) continue;
+      const pName = profileNameById.get(pid) ?? `#${pid}`;
+      jobs.push({
+        profileId: pid,
+        profileName: pName,
+        targets: list.map((s) => {
+          const matched = effectiveMatchByShopId.get(s.discoveredShopId)?.effectiveSheet ?? '';
+          const resolvedSheet = sheetMode === 'single' ? sharedSheet.trim() : matched;
+          return {
+            profileId: pid,
+            profileName: pName,
+            discoveredShopId: s.discoveredShopId,
+            rowKey: s.rowKey,
+            label: shopDisplayName(s),
+            sheet: resolvedSheet
+          };
+        })
       });
-  }, [checkedShopIds, effectiveMatchByShopId, profileShops, sheetMode, sharedSheet]);
+    }
+    return jobs;
+  }, [
+    allShops,
+    effectiveCheckedShopIds,
+    effectiveMatchByShopId,
+    profileNameById,
+    sharedSheet,
+    sheetMode,
+    sortedProfiles
+  ]);
+
+  const selectedTargets = useMemo(
+    () => selectedProfileJobs.flatMap((j) => j.targets),
+    [selectedProfileJobs]
+  );
+
+  const profileCheckedCount = useMemo(() => {
+    let count = 0;
+    for (const s of profileShops) {
+      if (effectiveCheckedShopIds.has(s.discoveredShopId)) count += 1;
+    }
+    return count;
+  }, [effectiveCheckedShopIds, profileShops]);
+
+  const showGlobalSelectionBadge =
+    selectedProfileJobs.length > 1 || selectedTargets.length > profileCheckedCount;
+
+  const missingSheetCount = useMemo(() => {
+    if (sheetMode === 'single') {
+      return sharedSheet.trim() ? 0 : selectedTargets.length;
+    }
+    return selectedTargets.filter((t) => !t.sheet.trim()).length;
+  }, [selectedTargets, sharedSheet, sheetMode]);
 
   const isBusy = starting || status.running;
   const singleSheetValid =
@@ -558,7 +678,7 @@ export function MultiUploadSubTab({
     (workbookSheets.length === 0 || workbookSheets.includes(sharedSheet.trim()));
 
   const handleToggleShop = (id: number) => {
-    setCheckedShopIds((prev) => {
+    updateCheckedShopIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -567,11 +687,18 @@ export function MultiUploadSubTab({
   };
 
   const handleSelectAll = () => {
-    setCheckedShopIds(new Set(filteredShops.map((s) => s.discoveredShopId)));
+    const allProfileIds = profileShops.map((s) => s.discoveredShopId);
+    updateCheckedShopIds((prev) =>
+      setSingleProfileCheckedShops(
+        prev,
+        allProfileIds,
+        filteredShops.map((s) => s.discoveredShopId)
+      )
+    );
   };
 
   const handleUncheckExported = () => {
-    setCheckedShopIds((prev) => {
+    updateCheckedShopIds((prev) => {
       const next = new Set(prev);
       for (const s of profileShops) {
         if (s.isExcelExported) next.delete(s.discoveredShopId);
@@ -581,7 +708,8 @@ export function MultiUploadSubTab({
   };
 
   const handleClearSelection = () => {
-    setCheckedShopIds(new Set());
+    const allProfileIds = profileShops.map((s) => s.discoveredShopId);
+    updateCheckedShopIds((prev) => setSingleProfileCheckedShops(prev, allProfileIds, []));
   };
 
   const handleToggleExportedPill = async (shop: PmExportShopDto) => {
@@ -724,7 +852,10 @@ export function MultiUploadSubTab({
   };
 
   const handleStartAutoUpload = async () => {
-    if (!selectedProfile) return;
+    if (selectedProfileJobs.length === 0) {
+      onError('Vui lòng tick ít nhất 1 shop để chạy Auto Upload.');
+      return;
+    }
     const cleanWorkbookPath = sanitizeLocalFilePath(workbookPath);
     if (!cleanWorkbookPath) {
       onError('Vui lòng chọn file Excel nguồn (.xlsx) trước khi chạy Auto Upload.');
@@ -740,10 +871,6 @@ export function MultiUploadSubTab({
     }
     if (!categoryName.trim()) {
       onError('Vui lòng chọn danh mục cấp 1 Shopee để tải bản mẫu.');
-      return;
-    }
-    if (selectedTargets.length === 0) {
-      onError('Vui lòng tick ít nhất 1 shop để chạy Auto Upload.');
       return;
     }
     if (sheetMode === 'single' && !sharedSheet.trim()) {
@@ -762,7 +889,7 @@ export function MultiUploadSubTab({
     const maxSec = Math.max(minSec, toIntOrFallback(restMaxSeconds, 300, minSec));
 
     const payload: PmAutoUploadRunInput = {
-      profileId: selectedProfile.id,
+      profileId: selectedProfileJobs[0].profileId,
       workbookPath: cleanWorkbookPath,
       sheetMode,
       sharedSheet: sharedSheet.trim(),
@@ -777,7 +904,8 @@ export function MultiUploadSubTab({
       pushToHubAfterSync,
       restMinSeconds: minSec,
       restMaxSeconds: maxSec,
-      targets: selectedTargets
+      targets: selectedProfileJobs[0].targets,
+      profileJobs: selectedProfileJobs
     };
 
     preStartRunIdRef.current = status.runId ?? null;
@@ -802,11 +930,17 @@ export function MultiUploadSubTab({
       ...prev,
       running: true,
       needsHuman: false,
-      profileId: selectedProfile.id,
+      profileId: payload.profileId,
+      currentAccountIndex: 0,
+      totalAccounts: selectedProfileJobs.length,
+      currentProfileName: selectedProfileJobs[0].profileName ?? null,
       categoryName: payload.categoryName,
-      totalShops: payload.targets.length,
+      totalShops: selectedTargets.length,
       currentShopIndex: 0,
-      phaseText: 'Đang khởi chạy Auto Upload...'
+      phaseText:
+        selectedProfileJobs.length > 1
+          ? `Đang khởi chạy Auto Upload tuần tự ${selectedProfileJobs.length} tài khoản (${selectedTargets.length} shop)...`
+          : 'Đang khởi chạy Auto Upload...'
     }));
 
     try {
@@ -963,8 +1097,16 @@ export function MultiUploadSubTab({
       <section className="card">
         <div className="card-title-row">
           <span className="card-title">
-            1. Danh sách shop ({selectedTargets.length}/{profileShops.length} đã tick)
+            1. Danh sách shop ({profileCheckedCount}/{profileShops.length} đã tick)
+            {showGlobalSelectionBadge
+              ? ` · Tổng ${selectedProfileJobs.length} acc: ${selectedTargets.length} shop`
+              : ''}
           </span>
+          {missingSheetCount > 0 && workbookSheets.length > 0 && (
+            <span className="pm-sheet-miss pm-sheet-miss-badge">
+              {missingSheetCount} shop thiếu sheet
+            </span>
+          )}
         </div>
 
         <div className="row-wrap" style={{ alignItems: 'center' }}>
@@ -1018,7 +1160,7 @@ export function MultiUploadSubTab({
                 </tr>
               ) : (
                 filteredShops.map((shop) => {
-                  const checked = checkedShopIds.has(shop.discoveredShopId);
+                  const checked = effectiveCheckedShopIds.has(shop.discoveredShopId);
                   const eff = effectiveMatchByShopId.get(shop.discoveredShopId);
                   const selectedSheet = eff?.effectiveSheet ?? '';
                   const prog = progressByShopId.get(shop.discoveredShopId);
@@ -1457,13 +1599,17 @@ export function MultiUploadSubTab({
             className="btn btn-primary"
             disabled={
               isBusy ||
-              selectedTargets.length === 0 ||
+              selectedProfileJobs.length === 0 ||
               !workbookPath.trim() ||
               !categoryName.trim()
             }
             onClick={() => void handleStartAutoUpload()}
           >
-            {isBusy ? 'Đang chạy Auto Upload…' : `Auto Upload (${selectedTargets.length} shop)`}
+            {isBusy
+              ? 'Đang chạy Auto Upload…'
+              : selectedProfileJobs.length > 1
+                ? `Auto Upload (${selectedProfileJobs.length} acc · ${selectedTargets.length} shop)`
+                : `Auto Upload (${selectedTargets.length} shop)`}
           </button>
           <button
             type="button"
@@ -1478,6 +1624,9 @@ export function MultiUploadSubTab({
         <div className={`progress-banner ${status.needsHuman ? 'human' : ''}`}>
           {status.needsHuman ? '⚠ ' : ''}
           {status.phaseText || status.message || 'Sẵn sàng'}
+          {(status.totalAccounts ?? 0) > 1
+            ? ` · Acc ${status.currentAccountIndex ?? 0}/${status.totalAccounts}${status.currentProfileName ? ` (${status.currentProfileName})` : ''}`
+            : ''}
           {status.totalShops > 0 && status.running
             ? ` (${status.currentShopIndex}/${status.totalShops})`
             : ''}
@@ -1488,6 +1637,48 @@ export function MultiUploadSubTab({
           <span className="pm-upload-status-pill skipped">Bỏ qua: {status.skippedShops}</span>
           <span className="pm-upload-status-pill failed">Lỗi: {status.failedShops}</span>
         </div>
+
+        {(status.totalAccounts ?? 0) > 1 && status.shops.length > 0 && (
+          <div className="shop-list-wrap" style={{ maxHeight: 200 }}>
+            <table className="shop-table">
+              <thead>
+                <tr>
+                  <th>Tài khoản / Shop</th>
+                  <th>Sheet</th>
+                  <th>Trạng thái</th>
+                  <th>Tóm tắt</th>
+                </tr>
+              </thead>
+              <tbody>
+                {status.shops.map((row) => (
+                  <tr
+                    key={`${row.profileId ?? 0}-${row.discoveredShopId}-${row.rowKey}`}
+                    className={`pm-upload-shop-row is-${row.status}`}
+                  >
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{row.label}</div>
+                      <div className="muted" style={{ fontSize: 10 }}>
+                        {row.profileName || `#${row.profileId ?? ''}`}
+                        {row.stepLabel ? ` · ${row.stepLabel}` : ''}
+                      </div>
+                    </td>
+                    <td className="mono" style={{ fontSize: 11 }}>
+                      {row.sheet || '—'}
+                    </td>
+                    <td>
+                      <span className={`pm-upload-status-pill ${row.status}`}>
+                        {statusPillLabel(row.status)}
+                      </span>
+                    </td>
+                    <td style={{ fontSize: 11, wordBreak: 'break-word' }}>
+                      {row.summary || '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
 
         {status.summaryText && <pre className="pm-result-pre">{status.summaryText}</pre>}
       </section>

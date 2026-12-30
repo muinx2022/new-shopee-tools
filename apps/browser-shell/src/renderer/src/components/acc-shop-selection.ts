@@ -428,3 +428,116 @@ export function toggleExportProfileShops(
   }
   return next;
 }
+
+export interface PmProfileShopPool {
+  allIds: number[];
+  defaultIds?: number[];
+}
+
+export function getPmProfileCheckMeta(
+  profileId: number,
+  poolByProfile: ReadonlyMap<number, PmProfileShopPool>,
+  checkedShopIds: ReadonlySet<number>,
+  fallbackShopCount: number
+): {
+  checked: boolean;
+  indeterminate: boolean;
+  selectedCount: number;
+  totalCount: number;
+  isCustomSubset: boolean;
+} {
+  const pool = poolByProfile.get(profileId);
+  if (!pool) {
+    return {
+      checked: false,
+      indeterminate: false,
+      selectedCount: 0,
+      totalCount: Math.max(0, fallbackShopCount),
+      isCustomSubset: false
+    };
+  }
+  const totalCount = pool.allIds.length;
+  let selectedCount = 0;
+  for (const id of pool.allIds) {
+    if (checkedShopIds.has(id)) selectedCount += 1;
+  }
+  const checked = selectedCount > 0;
+  const indeterminate = selectedCount > 0 && selectedCount < totalCount;
+  return {
+    checked,
+    indeterminate,
+    selectedCount,
+    totalCount,
+    isCustomSubset: indeterminate
+  };
+}
+
+export function isPmProfileCheckboxDisabled(
+  profileId: number,
+  poolByProfile: ReadonlyMap<number, PmProfileShopPool>,
+  checkedShopIds: ReadonlySet<number>
+): boolean {
+  const pool = poolByProfile.get(profileId);
+  if (!pool || pool.allIds.length === 0) return true;
+  const targetIds = pool.defaultIds ?? pool.allIds;
+  if (targetIds.length === 0 && !pool.allIds.some((id) => checkedShopIds.has(id))) {
+    return true;
+  }
+  return false;
+}
+
+export function togglePmProfileShops(
+  profileId: number,
+  poolByProfile: ReadonlyMap<number, PmProfileShopPool>,
+  checkedShopIds: ReadonlySet<number>
+): Set<number> {
+  const next = new Set(checkedShopIds);
+  const pool = poolByProfile.get(profileId);
+  if (!pool || pool.allIds.length === 0) return next;
+  const targetIds = pool.defaultIds ?? pool.allIds;
+  if (targetIds.length === 0) {
+    for (const id of pool.allIds) next.delete(id);
+    return next;
+  }
+  const allTargetsChecked = targetIds.every((id) => checkedShopIds.has(id));
+  if (allTargetsChecked) {
+    for (const id of pool.allIds) next.delete(id);
+  } else {
+    for (const id of targetIds) next.add(id);
+  }
+  return next;
+}
+
+export function setPmProfilesShopsBulk(
+  profileIds: readonly number[],
+  checked: boolean,
+  poolByProfile: ReadonlyMap<number, PmProfileShopPool>,
+  checkedShopIds: ReadonlySet<number>
+): Set<number> {
+  const next = new Set(checkedShopIds);
+  for (const pid of profileIds) {
+    const pool = poolByProfile.get(pid);
+    if (!pool || pool.allIds.length === 0) continue;
+    if (checked) {
+      const targetIds = pool.defaultIds ?? pool.allIds;
+      for (const id of targetIds) next.add(id);
+    } else {
+      for (const id of pool.allIds) next.delete(id);
+    }
+  }
+  return next;
+}
+
+export function setSingleProfileCheckedShops(
+  checkedShopIds: ReadonlySet<number>,
+  profileAllShopIds: readonly number[],
+  nextProfileCheckedIds: readonly number[]
+): Set<number> {
+  const allSet = new Set(profileAllShopIds);
+  const next = new Set(checkedShopIds);
+  for (const id of allSet) next.delete(id);
+  for (const id of nextProfileCheckedIds) {
+    if (allSet.has(id)) next.add(id);
+  }
+  return next;
+}

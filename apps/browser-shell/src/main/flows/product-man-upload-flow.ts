@@ -468,6 +468,8 @@ export async function executeAutoUploadPipeline(
     skippedShops: 0,
     failedShops: 0,
     shops: resolvedTargets.map((t) => ({
+      profileId: t.profileId,
+      profileName: t.profileName,
       discoveredShopId: t.discoveredShopId,
       rowKey: t.rowKey,
       label: t.label,

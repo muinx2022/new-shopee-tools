@@ -11,11 +11,13 @@ import type {
   HubSellerShopProductDto,
   OrdersShopDto,
   PmAutoDeleteWorkerStatusDto,
+  PmProfileRowKeysJobInput,
   ProductManDraftAction,
   SellerShopSaleItemDto,
   SellerShopSalesEvaluationDto,
   SyncLatestSnapshotResultDto
 } from '@new-shopee-tools/shared-contracts';
+import { setSingleProfileCheckedShops } from '../components/acc-shop-selection';
 import { resolveProfileScopedXemProgress } from '../flow-status-utils';
 import { analyzeSnapshotProducts } from '../product-man-utils';
 import {
@@ -40,12 +42,16 @@ const PAGE_SIZE = 50;
 const MAX_DELETE_ITEMS = 1000;
 
 interface SyncDeleteSubTabProps {
+  profiles?: BrowserProfileDto[];
+  allLocalShops?: DiscoveredShopDto[];
   selectedProfile: BrowserProfileDto;
   shops: DiscoveredShopDto[];
   shopSearch: string;
   onShopSearchChange: (val: string) => void;
   selectedRowKeys: Set<string>;
   onSelectedRowKeysChange: React.Dispatch<React.SetStateAction<Set<string>>>;
+  syncCheckedShopIds?: Set<number>;
+  onSyncCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
   pushToHub: boolean;
   onPushToHubChange: (val: boolean) => void;
   inspectedShop: DiscoveredShopDto | null;
@@ -76,12 +82,16 @@ function deleteStatusBadge(status: DeleteRequestInfoDto['status']): {
 }
 
 export function SyncDeleteSubTab({
+  profiles,
+  allLocalShops: allLocalShopsProp,
   selectedProfile,
   shops,
   shopSearch,
   onShopSearchChange,
-  selectedRowKeys,
-  onSelectedRowKeysChange,
+  selectedRowKeys: _selectedRowKeys,
+  onSelectedRowKeysChange: _onSelectedRowKeysChange,
+  syncCheckedShopIds: syncCheckedShopIdsProp,
+  onSyncCheckedShopIdsChange,
   pushToHub,
   onPushToHubChange,
   inspectedShop,
@@ -120,10 +130,15 @@ export function SyncDeleteSubTab({
   const [pendingRequests, setPendingRequests] = useState<DeleteRequestInfoDto[]>([]);
 
   // Draft batch state (preserves GĐ 2.1)
+  const [localSyncCheckedShopIds, setLocalSyncCheckedShopIds] = useState<Set<number>>(
+    () => new Set()
+  );
+  const effectiveSyncCheckedShopIds = syncCheckedShopIdsProp ?? localSyncCheckedShopIds;
+  const updateSyncCheckedShopIds = onSyncCheckedShopIdsChange ?? setLocalSyncCheckedShopIds;
   const [syncAfterDraft, setSyncAfterDraft] = useState(true);
   const [pendingDraftConfirm, setPendingDraftConfirm] = useState<{
     action: ProductManDraftAction;
-    rowKeys: string[];
+    profileJobs: PmProfileRowKeysJobInput[];
   } | null>(null);
   const [lastDraftResult, setLastDraftResult] = useState<DraftActionResultDto | null>(null);
 
@@ -658,58 +673,147 @@ export function SyncDeleteSubTab({
     }
   };
 
-  const toggleShopCheck = (rowKey: string) => {
-    onSelectedRowKeysChange((prev) => {
+  const effectiveAllLocalShops = useMemo(() => {
+    if (allLocalShopsProp && allLocalShopsProp.length > 0) return allLocalShopsProp;
+    if (allLocalShops.length > 0) return allLocalShops;
+    return shops;
+  }, [allLocalShops, allLocalShopsProp, shops]);
+
+  const sortedProfiles = useMemo(() => {
+    const list =
+      profiles && profiles.length > 0 ? [...profiles] : [selectedProfile];
+    list.sort((a, b) => a.name.localeCompare(b.name, 'vi'));
+    return list;
+  }, [profiles, selectedProfile]);
+
+  const profileNameById = useMemo(
+    () => new Map(sortedProfiles.map((p) => [p.id, p.name])),
+    [sortedProfiles]
+  );
+
+  const selectedProfileJobs = useMemo<PmProfileRowKeysJobInput[]>(() => {
+    const byProfile = new Map<number, string[]>();
+    for (const s of effectiveAllLocalShops) {
+      if (!effectiveSyncCheckedShopIds.has(s.id)) continue;
+      const list = byProfile.get(s.profileId);
+      if (list) list.push(s.rowKey);
+      else byProfile.set(s.profileId, [s.rowKey]);
+    }
+    const jobs: PmProfileRowKeysJobInput[] = [];
+    const seen = new Set<number>();
+    const orderedIds = [
+      ...sortedProfiles.map((p) => p.id),
+      ...[...byProfile.keys()].filter((id) => !sortedProfiles.some((p) => p.id === id))
+    ];
+    for (const pid of orderedIds) {
+      if (seen.has(pid)) continue;
+      seen.add(pid);
+      const rowKeys = byProfile.get(pid);
+      if (!rowKeys || rowKeys.length === 0) continue;
+      jobs.push({
+        profileId: pid,
+        profileName: profileNameById.get(pid) ?? `#${pid}`,
+        rowKeys
+      });
+    }
+    return jobs;
+  }, [effectiveAllLocalShops, effectiveSyncCheckedShopIds, profileNameById, sortedProfiles]);
+
+  const totalCheckedCount = useMemo(
+    () => selectedProfileJobs.reduce((acc, j) => acc + j.rowKeys.length, 0),
+    [selectedProfileJobs]
+  );
+
+  const profileCheckedCount = useMemo(() => {
+    let count = 0;
+    for (const s of shops) {
+      if (effectiveSyncCheckedShopIds.has(s.id)) count += 1;
+    }
+    return count;
+  }, [effectiveSyncCheckedShopIds, shops]);
+
+  const showGlobalSelectionBadge =
+    selectedProfileJobs.length > 1 || totalCheckedCount > profileCheckedCount;
+
+  const toggleShopCheck = (localId: number) => {
+    updateSyncCheckedShopIds((prev) => {
       const next = new Set(prev);
-      if (next.has(rowKey)) next.delete(rowKey);
-      else next.add(rowKey);
+      if (next.has(localId)) next.delete(localId);
+      else next.add(localId);
       return next;
     });
   };
 
   const selectableShops = useMemo(
-    () => filteredShops.filter((s) => s.rowKey !== null),
+    () => filteredShops.filter((s) => s.rowKey !== null && s.localId !== null),
     [filteredShops]
   );
 
   const toggleAllVisibleShops = () => {
     if (selectableShops.length === 0) return;
-    const allSelected = selectableShops.every((s) => selectedRowKeys.has(s.rowKey!));
-    onSelectedRowKeysChange((prev) => {
-      const next = new Set(prev);
+    const allProfileLocalIds = shops.map((s) => s.id);
+    const visibleIds = selectableShops.map((s) => s.localId!);
+    const allSelected = visibleIds.every((id) => effectiveSyncCheckedShopIds.has(id));
+    updateSyncCheckedShopIds((prev) => {
       if (allSelected) {
-        for (const s of selectableShops) next.delete(s.rowKey!);
-      } else {
-        for (const s of selectableShops) next.add(s.rowKey!);
+        const dropSet = new Set(visibleIds);
+        const remaining = allProfileLocalIds.filter(
+          (id) => prev.has(id) && !dropSet.has(id)
+        );
+        return setSingleProfileCheckedShops(prev, allProfileLocalIds, remaining);
       }
-      return next;
+      const nextProfileIds = new Set(allProfileLocalIds.filter((id) => prev.has(id)));
+      for (const id of visibleIds) nextProfileIds.add(id);
+      return setSingleProfileCheckedShops(prev, allProfileLocalIds, [...nextProfileIds]);
     });
   };
 
   const pendingConfirmShops = useMemo(() => {
     if (!pendingDraftConfirm) return [];
-    const byKey = new Map(shops.map((s) => [s.rowKey, s]));
-    return pendingDraftConfirm.rowKeys
-      .map((rk) => byKey.get(rk) ?? null)
-      .filter((s): s is DiscoveredShopDto => s !== null);
-  }, [pendingDraftConfirm, shops]);
+    const byProfileAndKey = new Map(
+      effectiveAllLocalShops.map((s) => [`${s.profileId}:${s.rowKey}`, s] as const)
+    );
+    const items: Array<{
+      key: string;
+      profileName: string;
+      shopName: string;
+      draftText: string;
+    }> = [];
+    for (const job of pendingDraftConfirm.profileJobs) {
+      const pName = job.profileName ?? profileNameById.get(job.profileId) ?? `#${job.profileId}`;
+      for (const rk of job.rowKeys) {
+        const found = byProfileAndKey.get(`${job.profileId}:${rk}`);
+        items.push({
+          key: `${job.profileId}:${rk}`,
+          profileName: pName,
+          shopName: found?.shopName || rk,
+          draftText: found?.lastSyncAt ? `${found.draftCount} nháp` : 'chưa đồng bộ'
+        });
+      }
+    }
+    return items;
+  }, [effectiveAllLocalShops, pendingDraftConfirm, profileNameById]);
 
   const handleConfirmDraftAction = async () => {
-    if (!pendingDraftConfirm) return;
-    const { action, rowKeys } = pendingDraftConfirm;
+    if (!pendingDraftConfirm || pendingDraftConfirm.profileJobs.length === 0) return;
+    const { action, profileJobs } = pendingDraftConfirm;
+    const primaryProfileId = profileJobs[0].profileId;
+    const primaryRowKeys = profileJobs[0].rowKeys;
     const reqProfileId = selectedProfile.id;
     setPendingDraftConfirm(null);
     onError(null);
     try {
       const res =
         action === 'publish'
-          ? await api.productMan.publishDrafts(reqProfileId, rowKeys, {
+          ? await api.productMan.publishDrafts(primaryProfileId, primaryRowKeys, {
               pushToHub,
-              syncAfter: syncAfterDraft
+              syncAfter: syncAfterDraft,
+              profileJobs
             })
-          : await api.productMan.deleteDrafts(reqProfileId, rowKeys, {
+          : await api.productMan.deleteDrafts(primaryProfileId, primaryRowKeys, {
               pushToHub,
-              syncAfter: syncAfterDraft
+              syncAfter: syncAfterDraft,
+              profileJobs
             });
       if (selectedProfileIdRef.current !== reqProfileId) return;
       setLastDraftResult(res);
@@ -1237,7 +1341,12 @@ export function SyncDeleteSubTab({
       <section className="card">
         <div className="card-title-row">
           <span className="card-title">Đồng bộ &amp; Bản nháp</span>
-          <span className="muted">Đã chọn {selectedRowKeys.size} shop</span>
+          <span className="muted">
+            Đã chọn {profileCheckedCount} shop
+            {showGlobalSelectionBadge
+              ? ` · Tổng ${selectedProfileJobs.length} acc: ${totalCheckedCount} shop`
+              : ''}
+          </span>
         </div>
 
         <div className="row-wrap" style={{ gap: 12 }}>
@@ -1263,37 +1372,48 @@ export function SyncDeleteSubTab({
           <button
             type="button"
             className="btn btn-xs btn-primary"
-            disabled={xemOrProfileBusy || selectedRowKeys.size === 0}
+            disabled={xemOrProfileBusy || selectedProfileJobs.length === 0}
             onClick={() =>
               void onRunUiAction('Đồng bộ SP chọn', () =>
-                api.flows.syncSelectedShops(selectedProfile.id, [...selectedRowKeys], {
-                  pushToHub,
-                  includeExtraLists: true
-                })
+                api.flows.syncSelectedShops(
+                  selectedProfileJobs[0].profileId,
+                  selectedProfileJobs[0].rowKeys,
+                  {
+                    pushToHub,
+                    includeExtraLists: true,
+                    profileJobs: selectedProfileJobs
+                  }
+                )
               )
             }
           >
-            Đồng bộ SP ({selectedRowKeys.size})
+            {selectedProfileJobs.length > 1
+              ? `Đồng bộ SP (${selectedProfileJobs.length} acc · ${totalCheckedCount})`
+              : `Đồng bộ SP (${totalCheckedCount})`}
           </button>
           <button
             type="button"
             className="btn btn-xs btn-success"
-            disabled={xemOrProfileBusy || selectedRowKeys.size === 0}
+            disabled={xemOrProfileBusy || selectedProfileJobs.length === 0}
             onClick={() =>
-              setPendingDraftConfirm({ action: 'publish', rowKeys: [...selectedRowKeys] })
+              setPendingDraftConfirm({ action: 'publish', profileJobs: selectedProfileJobs })
             }
           >
-            Hiển thị bản nháp ({selectedRowKeys.size})
+            {selectedProfileJobs.length > 1
+              ? `Hiển thị bản nháp (${selectedProfileJobs.length} acc · ${totalCheckedCount})`
+              : `Hiển thị bản nháp (${totalCheckedCount})`}
           </button>
           <button
             type="button"
             className="btn btn-xs btn-danger"
-            disabled={xemOrProfileBusy || selectedRowKeys.size === 0}
+            disabled={xemOrProfileBusy || selectedProfileJobs.length === 0}
             onClick={() =>
-              setPendingDraftConfirm({ action: 'delete', rowKeys: [...selectedRowKeys] })
+              setPendingDraftConfirm({ action: 'delete', profileJobs: selectedProfileJobs })
             }
           >
-            Xoá bản nháp ({selectedRowKeys.size})
+            {selectedProfileJobs.length > 1
+              ? `Xoá bản nháp (${selectedProfileJobs.length} acc · ${totalCheckedCount})`
+              : `Xoá bản nháp (${totalCheckedCount})`}
           </button>
         </div>
 
@@ -1308,16 +1428,22 @@ export function SyncDeleteSubTab({
                 ? '⚠ Xoá thật trên Shopee, KHÔNG hoàn tác được'
                 : 'Xác nhận hiển thị bản nháp lên bán'}
             </div>
-            <div className="muted">Áp dụng cho {pendingDraftConfirm.rowKeys.length} shop:</div>
+            <div className="muted">
+              Áp dụng cho {pendingConfirmShops.length} shop
+              {pendingDraftConfirm.profileJobs.length >= 2
+                ? ` (${pendingDraftConfirm.profileJobs.length} tài khoản)`
+                : ''}
+              :
+            </div>
             <ul style={{ margin: 0, paddingLeft: 18, fontSize: 11 }}>
-              {pendingConfirmShops.map((s) => (
-                <li key={s.rowKey}>
-                  <strong>{s.shopName || s.rowKey}</strong> —{' '}
-                  {s.lastSyncAt ? `${s.draftCount} nháp` : 'chưa đồng bộ'}
+              {pendingConfirmShops.map((item) => (
+                <li key={item.key}>
+                  {pendingDraftConfirm.profileJobs.length >= 2 ? (
+                    <span className="muted">[{item.profileName}] </span>
+                  ) : null}
+                  <strong>{item.shopName}</strong> — {item.draftText}
                 </li>
               ))}
-              {pendingConfirmShops.length === 0 &&
-                pendingDraftConfirm.rowKeys.map((rk) => <li key={rk}>{rk}</li>)}
             </ul>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button
@@ -1425,7 +1551,7 @@ export function SyncDeleteSubTab({
                     type="checkbox"
                     checked={
                       selectableShops.length > 0 &&
-                      selectableShops.every((s) => selectedRowKeys.has(s.rowKey!))
+                      selectableShops.every((s) => effectiveSyncCheckedShopIds.has(s.localId!))
                     }
                     onChange={toggleAllVisibleShops}
                   />
@@ -1461,9 +1587,15 @@ export function SyncDeleteSubTab({
                     <td onClick={(e) => e.stopPropagation()}>
                       <input
                         type="checkbox"
-                        disabled={!hasLocal}
-                        checked={hasLocal && selectedRowKeys.has(shop.rowKey!)}
-                        onChange={() => hasLocal && toggleShopCheck(shop.rowKey!)}
+                        disabled={!hasLocal || shop.localId === null}
+                        checked={
+                          hasLocal &&
+                          shop.localId !== null &&
+                          effectiveSyncCheckedShopIds.has(shop.localId)
+                        }
+                        onChange={() =>
+                          hasLocal && shop.localId !== null && toggleShopCheck(shop.localId)
+                        }
                         title={!hasLocal ? 'Shop chỉ có trên Hub (chưa đọc DS shop trên acc này)' : ''}
                       />
                     </td>
@@ -1533,7 +1665,16 @@ export function SyncDeleteSubTab({
                           title="Hiển thị bản nháp"
                           onClick={() =>
                             hasLocal &&
-                            setPendingDraftConfirm({ action: 'publish', rowKeys: [shop.rowKey!] })
+                            setPendingDraftConfirm({
+                              action: 'publish',
+                              profileJobs: [
+                                {
+                                  profileId: selectedProfile.id,
+                                  profileName: selectedProfile.name,
+                                  rowKeys: [shop.rowKey!]
+                                }
+                              ]
+                            })
                           }
                         >
                           Nháp
@@ -1545,7 +1686,16 @@ export function SyncDeleteSubTab({
                           title="Xoá bản nháp"
                           onClick={() =>
                             hasLocal &&
-                            setPendingDraftConfirm({ action: 'delete', rowKeys: [shop.rowKey!] })
+                            setPendingDraftConfirm({
+                              action: 'delete',
+                              profileJobs: [
+                                {
+                                  profileId: selectedProfile.id,
+                                  profileName: selectedProfile.name,
+                                  rowKeys: [shop.rowKey!]
+                                }
+                              ]
+                            })
                           }
                         >
                           Xoá nháp

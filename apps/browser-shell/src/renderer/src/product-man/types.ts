@@ -10,6 +10,7 @@ export type ProductManSubTab =
   | 'exportExcel'
   | 'multiUpload'
   | 'attachVideo'
+  | 'liveVideoUpload'
   | 'settings';
 
 export type PmDataSource = 'local' | 'hub';

@@ -9,9 +9,11 @@ import type {
 import { AttachVideoSubTab } from './AttachVideoSubTab';
 import { areExportSettingsEqual } from './export-utils';
 import { ExportExcelSubTab } from './ExportExcelSubTab';
+import { LiveVideoUploadSubTab } from './LiveVideoUploadSubTab';
 import { MultiUploadSubTab } from './MultiUploadSubTab';
 import { SettingsSubTab } from './SettingsSubTab';
 import { SyncDeleteSubTab } from './SyncDeleteSubTab';
+import type { PmProfileShopPool } from '../components/acc-shop-selection';
 import type { ProductManSubTab } from './types';
 
 interface ProductManPanelProps {
@@ -20,6 +22,7 @@ interface ProductManPanelProps {
   selectedProfile: BrowserProfileDto | null;
   onSelectProfileId: (profileId: number | null) => void;
   shops: DiscoveredShopDto[];
+  allShops?: DiscoveredShopDto[];
   shopSearch: string;
   onShopSearchChange: (val: string) => void;
   selectedRowKeys: Set<string>;
@@ -35,9 +38,20 @@ interface ProductManPanelProps {
   onRunUiAction: (label: string, fn: () => Promise<unknown>) => Promise<void>;
   onError: (msg: string | null) => void;
   onSubTabChange?: (tab: ProductManSubTab) => void;
+  syncCheckedShopIds?: Set<number>;
+  onSyncCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
   exportCheckedShopIds?: Set<number>;
   onExportCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
   onExportShopsByProfileChange?: (map: Map<number, number[]>) => void;
+  multiUploadCheckedShopIds?: Set<number>;
+  onMultiUploadCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
+  onMultiUploadPoolByProfileChange?: (map: Map<number, PmProfileShopPool>) => void;
+  attachVideoCheckedShopIds?: Set<number>;
+  onAttachVideoCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
+  onAttachVideoPoolByProfileChange?: (map: Map<number, PmProfileShopPool>) => void;
+  liveVideoCheckedShopIds?: Set<number>;
+  onLiveVideoCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
+  onLiveVideoPoolByProfileChange?: (map: Map<number, PmProfileShopPool>) => void;
 }
 
 const SUB_TABS: Array<{ id: ProductManSubTab; label: string }> = [
@@ -45,6 +59,7 @@ const SUB_TABS: Array<{ id: ProductManSubTab; label: string }> = [
   { id: 'exportExcel', label: 'Xuất Excel' },
   { id: 'multiUpload', label: 'Upload nhiều shop' },
   { id: 'attachVideo', label: 'Gắn video' },
+  { id: 'liveVideoUpload', label: 'Upload Video (Live & Video)' },
   { id: 'settings', label: 'Cấu hình' }
 ];
 
@@ -104,12 +119,16 @@ export function ProductManPanel(props: ProductManPanelProps): React.ReactElement
             </section>
           ) : (
             <SyncDeleteSubTab
+              profiles={props.profiles}
+              allLocalShops={props.allShops ?? props.shops}
               selectedProfile={props.selectedProfile}
               shops={props.shops}
               shopSearch={props.shopSearch}
               onShopSearchChange={props.onShopSearchChange}
               selectedRowKeys={props.selectedRowKeys}
               onSelectedRowKeysChange={props.onSelectedRowKeysChange}
+              syncCheckedShopIds={props.syncCheckedShopIds}
+              onSyncCheckedShopIdsChange={props.onSyncCheckedShopIdsChange}
               pushToHub={props.pushToHub}
               onPushToHubChange={props.onPushToHubChange}
               inspectedShop={props.inspectedShop}
@@ -146,12 +165,16 @@ export function ProductManPanel(props: ProductManPanelProps): React.ReactElement
       {visitedSubTabs.has('multiUpload') && (
         <div className={activeSubTab === 'multiUpload' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
           <MultiUploadSubTab
+            profiles={props.profiles}
             selectedProfile={props.selectedProfile}
             profilesVersion={props.profilesVersion}
             isTabActive={activeSubTab === 'multiUpload'}
             sharedSettings={sharedSettings}
             onSettingsUpdated={handleSettingsUpdated}
             onOpenSettings={handleOpenSettings}
+            checkedShopIds={props.multiUploadCheckedShopIds}
+            onCheckedShopIdsChange={props.onMultiUploadCheckedShopIdsChange}
+            onPoolByProfileChange={props.onMultiUploadPoolByProfileChange}
             onError={props.onError}
           />
         </div>
@@ -170,11 +193,33 @@ export function ProductManPanel(props: ProductManPanelProps): React.ReactElement
       {visitedSubTabs.has('attachVideo') && (
         <div className={activeSubTab === 'attachVideo' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
           <AttachVideoSubTab
+            profiles={props.profiles}
+            allShops={props.allShops}
             selectedProfile={props.selectedProfile}
             profilesVersion={props.profilesVersion}
             sharedSettings={sharedSettings}
             onSettingsUpdated={handleSettingsUpdated}
             onOpenSettings={handleOpenSettings}
+            checkedShopIds={props.attachVideoCheckedShopIds}
+            onCheckedShopIdsChange={props.onAttachVideoCheckedShopIdsChange}
+            onPoolByProfileChange={props.onAttachVideoPoolByProfileChange}
+            onError={props.onError}
+          />
+        </div>
+      )}
+
+      {visitedSubTabs.has('liveVideoUpload') && (
+        <div className={activeSubTab === 'liveVideoUpload' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
+          <LiveVideoUploadSubTab
+            profiles={props.profiles}
+            allShops={props.allShops}
+            selectedProfile={props.selectedProfile}
+            profilesVersion={props.profilesVersion}
+            sharedSettings={sharedSettings}
+            onSettingsUpdated={handleSettingsUpdated}
+            checkedShopIds={props.liveVideoCheckedShopIds}
+            onCheckedShopIdsChange={props.onLiveVideoCheckedShopIdsChange}
+            onPoolByProfileChange={props.onLiveVideoPoolByProfileChange}
             onError={props.onError}
           />
         </div>

@@ -1012,6 +1012,8 @@ export async function runAttachVideoForShop(
   const checkAlert = deps.io.checkAlert ?? classifyShopeeTabAlert;
 
   const shopProgress: PmAttachVideoShopProgressDto = {
+    profileId: deps.target.profileId,
+    profileName: deps.target.profileName,
     discoveredShopId: deps.target.discoveredShopId,
     rowKey: deps.target.rowKey,
     shopId: deps.target.shopId ?? null,
@@ -1543,6 +1545,8 @@ export async function executeAttachVideoMultiShop(
     totalFailed: 0,
     totalSkipped: 0,
     shops: input.targets.map((t) => ({
+      profileId: t.profileId,
+      profileName: t.profileName,
       discoveredShopId: t.discoveredShopId,
       rowKey: t.rowKey,
       shopId: t.shopId ?? null,

@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildRendererLoadTarget,
+  resolveInitialBrowserWindowBounds,
+  resolveInitialBrowserWindowSize,
+  resolveInitialMainWindowBounds,
   resolveInitialMainWindowSize,
   resolveWindowKindFromSearch,
   sanitizeViewportBounds,
@@ -16,37 +19,205 @@ import {
 
 describe('window-routing helpers', () => {
   describe('resolveInitialMainWindowSize', () => {
-    it('returns default 1360x1200 on large displays', () => {
+    it('returns half width and full height matching resolveInitialMainWindowBounds', () => {
       expect(resolveInitialMainWindowSize({ width: 2560, height: 1392 })).toEqual({
-        width: 1360,
-        height: 1200
+        width: 1280,
+        height: 1392
       });
-    });
-
-    it('clamps height with margin on 1080p workArea', () => {
       expect(resolveInitialMainWindowSize({ width: 1920, height: 1032 })).toEqual({
-        width: 1360,
-        height: 1000
+        width: 960,
+        height: 1032
       });
-    });
-
-    it('clamps both dimensions safely on small laptop displays', () => {
       expect(resolveInitialMainWindowSize({ width: 1280, height: 720 })).toEqual({
-        width: 1248,
-        height: 688
+        width: 640,
+        height: 720
       });
     });
 
-    it('falls back to 1360x1200 for missing or invalid workArea', () => {
-      expect(resolveInitialMainWindowSize(undefined)).toEqual({ width: 1360, height: 1200 });
-      expect(resolveInitialMainWindowSize(null)).toEqual({ width: 1360, height: 1200 });
+    it('falls back to 960x1080 for missing or invalid workArea', () => {
+      expect(resolveInitialMainWindowSize(undefined)).toEqual({ width: 960, height: 1080 });
+      expect(resolveInitialMainWindowSize(null)).toEqual({ width: 960, height: 1080 });
       expect(resolveInitialMainWindowSize({ width: 0, height: 900 })).toEqual({
-        width: 1360,
-        height: 1200
+        width: 960,
+        height: 1080
       });
       expect(resolveInitialMainWindowSize({ width: Number.NaN, height: -100 })).toEqual({
-        width: 1360,
-        height: 1200
+        width: 960,
+        height: 1080
+      });
+    });
+  });
+
+  describe('resolveInitialMainWindowBounds', () => {
+    it('docks flush left at 50% width and full height with zero overlap against browserWindow', () => {
+      expect(resolveInitialMainWindowBounds({ x: 0, y: 0, width: 2560, height: 1392 })).toEqual({
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 1392
+      });
+      expect(resolveInitialMainWindowBounds({ x: 0, y: 0, width: 1920, height: 1032 })).toEqual({
+        x: 0,
+        y: 0,
+        width: 960,
+        height: 1032
+      });
+      expect(resolveInitialMainWindowBounds({ x: 0, y: 0, width: 1536, height: 816 })).toEqual({
+        x: 0,
+        y: 0,
+        width: 768,
+        height: 816
+      });
+      const oddMain = resolveInitialMainWindowBounds({ x: 0, y: 0, width: 1365, height: 720 });
+      const oddBrowser = resolveInitialBrowserWindowBounds({
+        x: 0,
+        y: 0,
+        width: 1365,
+        height: 720
+      });
+      expect(oddMain).toEqual({
+        x: 0,
+        y: 0,
+        width: 682,
+        height: 720
+      });
+      expect((oddMain.x ?? 0) + oddMain.width).toBeLessThanOrEqual(oddBrowser.x ?? 0);
+      expect(resolveInitialMainWindowBounds({ x: 0, y: 0, width: 1280, height: 720 })).toEqual({
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 720
+      });
+    });
+
+    it('supports secondary displays on the right and left (negative x)', () => {
+      expect(
+        resolveInitialMainWindowBounds({ x: 1920, y: 40, width: 2560, height: 1392 })
+      ).toEqual({
+        x: 1920,
+        y: 40,
+        width: 1280,
+        height: 1392
+      });
+      expect(
+        resolveInitialMainWindowBounds({ x: -1920, y: 0, width: 1920, height: 1032 })
+      ).toEqual({
+        x: -1920,
+        y: 0,
+        width: 960,
+        height: 1032
+      });
+    });
+
+    it('falls back to 960x1080 without x/y for missing or invalid workArea', () => {
+      expect(resolveInitialMainWindowBounds(undefined)).toEqual({ width: 960, height: 1080 });
+      expect(resolveInitialMainWindowBounds(null)).toEqual({ width: 960, height: 1080 });
+      expect(resolveInitialMainWindowBounds({ width: 0, height: 900 })).toEqual({
+        width: 960,
+        height: 1080
+      });
+      expect(resolveInitialMainWindowBounds({ width: Number.NaN, height: -100 })).toEqual({
+        width: 960,
+        height: 1080
+      });
+    });
+  });
+
+  describe('resolveInitialBrowserWindowSize', () => {
+    it('returns half width and full height matching resolveInitialBrowserWindowBounds', () => {
+      expect(resolveInitialBrowserWindowSize({ width: 2560, height: 1392 })).toEqual({
+        width: 1280,
+        height: 1392
+      });
+      expect(resolveInitialBrowserWindowSize({ width: 1920, height: 1032 })).toEqual({
+        width: 960,
+        height: 1032
+      });
+      expect(resolveInitialBrowserWindowSize({ width: 1280, height: 720 })).toEqual({
+        width: 640,
+        height: 720
+      });
+    });
+
+    it('falls back to 960x1080 for undefined, null, or invalid workArea', () => {
+      expect(resolveInitialBrowserWindowSize(undefined)).toEqual({ width: 960, height: 1080 });
+      expect(resolveInitialBrowserWindowSize(null)).toEqual({ width: 960, height: 1080 });
+      expect(resolveInitialBrowserWindowSize({ width: 0, height: 900 })).toEqual({
+        width: 960,
+        height: 1080
+      });
+      expect(resolveInitialBrowserWindowSize({ width: Number.NaN, height: -1 })).toEqual({
+        width: 960,
+        height: 1080
+      });
+    });
+  });
+
+  describe('resolveInitialBrowserWindowBounds', () => {
+    it('docks flush right at 50% width and full height across display sizes and odd widths', () => {
+      expect(resolveInitialBrowserWindowBounds({ x: 0, y: 0, width: 2560, height: 1392 })).toEqual({
+        x: 1280,
+        y: 0,
+        width: 1280,
+        height: 1392
+      });
+      expect(resolveInitialBrowserWindowBounds({ x: 0, y: 0, width: 1920, height: 1032 })).toEqual({
+        x: 960,
+        y: 0,
+        width: 960,
+        height: 1032
+      });
+      expect(resolveInitialBrowserWindowBounds({ x: 0, y: 0, width: 1536, height: 816 })).toEqual({
+        x: 768,
+        y: 0,
+        width: 768,
+        height: 816
+      });
+      const odd = resolveInitialBrowserWindowBounds({ x: 0, y: 0, width: 1365, height: 720 });
+      expect(odd).toEqual({
+        x: 683,
+        y: 0,
+        width: 682,
+        height: 720
+      });
+      expect((odd.x ?? 0) + odd.width).toBe(1365);
+      expect(resolveInitialBrowserWindowBounds({ x: 0, y: 0, width: 1280, height: 720 })).toEqual({
+        x: 640,
+        y: 0,
+        width: 640,
+        height: 720
+      });
+    });
+
+    it('supports secondary displays on the right and left (negative x)', () => {
+      expect(
+        resolveInitialBrowserWindowBounds({ x: 1920, y: 40, width: 2560, height: 1392 })
+      ).toEqual({
+        x: 3200,
+        y: 40,
+        width: 1280,
+        height: 1392
+      });
+      expect(
+        resolveInitialBrowserWindowBounds({ x: -1920, y: 0, width: 1920, height: 1032 })
+      ).toEqual({
+        x: -960,
+        y: 0,
+        width: 960,
+        height: 1032
+      });
+    });
+
+    it('falls back to 960x1080 without x/y for missing or invalid workArea', () => {
+      expect(resolveInitialBrowserWindowBounds(undefined)).toEqual({ width: 960, height: 1080 });
+      expect(resolveInitialBrowserWindowBounds(null)).toEqual({ width: 960, height: 1080 });
+      expect(resolveInitialBrowserWindowBounds({ width: 0, height: 900 })).toEqual({
+        width: 960,
+        height: 1080
+      });
+      expect(resolveInitialBrowserWindowBounds({ width: Number.NaN, height: -1 })).toEqual({
+        width: 960,
+        height: 1080
       });
     });
   });

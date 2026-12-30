@@ -6,6 +6,7 @@ export function slotToModuleLane(slot: FlowSlot): ProfileLane {
     case 'xem':
     case 'xem_upload':
     case 'xem_video':
+    case 'xem_live_video':
       return 'xem';
     case 'orders':
       return 'orders';
@@ -20,6 +21,7 @@ const SELLER_SUBACCOUNT_SLOTS: ReadonlySet<FlowSlot> = new Set<FlowSlot>([
   'xem',
   'xem_upload',
   'xem_video',
+  'xem_live_video',
   'marketing'
 ]);
 

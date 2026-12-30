@@ -69,6 +69,11 @@ import type {
   PmAutoUploadRunInput,
   PmAutoUploadRunStatusDto,
   PmExportSettingsDto,
+  PmLiveVideoClearHistoryInput,
+  PmLiveVideoScanFolderInput,
+  PmLiveVideoUploadRunInput,
+  PmLiveVideoUploadRunStatusDto,
+  PmProfileRowKeysJobInput,
   PmSaveShopExportConfigInput,
   PmStartExportInput,
   ProfileLaneSessionDto,
@@ -91,6 +96,7 @@ import {
 } from './flow-coordinator';
 import { parseProxyUrl } from './proxy-utils';
 import { SessionManager, toRuntimeProfile } from './session-manager';
+import { LiveVideoUploadHistoryStore } from './live-video-history';
 import { SidecarClient } from './sidecar-client';
 import { TabManager } from './tab-manager';
 import { gotoSellerCentreFromSubaccount, openShopFromPicker, readShopListFromPicker } from './flows/shop-picker-flow';
@@ -104,6 +110,22 @@ import {
   createIdleAttachVideoStatus,
   runAttachVideoMultiShop
 } from './flows/product-man-video-flow';
+import {
+  createIdleLiveVideoUploadStatus,
+  runLiveVideoUploadMultiShop,
+  scanLiveVideoFolder
+} from './flows/product-man-live-video-flow';
+import {
+  normalizeAttachVideoJobs,
+  normalizeAutoUploadJobs,
+  normalizeLiveVideoJobs,
+  normalizeRowKeysJobs,
+  runSequentialAttachVideoProfiles,
+  runSequentialAutoUploadProfiles,
+  runSequentialDraftActionProfiles,
+  runSequentialLiveVideoProfiles,
+  runSequentialSyncProfiles
+} from './flows/product-man-multi-profile-runner';
 import {
   createIdleOrdersCheckStatus,
   resolveTargetShopRowKeysForProfile,
@@ -174,13 +196,22 @@ import { readShopInfoOnly } from './flows/seller-sync-runner';
 import { classifyShopeeTabAlert, isBanhangUrl, isShopPickerUrl } from './shopee-url-classifier';
 import {
   buildRendererLoadTarget,
+  MIN_BROWSER_WINDOW_HEIGHT,
+  MIN_BROWSER_WINDOW_WIDTH,
   MIN_MAIN_WINDOW_HEIGHT,
   MIN_MAIN_WINDOW_WIDTH,
-  resolveInitialMainWindowSize,
+  resolveInitialBrowserWindowBounds,
+  resolveInitialMainWindowBounds,
   shouldAutoRevealBrowserOnAttention,
   shouldInterceptBrowserWindowClose,
   type AppWindowKind
 } from './window-routing';
+import {
+  WINDOWS_APP_USER_MODEL_ID,
+  applyWindowsTaskbarAppDetails,
+  buildWindowsAppDetails,
+  syncUnpackedWindowsShortcuts
+} from './windows-taskbar';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -188,7 +219,7 @@ const __dirname = dirname(__filename);
 // Bắt buộc áp dụng cờ Chromium an toàn TRƯỚC app.whenReady()
 applyShopeeChromiumFlags(app);
 if (process.platform === 'win32') {
-  app.setAppUserModelId('com.newshopeetools.browser');
+  app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID);
 }
 
 function resolveAppIconPath(): string | undefined {
@@ -228,6 +259,7 @@ const shouldAbortAsSecondInstance = (() => {
 
 let mainWindow: BrowserWindow | null = null;
 let browserWindow: BrowserWindow | null = null;
+let browserWindowDockedOnce = false;
 let splashWindow: BrowserWindow | null = null;
 let isAppQuitting = false;
 let sidecarClient: SidecarClient | null = null;
@@ -264,6 +296,16 @@ function buildFullProgress(): FlowProgressState {
 let currentProgress: FlowProgressState = buildFullProgress();
 let autoUploadStatus: PmAutoUploadRunStatusDto = createIdleAutoUploadStatus();
 let attachVideoStatus: PmAttachVideoRunStatusDto = createIdleAttachVideoStatus();
+let liveVideoUploadStatus: PmLiveVideoUploadRunStatusDto = createIdleLiveVideoUploadStatus();
+let liveVideoHistoryStore: LiveVideoUploadHistoryStore | null = null;
+function getLiveVideoHistoryStore(): LiveVideoUploadHistoryStore {
+  if (!liveVideoHistoryStore) {
+    liveVideoHistoryStore = new LiveVideoUploadHistoryStore(
+      join(app.getPath('userData'), 'live-video-upload-history.json')
+    );
+  }
+  return liveVideoHistoryStore;
+}
 let ordersCheckStatus: OrdersCheckRunStatusDto = createIdleOrdersCheckStatus();
 let mktRunStatus: MktRunStatusDto = createIdleMktRunStatus();
 let mktSchedulerTimer: NodeJS.Timeout | null = null;
@@ -296,7 +338,10 @@ let pmAutoDeleteStatus: PmAutoDeleteWorkerStatusDto = {
 };
 
 function isSubaccountBusyByProductMan(subaccountUser: string | null): boolean {
-  return flowCoordinator.isSubaccountBusyInSlots(['xem', 'xem_upload', 'xem_video'], subaccountUser);
+  return flowCoordinator.isSubaccountBusyInSlots(
+    ['xem', 'xem_upload', 'xem_video', 'xem_live_video'],
+    subaccountUser
+  );
 }
 
 function setOrdersAutoLoopStatus(next: OrdersAutoLoopStatusDto): void {
@@ -397,15 +442,62 @@ function revealBrowserWindow(opts?: { focus?: boolean }): BrowserWindowStateDto 
   if (browserWindow.isMinimized()) {
     browserWindow.restore();
   }
-  if (!browserWindow.isVisible()) {
-    if (opts?.focus === false) {
-      browserWindow.showInactive();
-    } else {
-      browserWindow.show();
+  let appliedDockBounds: { x: number; y: number; width: number; height: number } | null = null;
+  if (!browserWindowDockedOnce) {
+    browserWindowDockedOnce = true;
+    if (browserWindow.isMaximized()) {
+      browserWindow.unmaximize();
+    }
+    const targetDisplay =
+      mainWindow && !mainWindow.isDestroyed()
+        ? screen.getDisplayMatching(mainWindow.getBounds())
+        : screen.getPrimaryDisplay();
+    const dockBounds = resolveInitialBrowserWindowBounds(targetDisplay?.workArea);
+    if (dockBounds.x !== undefined && dockBounds.y !== undefined) {
+      appliedDockBounds = {
+        x: dockBounds.x,
+        y: dockBounds.y,
+        width: dockBounds.width,
+        height: dockBounds.height
+      };
+      browserWindow.setMinimumSize(
+        Math.min(MIN_BROWSER_WINDOW_WIDTH, appliedDockBounds.width),
+        Math.min(MIN_BROWSER_WINDOW_HEIGHT, appliedDockBounds.height)
+      );
+      browserWindow.setBounds(appliedDockBounds);
     }
   }
-  if (opts?.focus !== false) {
-    browserWindow.focus();
+  if (opts?.focus === false) {
+    if (!browserWindow.isVisible()) {
+      browserWindow.showInactive();
+    }
+  } else {
+    if (!browserWindow.isVisible()) {
+      browserWindow.show();
+    }
+    browserWindow.moveTop?.();
+    if (!browserWindow.isAlwaysOnTop()) {
+      try {
+        browserWindow.setAlwaysOnTop(true);
+        browserWindow.focus();
+        browserWindow.setAlwaysOnTop(false);
+      } catch {
+        browserWindow.focus();
+      }
+    } else {
+      browserWindow.focus();
+    }
+  }
+  if (appliedDockBounds !== null) {
+    const actual = browserWindow.getBounds();
+    if (
+      Math.abs(actual.x - appliedDockBounds.x) > 4 ||
+      Math.abs(actual.y - appliedDockBounds.y) > 4 ||
+      Math.abs(actual.width - appliedDockBounds.width) > 4 ||
+      Math.abs(actual.height - appliedDockBounds.height) > 4
+    ) {
+      browserWindow.setBounds(appliedDockBounds);
+    }
   }
   return broadcastBrowserWindowState();
 }
@@ -852,6 +944,13 @@ function stopLaneFlowCore(slot: FlowSlot | 'all', source: string, logMessage: st
       message: 'Đang dừng Gắn video...'
     };
   }
+  if ((slot === 'all' || slot === 'xem_live_video') && liveVideoUploadStatus.running) {
+    liveVideoUploadStatus = {
+      ...liveVideoUploadStatus,
+      phaseText: 'Đang dừng Upload Video (Live & Video)...',
+      message: 'Đang dừng Upload Video (Live & Video)...'
+    };
+  }
   if ((slot === 'all' || slot === 'orders') && ordersCheckStatus.running) {
     ordersCheckStatus = {
       ...ordersCheckStatus,
@@ -1008,7 +1107,7 @@ async function runExclusiveFlow<T extends FlowActionResult>(
     } as T;
   }
 
-  const primaryProfileId = normalizedProfileIds[0] ?? null;
+  const primaryProfileId = normalizedProfileIds.length > 1 ? null : (normalizedProfileIds[0] ?? null);
   const handle = started.handle;
   const getAbortReason = () => flowCoordinator.getAbortReason(handle);
   if (slot === 'xem') {
@@ -1814,8 +1913,9 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('flows:getProgress', () => currentProgress);
 
-  ipcMain.handle('flows:gotoSellerCentre', async (_e, profileId: number) =>
-    runExclusiveFlow(
+  ipcMain.handle('flows:gotoSellerCentre', async (_e, profileId: number) => {
+    revealBrowserWindow({ focus: true });
+    return runExclusiveFlow(
       'xem',
       'gotoSellerCentre',
       async (signal) => {
@@ -1841,11 +1941,12 @@ function registerIpcHandlers(): void {
         return gotoSellerCentreFromSubaccount(flowDeps(), profile, activeId, signal);
       },
       profileId
-    )
-  );
+    );
+  });
 
-  ipcMain.handle('flows:readShopList', async (_e, profileId: number) =>
-    runExclusiveFlow(
+  ipcMain.handle('flows:readShopList', async (_e, profileId: number) => {
+    revealBrowserWindow({ focus: true });
+    return runExclusiveFlow(
       'xem',
       'readShopList',
       async (signal) => {
@@ -1855,8 +1956,8 @@ function registerIpcHandlers(): void {
         return readShopListFromPicker(flowDeps(), profile, ens.tabId, signal);
       },
       profileId
-    )
-  );
+    );
+  });
 
   ipcMain.handle('flows:openShop', async (_e, profileId: number, rowKey: string) => {
     revealBrowserWindow({ focus: true });
@@ -1880,8 +1981,9 @@ function registerIpcHandlers(): void {
       profileId: number,
       rowKey: string,
       options?: { pushToHub?: boolean; includeExtraLists?: boolean }
-    ) =>
-      runExclusiveFlow(
+    ) => {
+      revealBrowserWindow({ focus: true });
+      return runExclusiveFlow(
         'xem',
         'syncSingleShop',
         async (signal) => {
@@ -1938,7 +2040,8 @@ function registerIpcHandlers(): void {
           }
         },
         profileId
-      )
+      );
+    }
   );
 
   ipcMain.handle(
@@ -1947,34 +2050,56 @@ function registerIpcHandlers(): void {
       _e,
       profileId: number,
       rowKeys: string[],
-      options?: { pushToHub?: boolean; includeExtraLists?: boolean; delayMs?: number }
-    ) =>
-      runExclusiveFlow(
+      options?: {
+        pushToHub?: boolean;
+        includeExtraLists?: boolean;
+        delayMs?: number;
+        profileJobs?: PmProfileRowKeysJobInput[];
+      }
+    ) => {
+      const jobs = normalizeRowKeysJobs(profileId, rowKeys, options?.profileJobs);
+      const lockProfileIds = jobs.map((j) => j.profileId);
+      revealBrowserWindow({ focus: true });
+      return runExclusiveFlow(
         'xem',
         'syncSelectedShops',
-        async (signal) => {
-          const profile = await getRuntimeProfileById(profileId, 'xem');
-          const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
-          if (!ens.ok) return ens.failedResult;
-          const pickerTabId = ens.tabId;
-          return syncMultipleShopsSequential({
-            sidecar: ensureSidecar(),
-            sessionManager: sessionManager!,
-            tabManager: tabManager!,
-            profile,
-            rowKeys,
-            pushToHub: options?.pushToHub === true,
-            includeExtraLists: options?.includeExtraLists !== false,
-            delayMs: options?.delayMs ?? 4000,
-            openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, signal),
-            onProgress: setProgress,
+        async (signal, _getAbortReason, handle) =>
+          runSequentialSyncProfiles({
+            jobs,
+            getProfile: (pid) => getRuntimeProfileById(pid, 'xem'),
+            ensurePicker: async (profile, sig) => {
+              const ens = await ensurePickerTabInFlow(profile, sig, 'xem');
+              return ens.ok
+                ? ens
+                : { ok: false, needsHuman: ens.failedResult.needsHuman, message: ens.failedResult.message };
+            },
+            getProfileSignal: (pid) => handle.getProfileSignal(pid),
+            getProfileAbortReason: (pid) => handle.getProfileAbortReason(pid),
+            signal,
             onLog: emitLog,
             onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
-            signal
-          });
-        },
-        profileId
-      )
+            formatHumanAbortMessage,
+            onProgress: setProgress,
+            runSingleProfile: ({ profile, pickerTabId, rowKeys: pKeys, signal: pSig, onProgress }) =>
+              syncMultipleShopsSequential({
+                sidecar: ensureSidecar(),
+                sessionManager: sessionManager!,
+                tabManager: tabManager!,
+                profile,
+                rowKeys: pKeys,
+                pushToHub: options?.pushToHub === true,
+                includeExtraLists: options?.includeExtraLists !== false,
+                delayMs: options?.delayMs ?? 4000,
+                openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, pSig),
+                onProgress,
+                onLog: emitLog,
+                onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
+                signal: pSig
+              })
+          }),
+        lockProfileIds.length > 0 ? lockProfileIds : profileId
+      );
+    }
   );
 
   ipcMain.handle(
@@ -1983,35 +2108,58 @@ function registerIpcHandlers(): void {
       _e,
       profileId: number,
       rowKeys: string[],
-      options?: { pushToHub?: boolean; syncAfter?: boolean; delayMs?: number }
-    ) =>
-      runExclusiveFlow(
+      options?: {
+        pushToHub?: boolean;
+        syncAfter?: boolean;
+        delayMs?: number;
+        profileJobs?: PmProfileRowKeysJobInput[];
+      }
+    ) => {
+      const jobs = normalizeRowKeysJobs(profileId, rowKeys, options?.profileJobs);
+      const lockProfileIds = jobs.map((j) => j.profileId);
+      revealBrowserWindow({ focus: true });
+      return runExclusiveFlow(
         'xem',
         'productMan:publishDrafts',
-        async (signal) => {
-          const profile = await getRuntimeProfileById(profileId, 'xem');
-          const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
-          if (!ens.ok) return ens.failedResult;
-          const pickerTabId = ens.tabId;
-          return runProductManDraftActionBatch({
+        async (signal, _getAbortReason, handle) =>
+          runSequentialDraftActionProfiles({
             action: 'publish',
-            sidecar: ensureSidecar(),
-            sessionManager: sessionManager!,
-            tabManager: tabManager!,
-            profile,
-            rowKeys,
-            pushToHub: options?.pushToHub === true,
-            syncAfter: options?.syncAfter !== false,
-            delayMs: options?.delayMs ?? 3000,
-            openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, signal),
-            onProgress: setProgress,
+            jobs,
+            getProfile: (pid) => getRuntimeProfileById(pid, 'xem'),
+            ensurePicker: async (profile, sig) => {
+              const ens = await ensurePickerTabInFlow(profile, sig, 'xem');
+              return ens.ok
+                ? ens
+                : { ok: false, needsHuman: ens.failedResult.needsHuman, message: ens.failedResult.message };
+            },
+            getProfileSignal: (pid) => handle.getProfileSignal(pid),
+            getProfileAbortReason: (pid) => handle.getProfileAbortReason(pid),
+            signal,
             onLog: emitLog,
             onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
-            signal
-          });
-        },
-        profileId
-      )
+            formatHumanAbortMessage,
+            onProgress: setProgress,
+            runSingleProfile: ({ profile, pickerTabId, rowKeys: pKeys, signal: pSig, onProgress }) =>
+              runProductManDraftActionBatch({
+                action: 'publish',
+                sidecar: ensureSidecar(),
+                sessionManager: sessionManager!,
+                tabManager: tabManager!,
+                profile,
+                rowKeys: pKeys,
+                pushToHub: options?.pushToHub === true,
+                syncAfter: options?.syncAfter !== false,
+                delayMs: options?.delayMs ?? 3000,
+                openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, pSig),
+                onProgress,
+                onLog: emitLog,
+                onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
+                signal: pSig
+              })
+          }),
+        lockProfileIds.length > 0 ? lockProfileIds : profileId
+      );
+    }
   );
 
   ipcMain.handle(
@@ -2020,35 +2168,58 @@ function registerIpcHandlers(): void {
       _e,
       profileId: number,
       rowKeys: string[],
-      options?: { pushToHub?: boolean; syncAfter?: boolean; delayMs?: number }
-    ) =>
-      runExclusiveFlow(
+      options?: {
+        pushToHub?: boolean;
+        syncAfter?: boolean;
+        delayMs?: number;
+        profileJobs?: PmProfileRowKeysJobInput[];
+      }
+    ) => {
+      const jobs = normalizeRowKeysJobs(profileId, rowKeys, options?.profileJobs);
+      const lockProfileIds = jobs.map((j) => j.profileId);
+      revealBrowserWindow({ focus: true });
+      return runExclusiveFlow(
         'xem',
         'productMan:deleteDrafts',
-        async (signal) => {
-          const profile = await getRuntimeProfileById(profileId, 'xem');
-          const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
-          if (!ens.ok) return ens.failedResult;
-          const pickerTabId = ens.tabId;
-          return runProductManDraftActionBatch({
+        async (signal, _getAbortReason, handle) =>
+          runSequentialDraftActionProfiles({
             action: 'delete',
-            sidecar: ensureSidecar(),
-            sessionManager: sessionManager!,
-            tabManager: tabManager!,
-            profile,
-            rowKeys,
-            pushToHub: options?.pushToHub === true,
-            syncAfter: options?.syncAfter !== false,
-            delayMs: options?.delayMs ?? 3000,
-            openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, signal),
-            onProgress: setProgress,
+            jobs,
+            getProfile: (pid) => getRuntimeProfileById(pid, 'xem'),
+            ensurePicker: async (profile, sig) => {
+              const ens = await ensurePickerTabInFlow(profile, sig, 'xem');
+              return ens.ok
+                ? ens
+                : { ok: false, needsHuman: ens.failedResult.needsHuman, message: ens.failedResult.message };
+            },
+            getProfileSignal: (pid) => handle.getProfileSignal(pid),
+            getProfileAbortReason: (pid) => handle.getProfileAbortReason(pid),
+            signal,
             onLog: emitLog,
             onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
-            signal
-          });
-        },
-        profileId
-      )
+            formatHumanAbortMessage,
+            onProgress: setProgress,
+            runSingleProfile: ({ profile, pickerTabId, rowKeys: pKeys, signal: pSig, onProgress }) =>
+              runProductManDraftActionBatch({
+                action: 'delete',
+                sidecar: ensureSidecar(),
+                sessionManager: sessionManager!,
+                tabManager: tabManager!,
+                profile,
+                rowKeys: pKeys,
+                pushToHub: options?.pushToHub === true,
+                syncAfter: options?.syncAfter !== false,
+                delayMs: options?.delayMs ?? 3000,
+                openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, pSig),
+                onProgress,
+                onLog: emitLog,
+                onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
+                signal: pSig
+              })
+          }),
+        lockProfileIds.length > 0 ? lockProfileIds : profileId
+      );
+    }
   );
 
   // Product Man M1 IPC handlers
@@ -2286,27 +2457,36 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'productMan:startAutoUpload',
     async (_e, input: PmAutoUploadRunInput): Promise<PmAutoUploadRunStatusDto> => {
+      revealBrowserWindow({ focus: true });
+      const jobs = normalizeAutoUploadJobs(input);
+      const lockProfileIds = jobs.map((j) => j.profileId);
+      const allBootTargets = jobs.flatMap((j) => j.targets);
       const res = await runExclusiveFlow<PmAutoUploadRunStatusDto>(
         'xem_upload',
         'productMan:startAutoUpload',
-        async (signal, getAbortReason) => {
+        async (signal, getAbortReason, handle) => {
           const bootRunId = `boot-${randomUUID()}`;
           const bootStatus: PmAutoUploadRunStatusDto = {
             ...createIdleAutoUploadStatus(),
             ok: true,
             running: true,
             runId: bootRunId,
-            profileId: input.profileId,
+            profileId: jobs[0]?.profileId ?? input.profileId,
+            currentAccountIndex: 0,
+            totalAccounts: jobs.length,
+            currentProfileName: jobs[0]?.profileName ?? null,
             categoryName: input.categoryName ?? '',
             currentShopIndex: 0,
-            totalShops: input.targets?.length ?? 0,
+            totalShops: allBootTargets.length,
             phaseText: 'Đang kiểm tra / mở danh sách shop (/portal/shop)...',
             message: 'Đang kiểm tra / mở danh sách shop (/portal/shop)...',
             needsHuman: false,
             completedShops: 0,
             skippedShops: 0,
             failedShops: 0,
-            shops: (input.targets ?? []).map((t) => ({
+            shops: allBootTargets.map((t) => ({
+              profileId: t.profileId,
+              profileName: t.profileName,
               discoveredShopId: t.discoveredShopId,
               rowKey: t.rowKey,
               label: t.label,
@@ -2321,42 +2501,42 @@ function registerIpcHandlers(): void {
           };
           autoUploadStatus = bootStatus;
           try {
-            const profile = await getRuntimeProfileById(input.profileId, 'xem');
-            const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
-            if (!ens.ok) {
-              const failed: PmAutoUploadRunStatusDto = {
-                ...bootStatus,
-                ok: false,
-                running: false,
-                phaseText: ens.failedResult.message,
-                message: ens.failedResult.message,
-                needsHuman: Boolean(ens.failedResult.needsHuman),
-                summaryText: ens.failedResult.message
-              };
-              autoUploadStatus = failed;
-              return failed;
-            }
-            const pickerTabId = ens.tabId;
-            try {
-              const finalStatus = await runAutoUploadMultiShop({
-                input,
-                sidecar: ensureSidecar(),
-                sessionManager: sessionManager!,
-                tabManager: tabManager!,
-                profile,
-                openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, signal),
-                onStatusChange: (next) => {
-                  autoUploadStatus = next;
-                },
-                onLog: emitLog,
-                onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
-                signal
-              });
-              autoUploadStatus = finalStatus;
-              return finalStatus;
-            } finally {
-              sendToRenderer('event:shopsChanged', input.profileId);
-            }
+            const finalStatus = await runSequentialAutoUploadProfiles({
+              input,
+              runId: bootRunId,
+              getProfile: (pid) => getRuntimeProfileById(pid, 'xem'),
+              ensurePicker: async (profile, sig) => {
+              const ens = await ensurePickerTabInFlow(profile, sig, 'xem');
+              return ens.ok
+                ? ens
+                : { ok: false, needsHuman: ens.failedResult.needsHuman, message: ens.failedResult.message };
+            },
+              getProfileSignal: (pid) => handle.getProfileSignal(pid),
+              getProfileAbortReason: (pid) => handle.getProfileAbortReason(pid),
+              signal,
+              onLog: emitLog,
+              onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
+              formatHumanAbortMessage,
+              createIdleStatus: createIdleAutoUploadStatus,
+              onStatusChange: (next) => {
+                autoUploadStatus = next;
+              },
+              runSingleProfile: ({ profile, pickerTabId, input: singleInput, signal: pSig, onStatusChange }) =>
+                runAutoUploadMultiShop({
+                  input: singleInput,
+                  sidecar: ensureSidecar(),
+                  sessionManager: sessionManager!,
+                  tabManager: tabManager!,
+                  profile,
+                  openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, pSig),
+                  onStatusChange,
+                  onLog: emitLog,
+                  onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
+                  signal: pSig
+                })
+            });
+            autoUploadStatus = finalStatus;
+            return finalStatus;
           } catch (err) {
             const abortReason = getAbortReason();
             const rawMsg = err instanceof Error ? err.message : String(err);
@@ -2377,7 +2557,7 @@ function registerIpcHandlers(): void {
             return failed;
           }
         },
-        input.profileId
+        lockProfileIds.length > 0 ? lockProfileIds : input.profileId
       );
 
       // Nếu runExclusiveFlow từ chối vì đang có luồng khác hoặc không trả về snapshot đầy đủ
@@ -2452,23 +2632,32 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'productMan:startAttachVideo',
     async (_e, input: PmAttachVideoRunInput): Promise<PmAttachVideoRunStatusDto> => {
+      revealBrowserWindow({ focus: true });
+      const jobs = normalizeAttachVideoJobs(input);
+      const lockProfileIds = jobs.map((j) => j.profileId);
+      const allBootTargets = jobs.flatMap((j) => j.targets);
       const res = await runExclusiveFlow<PmAttachVideoRunStatusDto>(
         'xem_video',
         'productMan:startAttachVideo',
-        async (signal, getAbortReason) => {
+        async (signal, getAbortReason, handle) => {
           const bootRunId = `boot-${randomUUID()}`;
           const bootStatus: PmAttachVideoRunStatusDto = {
             ...createIdleAttachVideoStatus(),
             ok: true,
             running: true,
             runId: bootRunId,
-            profileId: input.profileId,
+            profileId: jobs[0]?.profileId ?? input.profileId,
+            currentAccountIndex: 0,
+            totalAccounts: jobs.length,
+            currentProfileName: jobs[0]?.profileName ?? null,
             currentShopIndex: 0,
-            totalShops: input.targets?.length ?? 0,
+            totalShops: allBootTargets.length,
             phaseText: 'Đang kiểm tra / mở danh sách shop (/portal/shop)...',
             message: 'Đang kiểm tra / mở danh sách shop (/portal/shop)...',
             needsHuman: false,
-            shops: (input.targets ?? []).map((t) => ({
+            shops: allBootTargets.map((t) => ({
+              profileId: t.profileId,
+              profileName: t.profileName,
               discoveredShopId: t.discoveredShopId,
               rowKey: t.rowKey,
               shopId: t.shopId ?? null,
@@ -2491,42 +2680,42 @@ function registerIpcHandlers(): void {
           };
           attachVideoStatus = bootStatus;
           try {
-            const profile = await getRuntimeProfileById(input.profileId, 'xem');
-            const ens = await ensurePickerTabInFlow(profile, signal, 'xem');
-            if (!ens.ok) {
-              const failed: PmAttachVideoRunStatusDto = {
-                ...bootStatus,
-                ok: false,
-                running: false,
-                phaseText: ens.failedResult.message,
-                message: ens.failedResult.message,
-                needsHuman: Boolean(ens.failedResult.needsHuman),
-                summaryText: ens.failedResult.message
-              };
-              attachVideoStatus = failed;
-              return failed;
-            }
-            const pickerTabId = ens.tabId;
-            try {
-              const finalStatus = await runAttachVideoMultiShop({
-                input,
-                sidecar: ensureSidecar(),
-                sessionManager: sessionManager!,
-                tabManager: tabManager!,
-                profile,
-                openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, signal),
-                onStatusChange: (next) => {
-                  attachVideoStatus = next;
-                },
-                onLog: emitLog,
-                onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
-                signal
-              });
-              attachVideoStatus = finalStatus;
-              return finalStatus;
-            } finally {
-              sendToRenderer('event:shopsChanged', input.profileId);
-            }
+            const finalStatus = await runSequentialAttachVideoProfiles({
+              input,
+              runId: bootRunId,
+              getProfile: (pid) => getRuntimeProfileById(pid, 'xem'),
+              ensurePicker: async (profile, sig) => {
+              const ens = await ensurePickerTabInFlow(profile, sig, 'xem');
+              return ens.ok
+                ? ens
+                : { ok: false, needsHuman: ens.failedResult.needsHuman, message: ens.failedResult.message };
+            },
+              getProfileSignal: (pid) => handle.getProfileSignal(pid),
+              getProfileAbortReason: (pid) => handle.getProfileAbortReason(pid),
+              signal,
+              onLog: emitLog,
+              onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
+              formatHumanAbortMessage,
+              createIdleStatus: createIdleAttachVideoStatus,
+              onStatusChange: (next) => {
+                attachVideoStatus = next;
+              },
+              runSingleProfile: ({ profile, pickerTabId, input: singleInput, signal: pSig, onStatusChange }) =>
+                runAttachVideoMultiShop({
+                  input: singleInput,
+                  sidecar: ensureSidecar(),
+                  sessionManager: sessionManager!,
+                  tabManager: tabManager!,
+                  profile,
+                  openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, pSig),
+                  onStatusChange,
+                  onLog: emitLog,
+                  onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
+                  signal: pSig
+                })
+            });
+            attachVideoStatus = finalStatus;
+            return finalStatus;
           } catch (err) {
             const abortReason = getAbortReason();
             const rawMsg = err instanceof Error ? err.message : String(err);
@@ -2547,7 +2736,7 @@ function registerIpcHandlers(): void {
             return failed;
           }
         },
-        input.profileId
+        lockProfileIds.length > 0 ? lockProfileIds : input.profileId
       );
 
       if (!Array.isArray((res as Partial<PmAttachVideoRunStatusDto>).shops)) {
@@ -2572,21 +2761,189 @@ function registerIpcHandlers(): void {
     }
   );
 
-  // Orders O1 IPC handlers
-  ipcMain.handle('orders:readShopList', (_e, profileId: number): Promise<FlowActionResult> =>
-    openShopListForProfile(profileId, 'orders')
+  // Product Man IPC handlers (Upload Video Live & Video — Creator Center)
+  ipcMain.handle('productMan:scanLiveVideoFolder', (_e, input: PmLiveVideoScanFolderInput) =>
+    scanLiveVideoFolder(input)
+  );
+
+  ipcMain.handle('productMan:getLiveVideoUploadHistory', () =>
+    getLiveVideoHistoryStore().getSnapshot()
   );
 
   ipcMain.handle(
+    'productMan:clearLiveVideoUploadHistory',
+    (_e, input?: PmLiveVideoClearHistoryInput) => getLiveVideoHistoryStore().clear(input)
+  );
+
+  ipcMain.handle('productMan:getLiveVideoUploadStatus', () => liveVideoUploadStatus);
+
+  ipcMain.handle('productMan:stopLiveVideoUpload', () => {
+    stopLaneFlowCore(
+      'xem_live_video',
+      'live-video-upload',
+      'Đang yêu cầu dừng luồng Upload Video (Live & Video)...'
+    );
+  });
+
+  ipcMain.handle(
+    'productMan:startLiveVideoUpload',
+    async (_e, input: PmLiveVideoUploadRunInput): Promise<PmLiveVideoUploadRunStatusDto> => {
+      revealBrowserWindow({ focus: true });
+      const jobs = normalizeLiveVideoJobs(input);
+      const lockProfileIds = jobs.map((j) => j.profileId);
+      const allBootTargets = jobs.flatMap((j) => j.targets);
+      const res = await runExclusiveFlow<PmLiveVideoUploadRunStatusDto>(
+        'xem_live_video',
+        'productMan:startLiveVideoUpload',
+        async (signal, getAbortReason, handle) => {
+          const bootRunId = `boot-${randomUUID()}`;
+          const bootStatus: PmLiveVideoUploadRunStatusDto = {
+            ...createIdleLiveVideoUploadStatus(),
+            ok: true,
+            running: true,
+            runId: bootRunId,
+            profileId: jobs[0]?.profileId ?? input.profileId,
+            currentAccountIndex: 0,
+            totalAccounts: jobs.length,
+            currentProfileName: jobs[0]?.profileName ?? null,
+            currentShopIndex: 0,
+            totalShops: allBootTargets.length,
+            phaseText: 'Đang kiểm tra / mở danh sách shop (/portal/shop)...',
+            message: 'Đang kiểm tra / mở danh sách shop (/portal/shop)...',
+            needsHuman: false,
+            shops: allBootTargets.map((t) => ({
+              profileId: t.profileId,
+              profileName: t.profileName,
+              discoveredShopId: t.discoveredShopId,
+              rowKey: t.rowKey,
+              shopId: t.shopId ?? null,
+              label: t.label,
+              sheet: t.sheet ?? null,
+              status: 'pending',
+              stepLabel: 'Chờ',
+              totalVideos: 0,
+              publishedVideos: 0,
+              failedVideos: 0,
+              skippedVideos: 0,
+              batchesRun: 0,
+              items: [],
+              summary: '',
+              errorLines: []
+            })),
+            errorLines: [],
+            summaryText: ''
+          };
+          liveVideoUploadStatus = bootStatus;
+          try {
+            const finalStatus = await runSequentialLiveVideoProfiles({
+              input,
+              runId: bootRunId,
+              getProfile: (pid) => getRuntimeProfileById(pid, 'xem'),
+              ensurePicker: async (profile, sig) => {
+              const ens = await ensurePickerTabInFlow(profile, sig, 'xem');
+              return ens.ok
+                ? ens
+                : { ok: false, needsHuman: ens.failedResult.needsHuman, message: ens.failedResult.message };
+            },
+              getProfileSignal: (pid) => handle.getProfileSignal(pid),
+              getProfileAbortReason: (pid) => handle.getProfileAbortReason(pid),
+              signal,
+              onLog: emitLog,
+              onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
+              formatHumanAbortMessage,
+              createIdleStatus: createIdleLiveVideoUploadStatus,
+              onStatusChange: (next) => {
+                liveVideoUploadStatus = next;
+              },
+              runSingleProfile: ({ profile, pickerTabId, input: singleInput, signal: pSig, onStatusChange }) =>
+                runLiveVideoUploadMultiShop({
+                  input: singleInput,
+                  sessionManager: sessionManager!,
+                  tabManager: tabManager!,
+                  profile,
+                  openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, pSig),
+                  history: {
+                    getUploadedCodes: (target) =>
+                      getLiveVideoHistoryStore().getUploadedCodeSet(target),
+                    recordPublished: (target, items) => {
+                      getLiveVideoHistoryStore().recordPublished(target, items);
+                    }
+                  },
+                  onStatusChange,
+                  onLog: emitLog,
+                  signal: pSig
+                })
+            });
+            liveVideoUploadStatus = finalStatus;
+            return finalStatus;
+          } catch (err) {
+            const abortReason = getAbortReason();
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const finalMsg = abortReason ? formatHumanAbortMessage(abortReason) : rawMsg;
+            if (!signal.aborted && !abortReason) {
+              emitLog('error', 'productMan:startLiveVideoUpload', rawMsg);
+            }
+            const failed: PmLiveVideoUploadRunStatusDto = {
+              ...liveVideoUploadStatus,
+              ok: false,
+              running: false,
+              needsHuman: Boolean(abortReason),
+              phaseText: finalMsg,
+              message: finalMsg,
+              summaryText: liveVideoUploadStatus.summaryText || finalMsg
+            };
+            liveVideoUploadStatus = failed;
+            return failed;
+          }
+        },
+        lockProfileIds.length > 0 ? lockProfileIds : input.profileId
+      );
+
+      if (!Array.isArray((res as Partial<PmLiveVideoUploadRunStatusDto>).shops)) {
+        if (
+          !flowCoordinator.isLaneBusy('xem_live_video') &&
+          String(liveVideoUploadStatus.runId ?? '').startsWith('boot-')
+        ) {
+          liveVideoUploadStatus = {
+            ...liveVideoUploadStatus,
+            ok: false,
+            running: false,
+            needsHuman: res.needsHuman,
+            phaseText: res.message,
+            message: res.message
+          };
+        }
+        return {
+          ...liveVideoUploadStatus,
+          ok: false,
+          needsHuman: res.needsHuman,
+          message: res.message
+        };
+      }
+      return res;
+    }
+  );
+
+  // Orders O1 IPC handlers
+  ipcMain.handle('orders:readShopList', (_e, profileId: number): Promise<FlowActionResult> => {
+    revealBrowserWindow({ focus: true });
+    return openShopListForProfile(profileId, 'orders');
+  });
+
+  ipcMain.handle(
     'orders:startCheck',
-    async (_e, input: OrdersCheckRunInput): Promise<FlowActionResult> =>
-      startOrdersCheckInternal(input)
+    async (_e, input: OrdersCheckRunInput): Promise<FlowActionResult> => {
+      revealBrowserWindow({ focus: true });
+      return startOrdersCheckInternal(input);
+    }
   );
 
   ipcMain.handle(
     'orders:startMultiCheck',
-    async (_e, input: OrdersMultiCheckRunInput): Promise<FlowActionResult> =>
-      startOrdersMultiCheckInternal(input)
+    async (_e, input: OrdersMultiCheckRunInput): Promise<FlowActionResult> => {
+      revealBrowserWindow({ focus: true });
+      return startOrdersMultiCheckInternal(input);
+    }
   );
 
   ipcMain.handle('orders:getCheckStatus', () => ordersCheckStatus);
@@ -2981,9 +3338,10 @@ function registerIpcHandlers(): void {
         : 'Không có lượt Marketing nào đang chạy.'
     };
   });
-  ipcMain.handle('mkt:startRun', async (_e, input: MktRunInput): Promise<MktRunStatusDto> =>
-    startMarketingRunInternal(input)
-  );
+  ipcMain.handle('mkt:startRun', async (_e, input: MktRunInput): Promise<MktRunStatusDto> => {
+    revealBrowserWindow({ focus: true });
+    return startMarketingRunInternal(input);
+  });
 
   // Stage 5 Harvest IPC handlers
   ipcMain.handle('harvest:getSettings', () => ensureSidecar().harvestGetSettings());
@@ -3152,8 +3510,10 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle(
     'harvest:startRun',
-    async (_e, input: HarvestRunInput): Promise<HarvestRunStatusDto> =>
-      startHarvestRunInternal(input)
+    async (_e, input: HarvestRunInput): Promise<HarvestRunStatusDto> => {
+      revealBrowserWindow({ focus: true });
+      return startHarvestRunInternal(input);
+    }
   );
   ipcMain.handle('harvest:getAccountsBundle', () => ensureSidecar().harvestGetAccountsBundle());
   ipcMain.handle('harvest:saveAccount', (_e, input: HarvestSaveBuyerAccountInput) =>
@@ -3430,6 +3790,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'harvest:startCheckAccounts',
     async (_e, input: HarvestCheckRunInput): Promise<HarvestCheckRunStatusDto> => {
+      revealBrowserWindow({ focus: true });
       const res = await runExclusiveFlow<FlowActionResult & HarvestCheckRunStatusDto>(
         'harvest',
         'harvest:checkAccounts',
@@ -4803,7 +5164,7 @@ async function runPmAutoDeleteTick(): Promise<void> {
       if (
         profile.subaccountUser &&
         flowCoordinator.isSubaccountBusyInSlots(
-          ['marketing', 'xem_upload', 'xem_video'],
+          ['marketing', 'xem_upload', 'xem_video', 'xem_live_video'],
           profile.subaccountUser
         )
       ) {
@@ -5002,14 +5363,26 @@ function createSplashWindow(iconPath?: string): void {
 
 async function createMainWindow(): Promise<void> {
   const iconPath = resolveAppIconPath();
+  const browserShellDir = resolve(__dirname, '../..');
+  const repoRootDir = resolve(__dirname, '../../../..');
+  const winAppDetails = buildWindowsAppDetails({
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+    browserShellDir,
+    iconPath
+  });
   createSplashWindow(iconPath);
-  const initialMainSize = resolveInitialMainWindowSize(screen.getPrimaryDisplay()?.workAreaSize);
+  const initialMainBounds = resolveInitialMainWindowBounds(
+    screen.getPrimaryDisplay()?.workArea
+  );
   mainWindow = new BrowserWindow({
-    width: initialMainSize.width,
-    height: initialMainSize.height,
-    minWidth: MIN_MAIN_WINDOW_WIDTH,
-    minHeight: MIN_MAIN_WINDOW_HEIGHT,
-    center: true,
+    width: initialMainBounds.width,
+    height: initialMainBounds.height,
+    ...(initialMainBounds.x !== undefined && initialMainBounds.y !== undefined
+      ? { x: initialMainBounds.x, y: initialMainBounds.y }
+      : { center: true }),
+    minWidth: Math.min(MIN_MAIN_WINDOW_WIDTH, initialMainBounds.width),
+    minHeight: Math.min(MIN_MAIN_WINDOW_HEIGHT, initialMainBounds.height),
     show: false,
     title: 'New Shopee Tools',
     backgroundColor: '#f1f5f9',
@@ -5022,12 +5395,19 @@ async function createMainWindow(): Promise<void> {
       sandbox: true
     }
   });
+  applyWindowsTaskbarAppDetails(mainWindow, winAppDetails);
 
+  const initialBrowserBounds = resolveInitialBrowserWindowBounds(
+    screen.getPrimaryDisplay()?.workArea
+  );
   browserWindow = new BrowserWindow({
-    width: 1280,
-    height: 860,
-    minWidth: 720,
-    minHeight: 520,
+    width: initialBrowserBounds.width,
+    height: initialBrowserBounds.height,
+    ...(initialBrowserBounds.x !== undefined && initialBrowserBounds.y !== undefined
+      ? { x: initialBrowserBounds.x, y: initialBrowserBounds.y }
+      : { center: true }),
+    minWidth: Math.min(MIN_BROWSER_WINDOW_WIDTH, initialBrowserBounds.width),
+    minHeight: Math.min(MIN_BROWSER_WINDOW_HEIGHT, initialBrowserBounds.height),
     show: false,
     title: 'New Shopee Tools — Trình duyệt Đa Hồ Sơ',
     backgroundColor: '#f1f5f9',
@@ -5040,6 +5420,24 @@ async function createMainWindow(): Promise<void> {
       sandbox: true
     }
   });
+  applyWindowsTaskbarAppDetails(browserWindow, winAppDetails);
+  try {
+    syncUnpackedWindowsShortcuts({
+      isPackaged: app.isPackaged,
+      isSmokeTest,
+      execPath: process.execPath,
+      browserShellDir,
+      repoRootDir,
+      iconPath,
+      appDataDir: app.getPath('appData'),
+      desktopDir: app.getPath('desktop'),
+      exists: existsSync,
+      readShortcut: (p) => shell.readShortcutLink(p),
+      writeShortcut: (p, op, details) => shell.writeShortcutLink(p, op, details)
+    });
+  } catch {
+    // ignore taskbar/shortcut sync errors
+  }
   browserWindow.on('close', (event) => {
     const hasLiveMainWindow = Boolean(mainWindow && !mainWindow.isDestroyed());
     if (shouldInterceptBrowserWindowClose({ isAppQuitting, hasLiveMainWindow })) {
@@ -5070,6 +5468,7 @@ async function createMainWindow(): Promise<void> {
   });
   browserWindow.on('closed', () => {
     browserWindow = null;
+    browserWindowDockedOnce = false;
   });
 
   let mainWindowShown = false;
@@ -5082,6 +5481,22 @@ async function createMainWindow(): Promise<void> {
     if (mainWindowShown || !mainWindow || mainWindow.isDestroyed()) return;
     mainWindowShown = true;
     mainWindow.show();
+    if (initialMainBounds.x !== undefined && initialMainBounds.y !== undefined) {
+      const actual = mainWindow.getBounds();
+      if (
+        Math.abs(actual.x - initialMainBounds.x) > 4 ||
+        Math.abs(actual.y - initialMainBounds.y) > 4 ||
+        Math.abs(actual.width - initialMainBounds.width) > 4 ||
+        Math.abs(actual.height - initialMainBounds.height) > 4
+      ) {
+        mainWindow.setBounds({
+          x: initialMainBounds.x,
+          y: initialMainBounds.y,
+          width: initialMainBounds.width,
+          height: initialMainBounds.height
+        });
+      }
+    }
     closeSplashWindow();
   };
   mainWindow.once('ready-to-show', revealMainWindow);

@@ -1,5 +1,5 @@
 export type ProfileLane = 'xem' | 'orders' | 'marketing' | 'harvest';
-export type FlowSlot = ProfileLane | 'xem_upload' | 'xem_video';
+export type FlowSlot = ProfileLane | 'xem_upload' | 'xem_video' | 'xem_live_video';
 export type LoginType = 'subaccount' | 'direct';
 export type TabAttention = 'verify' | 'login' | null;
 export type TabRole = 'general' | 'picker' | 'shop';
@@ -324,6 +324,8 @@ export interface PublishQuotaDto {
 }
 
 export interface PerShopDraftSummaryDto {
+  profileId?: number;
+  profileName?: string;
   rowKey: string;
   shopId?: number | null;
   shopName?: string | null;
@@ -331,6 +333,12 @@ export interface PerShopDraftSummaryDto {
   clicks?: number;
   removed?: number;
   summaryText: string;
+}
+
+export interface PmProfileRowKeysJobInput {
+  profileId: number;
+  profileName?: string;
+  rowKeys: string[];
 }
 
 export interface DraftActionResultDto extends FlowActionResult {
@@ -831,10 +839,18 @@ export interface PmAutoUploadExportShopResultDto {
 }
 
 export interface PmAutoUploadShopTargetInput {
+  profileId?: number;
+  profileName?: string;
   discoveredShopId: number;
   rowKey: string;
   label: string;
   sheet: string;
+}
+
+export interface PmAutoUploadProfileJobInput {
+  profileId: number;
+  profileName?: string;
+  targets: PmAutoUploadShopTargetInput[];
 }
 
 export interface PmAutoUploadRunInput {
@@ -854,11 +870,14 @@ export interface PmAutoUploadRunInput {
   restMinSeconds?: number;
   restMaxSeconds?: number;
   targets: PmAutoUploadShopTargetInput[];
+  profileJobs?: PmAutoUploadProfileJobInput[];
 }
 
 export type PmAutoUploadShopStatus = 'pending' | 'running' | 'done' | 'skipped' | 'failed';
 
 export interface PmAutoUploadShopProgressDto {
+  profileId?: number;
+  profileName?: string;
   discoveredShopId: number;
   rowKey: string;
   label: string;
@@ -875,6 +894,9 @@ export interface PmAutoUploadRunStatusDto extends FlowActionResult {
   running: boolean;
   runId: string | null;
   profileId: number | null;
+  currentAccountIndex?: number;
+  totalAccounts?: number;
+  currentProfileName?: string | null;
   categoryName: string;
   currentShopIndex: number;
   totalShops: number;
@@ -941,15 +963,24 @@ export interface PmVideoRoundShopDto {
 }
 
 export interface PmAttachVideoShopTargetInput {
+  profileId?: number;
+  profileName?: string;
   discoveredShopId: number;
   rowKey: string;
   shopId?: number | null;
   label: string;
 }
 
+export interface PmAttachVideoProfileJobInput {
+  profileId: number;
+  profileName?: string;
+  targets: PmAttachVideoShopTargetInput[];
+}
+
 export interface PmAttachVideoRunInput {
   profileId: number;
   targets: PmAttachVideoShopTargetInput[];
+  profileJobs?: PmAttachVideoProfileJobInput[];
   sourcePath?: string;
   sourceSheet?: string;
   autoChainBatches: boolean;
@@ -965,6 +996,8 @@ export interface PmAttachVideoRunInput {
 export type PmAttachVideoShopStatus = 'pending' | 'running' | 'done' | 'skipped' | 'rejected' | 'failed';
 
 export interface PmAttachVideoShopProgressDto {
+  profileId?: number;
+  profileName?: string;
   discoveredShopId: number;
   rowKey: string;
   shopId: number | null;
@@ -986,6 +1019,9 @@ export interface PmAttachVideoRunStatusDto extends FlowActionResult {
   running: boolean;
   runId: string | null;
   profileId: number | null;
+  currentAccountIndex?: number;
+  totalAccounts?: number;
+  currentProfileName?: string | null;
   currentShopIndex: number;
   totalShops: number;
   currentProductIndex: number;
@@ -1002,6 +1038,207 @@ export interface PmAttachVideoRunStatusDto extends FlowActionResult {
   errorLines: string[];
   skippedLines: string[];
   summaryText: string;
+}
+
+export interface PmLiveVideoFileEntryDto {
+  fileName: string;
+  filePath: string;
+  code: string;
+  bytes: number;
+  excelTitle?: string | null;
+  excelRow?: number | null;
+}
+
+export interface PmLiveVideoSheetSummaryDto {
+  sheetName: string;
+  rowCount: number;
+  totalRowCount?: number;
+  matchedCount: number;
+  matchedCodes?: string[];
+  missingCodes: string[];
+  oversizedFiles: string[];
+  duplicateSkus: string[];
+  previewItems: Array<{
+    fileName: string;
+    code: string;
+    title: string;
+  }>;
+}
+
+export interface PmLiveVideoScanFolderInput {
+  videoDirectory: string;
+  videoCodesText?: string | null;
+  excelFilePath?: string | null;
+  excelSheetName?: string | null;
+  batchSize?: number | null;
+  fromRow?: number | null;
+  toRow?: number | null;
+}
+
+export interface PmLiveVideoScanFolderResultDto {
+  ok: boolean;
+  videoDirectory: string;
+  totalMp4InDir: number;
+  matchedCount: number;
+  willUploadCount: number;
+  batchSize: number;
+  totalBatches: number;
+  usingExcel: boolean;
+  fromRow?: number;
+  toRow?: number;
+  excelFilePath?: string | null;
+  excelSheets?: string[];
+  excelSheetSummaries?: PmLiveVideoSheetSummaryDto[];
+  excelSelectedSheet?: string | null;
+  excelRowCount?: number;
+  duplicateSkus?: string[];
+  files: PmLiveVideoFileEntryDto[];
+  missingCodes: string[];
+  oversizedFiles: string[];
+  error?: string | null;
+}
+
+export interface PmLiveVideoShopTargetInput {
+  profileId?: number;
+  profileName?: string;
+  discoveredShopId: number;
+  rowKey: string;
+  shopId?: number | null;
+  label: string;
+  sheet?: string | null;
+}
+
+export interface PmLiveVideoProfileJobInput {
+  profileId: number;
+  profileName?: string;
+  targets: PmLiveVideoShopTargetInput[];
+}
+
+export interface PmLiveVideoUploadRunInput {
+  profileId: number;
+  targets: PmLiveVideoShopTargetInput[];
+  profileJobs?: PmLiveVideoProfileJobInput[];
+  videoDirectory: string;
+  videoCodesText?: string;
+  excelFilePath?: string;
+  batchSize?: number;
+  fromRow?: number;
+  toRow?: number;
+  defaultTitle?: string;
+  hashtags?: string;
+  useFirstProductNameAsTitle: boolean;
+  autoChainBatches?: boolean;
+  checkUploadHistory?: boolean;
+}
+
+export interface PmLiveVideoItemResultDto {
+  fileName: string;
+  code: string;
+  status: 'published' | 'failed' | 'skipped';
+  selectedProducts: number;
+  captionUsed: string;
+  reason?: string | null;
+}
+
+export type PmLiveVideoShopStatus =
+  | 'pending'
+  | 'running'
+  | 'done'
+  | 'skipped'
+  | 'restricted'
+  | 'failed';
+
+export interface PmLiveVideoShopProgressDto {
+  profileId?: number;
+  profileName?: string;
+  discoveredShopId: number;
+  rowKey: string;
+  shopId: number | null;
+  label: string;
+  sheet?: string | null;
+  status: PmLiveVideoShopStatus;
+  stepLabel: string;
+  totalVideos: number;
+  publishedVideos: number;
+  failedVideos: number;
+  skippedVideos?: number;
+  batchesRun: number;
+  items: PmLiveVideoItemResultDto[];
+  summary: string;
+  errorLines: string[];
+}
+
+export interface PmLiveVideoUploadRunStatusDto extends FlowActionResult {
+  running: boolean;
+  runId: string | null;
+  profileId: number | null;
+  currentAccountIndex?: number;
+  totalAccounts?: number;
+  currentProfileName?: string | null;
+  currentShopIndex: number;
+  totalShops: number;
+  currentBatchIndex: number;
+  totalBatches: number;
+  currentVideoIndex: number;
+  totalVideosInBatch: number;
+  currentFileName: string;
+  phaseText: string;
+  completedShops: number;
+  restrictedShops: number;
+  skippedShops?: number;
+  failedShops: number;
+  totalPublished: number;
+  totalFailed: number;
+  totalSkipped?: number;
+  shops: PmLiveVideoShopProgressDto[];
+  errorLines: string[];
+  summaryText: string;
+}
+
+export interface PmLiveVideoHistoryShopKeyInput {
+  profileId?: number | null;
+  rowKey?: string | null;
+  shopId?: number | null;
+}
+
+export interface PmLiveVideoUploadHistorySnapshotDto {
+  totalShops: number;
+  totalVideos: number;
+  codesByShopKey: Record<string, string[]>;
+}
+
+export interface PmLiveVideoClearHistoryInput {
+  all?: boolean;
+  targets?: PmLiveVideoHistoryShopKeyInput[];
+}
+
+export interface PmLiveVideoClearHistoryResultDto {
+  removedShops: number;
+  removedVideos: number;
+  snapshot: PmLiveVideoUploadHistorySnapshotDto;
+}
+
+export function normalizeLiveVideoCodeKey(raw: string): string {
+  return String(raw ?? '')
+    .trim()
+    .replace(/\.mp4$/i, '')
+    .trim()
+    .toLowerCase();
+}
+
+export function buildLiveVideoShopHistoryKeys(target: PmLiveVideoHistoryShopKeyInput): {
+  primaryKey: string;
+  lookupKeys: string[];
+} {
+  const rowKeyNorm = String(target.rowKey ?? '').trim().toLowerCase();
+  const rowKeyId = rowKeyNorm ? `row:${target.profileId ?? 0}:${rowKeyNorm}` : '';
+  if (typeof target.shopId === 'number' && Number.isFinite(target.shopId) && target.shopId > 0) {
+    const primaryKey = `shop:${Math.floor(target.shopId)}`;
+    const lookupKeys = rowKeyId ? [primaryKey, rowKeyId] : [primaryKey];
+    return { primaryKey, lookupKeys };
+  }
+  const primaryKey = rowKeyId || `row:${target.profileId ?? 0}:unknown`;
+  return { primaryKey, lookupKeys: [primaryKey] };
 }
 
 // ===== Orders O1 Contracts (v0.5.0, camelCase) =====
@@ -2931,12 +3168,22 @@ export interface ShopeeShellApi {
     publishDrafts: (
       profileId: number,
       rowKeys: string[],
-      options?: { pushToHub?: boolean; syncAfter?: boolean; delayMs?: number }
+      options?: {
+        pushToHub?: boolean;
+        syncAfter?: boolean;
+        delayMs?: number;
+        profileJobs?: PmProfileRowKeysJobInput[];
+      }
     ) => Promise<DraftActionResultDto>;
     deleteDrafts: (
       profileId: number,
       rowKeys: string[],
-      options?: { pushToHub?: boolean; syncAfter?: boolean; delayMs?: number }
+      options?: {
+        pushToHub?: boolean;
+        syncAfter?: boolean;
+        delayMs?: number;
+        profileJobs?: PmProfileRowKeysJobInput[];
+      }
     ) => Promise<DraftActionResultDto>;
     listHubShops: () => Promise<HubSellerShopInfoDto[]>;
     listHubProducts: (shopId: number) => Promise<HubSellerShopProductDto[]>;
@@ -3016,6 +3263,14 @@ export interface ShopeeShellApi {
     startAttachVideo: (input: PmAttachVideoRunInput) => Promise<PmAttachVideoRunStatusDto>;
     getAttachVideoStatus: () => Promise<PmAttachVideoRunStatusDto>;
     stopAttachVideo: () => Promise<void>;
+    scanLiveVideoFolder: (input: PmLiveVideoScanFolderInput) => Promise<PmLiveVideoScanFolderResultDto>;
+    startLiveVideoUpload: (input: PmLiveVideoUploadRunInput) => Promise<PmLiveVideoUploadRunStatusDto>;
+    getLiveVideoUploadStatus: () => Promise<PmLiveVideoUploadRunStatusDto>;
+    stopLiveVideoUpload: () => Promise<void>;
+    getLiveVideoUploadHistory: () => Promise<PmLiveVideoUploadHistorySnapshotDto>;
+    clearLiveVideoUploadHistory: (
+      input?: PmLiveVideoClearHistoryInput
+    ) => Promise<PmLiveVideoClearHistoryResultDto>;
     pickVideoFolder: (defaultPath?: string) => Promise<string | null>;
     getAutoDeleteWorkerStatus: () => Promise<PmAutoDeleteWorkerStatusDto>;
     setAutoDeleteWorkerEnabled: (enabled: boolean) => Promise<PmAutoDeleteWorkerStatusDto>;
@@ -3057,7 +3312,12 @@ export interface ShopeeShellApi {
     syncSelectedShops: (
       profileId: number,
       rowKeys: string[],
-      options?: { pushToHub?: boolean; includeExtraLists?: boolean; delayMs?: number }
+      options?: {
+        pushToHub?: boolean;
+        includeExtraLists?: boolean;
+        delayMs?: number;
+        profileJobs?: PmProfileRowKeysJobInput[];
+      }
     ) => Promise<FlowActionResult>;
     stopActiveFlow: (slot?: FlowSlot | 'all') => Promise<void>;
     getProgress: () => Promise<FlowProgressState>;

@@ -51,6 +51,10 @@ import type {
   PmAutoDeleteWorkerStatusDto,
   PmAutoUploadRunInput,
   PmExportSettingsDto,
+  PmLiveVideoClearHistoryInput,
+  PmLiveVideoScanFolderInput,
+  PmLiveVideoUploadRunInput,
+  PmProfileRowKeysJobInput,
   PmSaveShopExportConfigInput,
   PmStartExportInput,
   ProfileLane,
@@ -131,12 +135,22 @@ const api: ShopeeShellApi = {
     publishDrafts: (
       profileId: number,
       rowKeys: string[],
-      options?: { pushToHub?: boolean; syncAfter?: boolean; delayMs?: number }
+      options?: {
+        pushToHub?: boolean;
+        syncAfter?: boolean;
+        delayMs?: number;
+        profileJobs?: PmProfileRowKeysJobInput[];
+      }
     ) => ipcRenderer.invoke('productMan:publishDrafts', profileId, rowKeys, options),
     deleteDrafts: (
       profileId: number,
       rowKeys: string[],
-      options?: { pushToHub?: boolean; syncAfter?: boolean; delayMs?: number }
+      options?: {
+        pushToHub?: boolean;
+        syncAfter?: boolean;
+        delayMs?: number;
+        profileJobs?: PmProfileRowKeysJobInput[];
+      }
     ) => ipcRenderer.invoke('productMan:deleteDrafts', profileId, rowKeys, options),
     listHubShops: () => ipcRenderer.invoke('productMan:listHubShops'),
     listHubProducts: (shopId: number) => ipcRenderer.invoke('productMan:listHubProducts', shopId),
@@ -211,6 +225,15 @@ const api: ShopeeShellApi = {
       ipcRenderer.invoke('productMan:startAttachVideo', input),
     getAttachVideoStatus: () => ipcRenderer.invoke('productMan:getAttachVideoStatus'),
     stopAttachVideo: () => ipcRenderer.invoke('productMan:stopAttachVideo'),
+    scanLiveVideoFolder: (input: PmLiveVideoScanFolderInput) =>
+      ipcRenderer.invoke('productMan:scanLiveVideoFolder', input),
+    startLiveVideoUpload: (input: PmLiveVideoUploadRunInput) =>
+      ipcRenderer.invoke('productMan:startLiveVideoUpload', input),
+    getLiveVideoUploadStatus: () => ipcRenderer.invoke('productMan:getLiveVideoUploadStatus'),
+    stopLiveVideoUpload: () => ipcRenderer.invoke('productMan:stopLiveVideoUpload'),
+    getLiveVideoUploadHistory: () => ipcRenderer.invoke('productMan:getLiveVideoUploadHistory'),
+    clearLiveVideoUploadHistory: (input?: PmLiveVideoClearHistoryInput) =>
+      ipcRenderer.invoke('productMan:clearLiveVideoUploadHistory', input),
     pickVideoFolder: (defaultPath?: string) =>
       ipcRenderer.invoke('productMan:pickVideoFolder', defaultPath),
     getAutoDeleteWorkerStatus: () => ipcRenderer.invoke('productMan:getAutoDeleteWorkerStatus'),
@@ -257,7 +280,12 @@ const api: ShopeeShellApi = {
     syncSelectedShops: (
       profileId: number,
       rowKeys: string[],
-      options?: { pushToHub?: boolean; includeExtraLists?: boolean; delayMs?: number }
+      options?: {
+        pushToHub?: boolean;
+        includeExtraLists?: boolean;
+        delayMs?: number;
+        profileJobs?: PmProfileRowKeysJobInput[];
+      }
     ) => ipcRenderer.invoke('flows:syncSelectedShops', profileId, rowKeys, options),
     stopActiveFlow: (slot) => ipcRenderer.invoke('flows:stopActiveFlow', slot),
     getProgress: () => ipcRenderer.invoke('flows:getProgress')

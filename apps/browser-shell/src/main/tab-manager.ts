@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BrowserWindow, WebContentsView, type Session, type WebContents } from 'electron';
+import { BrowserWindow, Menu, WebContentsView, type Session, type WebContents } from 'electron';
 import type {
   BrowserProfileDto,
   ProfileLane,
@@ -533,6 +533,67 @@ export class TabManager {
       if (!wc.isDestroyed()) {
         this.termsModalWatcher.watchTab(managed.state.id, wc, managed.profile.name, 'load');
       }
+    });
+
+    wc.on('before-input-event', (_event, input) => {
+      if (input.type === 'keyDown' && input.key === 'F12') {
+        if (wc.isDestroyed()) return;
+        if (wc.debugger.isAttached()) {
+          this.callbacks.onLog(
+            'warn',
+            'browser',
+            `[${managed.profile.name}] Tab đang chạy luồng tự động (CDP đang gắn) — hãy dừng luồng trước khi mở DevTools/Inspect.`
+          );
+          return;
+        }
+        this.toggleDevTools(managed.state.id);
+      }
+    });
+
+    wc.on('context-menu', (_event, params) => {
+      if (wc.isDestroyed() || this.hostWindow.isDestroyed()) return;
+      const menu = Menu.buildFromTemplate([
+        {
+          label: 'Quay lại',
+          enabled: wc.navigationHistory?.canGoBack?.() ?? wc.canGoBack(),
+          click: () => this.goBack(managed.state.id)
+        },
+        {
+          label: 'Tải lại',
+          click: () => this.reload(managed.state.id)
+        },
+        { type: 'separator' },
+        {
+          label: 'Sao chép',
+          enabled: Boolean(params.selectionText?.trim()),
+          click: () => wc.copy()
+        },
+        {
+          label: 'Dán',
+          enabled: Boolean(params.isEditable),
+          click: () => wc.paste()
+        },
+        { type: 'separator' },
+        {
+          label: 'Kiểm tra phần tử (Inspect)',
+          click: () => {
+            if (wc.isDestroyed()) return;
+            if (wc.debugger.isAttached()) {
+              this.callbacks.onLog(
+                'warn',
+                'browser',
+                `[${managed.profile.name}] Tab đang chạy luồng tự động (CDP đang gắn) — hãy dừng luồng trước khi Inspect.`
+              );
+              return;
+            }
+            if (!wc.isDevToolsOpened()) {
+              wc.openDevTools({ mode: 'detach' });
+            }
+            wc.inspectElement(params.x, params.y);
+          }
+        }
+      ]);
+      menu.popup({ window: this.hostWindow });
     });
 
     wc.on('render-process-gone', (_event, details) => {

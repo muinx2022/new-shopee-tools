@@ -28,13 +28,16 @@ export const FLOW_SLOT_LABELS: Record<FlowSlot, string> = {
   xem: 'Product Man',
   xem_upload: 'Auto Upload',
   xem_video: 'Gắn video',
+  xem_live_video: 'Upload Video (Live & Video)',
   orders: 'Check đơn',
   marketing: 'Marketing',
   harvest: 'Scrape Data'
 };
 
 function slotToLaneKey(slot: FlowSlot): ProfileLane {
-  if (slot === 'xem' || slot === 'xem_upload' || slot === 'xem_video') return 'xem';
+  if (slot === 'xem' || slot === 'xem_upload' || slot === 'xem_video' || slot === 'xem_live_video') {
+    return 'xem';
+  }
   return slot;
 }
 
