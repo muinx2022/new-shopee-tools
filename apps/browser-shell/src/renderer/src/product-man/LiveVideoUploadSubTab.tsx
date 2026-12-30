@@ -5,7 +5,9 @@ import {
   type BrowserProfileDto,
   type DiscoveredShopDto,
   type PmExportSettingsDto,
+  type PmLiveVideoFailedHistorySnapshotDto,
   type PmLiveVideoProfileJobInput,
+  type PmLiveVideoProfileRunState,
   type PmLiveVideoScanFolderResultDto,
   type PmLiveVideoSheetSummaryDto,
   type PmLiveVideoShopProgressDto,
@@ -44,6 +46,7 @@ interface PersistedFormState {
   videoDirectory: string;
   excelFilePath: string;
   batchSize: number;
+  parallelCount: number;
   fromRow: number;
   toRow: number;
   manualSheetsByRowKey: Record<string, string>;
@@ -55,6 +58,7 @@ const DEFAULT_FORM: PersistedFormState = {
   videoDirectory: '',
   excelFilePath: '',
   batchSize: 10,
+  parallelCount: 1,
   fromRow: 2,
   toRow: 0,
   manualSheetsByRowKey: {},
@@ -79,6 +83,10 @@ const IDLE_STATUS: PmLiveVideoUploadRunStatusDto = {
   currentAccountIndex: 0,
   totalAccounts: 0,
   currentProfileName: null,
+  parallelCount: 1,
+  completedAccounts: 0,
+  activeProfileNames: [],
+  profileProgress: [],
   currentShopIndex: 0,
   totalShops: 0,
   currentBatchIndex: 0,
@@ -105,6 +113,13 @@ function clampBatchSize(raw: unknown): number {
   const num = Number(raw);
   if (!Number.isFinite(num)) return 10;
   return Math.max(1, Math.min(30, Math.floor(num)));
+}
+
+function clampParallelCount(raw: unknown): number {
+  if (typeof raw === 'string' && raw.trim() === '') return 1;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 1;
+  return Math.max(1, Math.min(4, Math.floor(num)));
 }
 
 function normalizeRowBound(raw: unknown): number {
@@ -154,6 +169,7 @@ function readPersistedForm(): PersistedFormState {
       videoDirectory: typeof parsed.videoDirectory === 'string' ? parsed.videoDirectory : '',
       excelFilePath: typeof parsed.excelFilePath === 'string' ? parsed.excelFilePath : '',
       batchSize: parsed.batchSize !== undefined ? clampBatchSize(parsed.batchSize) : 10,
+      parallelCount: parsed.parallelCount !== undefined ? clampParallelCount(parsed.parallelCount) : 1,
       fromRow: parsed.fromRow !== undefined ? normalizeRowBound(parsed.fromRow) : 2,
       toRow: parsed.toRow !== undefined ? normalizeRowBound(parsed.toRow) : 0,
       manualSheetsByRowKey: manualSheets,
@@ -176,6 +192,17 @@ function writePersistedForm(state: PersistedFormState): void {
 
 function shopDisplayName(shop: DiscoveredShopDto): string {
   return shop.shopName?.trim() || shop.shopLogin?.trim() || shop.rowKey;
+}
+
+function formatFailedTime(iso: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  return `${hh}:${mm} ${dd}/${mo}`;
 }
 
 function statusPillLabel(status: PmLiveVideoShopStatus): string {
@@ -211,6 +238,9 @@ export function LiveVideoUploadSubTab({
 
   const [form, setForm] = useState<PersistedFormState>(() => readPersistedForm());
   const [batchSizeText, setBatchSizeText] = useState<string>(() => String(form.batchSize));
+  const [parallelCountText, setParallelCountText] = useState<string>(() =>
+    String(form.parallelCount)
+  );
   const [fromRowText, setFromRowText] = useState<string>(() => String(form.fromRow));
   const [toRowText, setToRowText] = useState<string>(() => String(form.toRow));
   const [scanning, setScanning] = useState(false);
@@ -229,7 +259,14 @@ export function LiveVideoUploadSubTab({
     totalVideos: 0,
     codesByShopKey: {}
   });
+  const [failedHistory, setFailedHistory] = useState<PmLiveVideoFailedHistorySnapshotDto>({
+    totalShops: 0,
+    totalVideos: 0,
+    shops: []
+  });
+  const [showFailedDetails, setShowFailedDetails] = useState(false);
   const [clearingHistory, setClearingHistory] = useState(false);
+  const [clearingFailedHistory, setClearingFailedHistory] = useState(false);
   const [starting, setStarting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [notice, setNotice] = useState<{ level: 'ok' | 'warn'; text: string } | null>(null);
@@ -240,6 +277,7 @@ export function LiveVideoUploadSubTab({
   const selectedProfileIdRef = useRef<number | null>(selectedProfile?.id ?? null);
   const hydratedSharedDirRef = useRef(false);
   const prevRunningRef = useRef(false);
+  const prevTotalFailedRef = useRef(0);
   const startingRef = useRef(false);
   const preStartRunIdRef = useRef<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -248,6 +286,7 @@ export function LiveVideoUploadSubTab({
   const hasExcel = sanitizedExcelPath.length > 0;
   const trimmedVideoDir = form.videoDirectory.trim();
   const effectiveBatchSize = clampBatchSize(batchSizeText);
+  const effectiveParallelCount = clampParallelCount(parallelCountText);
   const effectiveFromRow = normalizeRowBound(fromRowText);
   const effectiveToRow = normalizeRowBound(toRowText);
   const isRowRangeInvalid =
@@ -312,11 +351,15 @@ export function LiveVideoUploadSubTab({
   }, [api, form.videoDirectory, onSettingsUpdated, sharedSettings?.localVideoDirectory]);
 
   const loadHistory = useCallback(async () => {
-    try {
-      const snap = await api.productMan.getLiveVideoUploadHistory();
-      setHistorySnapshot(snap);
-    } catch {
-      // ignore history fetch errors
+    const [uploadedRes, failedRes] = await Promise.allSettled([
+      api.productMan.getLiveVideoUploadHistory(),
+      api.productMan.getLiveVideoFailedHistory()
+    ]);
+    if (uploadedRes.status === 'fulfilled') {
+      setHistorySnapshot(uploadedRes.value);
+    }
+    if (failedRes.status === 'fulfilled') {
+      setFailedHistory(failedRes.value);
     }
   }, [api]);
 
@@ -327,6 +370,7 @@ export function LiveVideoUploadSubTab({
       .then((s) => {
         setStatus(s);
         prevRunningRef.current = s.running;
+        prevTotalFailedRef.current = s.totalFailed;
       })
       .catch(() => undefined);
     void loadHistory();
@@ -497,10 +541,14 @@ export function LiveVideoUploadSubTab({
             return;
           }
           setStatus(next);
-          if (prevRunningRef.current && !next.running) {
+          if (
+            (prevRunningRef.current && !next.running) ||
+            next.totalFailed > prevTotalFailedRef.current
+          ) {
             void loadHistory();
           }
           prevRunningRef.current = next.running;
+          prevTotalFailedRef.current = next.totalFailed;
         })
         .catch(() => undefined);
     }, 700);
@@ -746,6 +794,32 @@ export function LiveVideoUploadSubTab({
     return map;
   }, [historySnapshot.codesByShopKey, shops]);
 
+  const failedCountByShopId = useMemo(() => {
+    const map = new Map<number, number>();
+    if (failedHistory.shops.length === 0) return map;
+    const summaryByKey = new Map(failedHistory.shops.map((s) => [s.shopKey, s]));
+    for (const shop of shops) {
+      const { lookupKeys } = buildLiveVideoShopHistoryKeys({
+        profileId: shop.profileId,
+        rowKey: shop.rowKey,
+        shopId: shop.shopId
+      });
+      const codes = new Set<string>();
+      for (const k of lookupKeys) {
+        const summary = summaryByKey.get(k);
+        if (!summary) continue;
+        for (const entry of summary.entries) {
+          const norm = normalizeLiveVideoCodeKey(entry.code || entry.fileName);
+          if (norm) codes.add(norm);
+        }
+      }
+      if (codes.size > 0) {
+        map.set(shop.id, codes.size);
+      }
+    }
+    return map;
+  }, [failedHistory.shops, shops]);
+
   const excelSelectionSummary = useMemo(() => {
     const validSet = new Set(excelSheets);
     let assignedShops = 0;
@@ -927,6 +1001,24 @@ export function LiveVideoUploadSubTab({
     setForm((prev) => (prev.batchSize === clamped ? prev : { ...prev, batchSize: clamped }));
   };
 
+  const handleParallelCountChange = (raw: string) => {
+    setParallelCountText(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 4) {
+      setForm((prev) => (prev.parallelCount === parsed ? prev : { ...prev, parallelCount: parsed }));
+    }
+  };
+
+  const handleParallelCountBlur = () => {
+    const clamped = clampParallelCount(parallelCountText);
+    setParallelCountText(String(clamped));
+    setForm((prev) =>
+      prev.parallelCount === clamped ? prev : { ...prev, parallelCount: clamped }
+    );
+  };
+
   const handleFromRowChange = (raw: string) => {
     setFromRowText(raw);
     const trimmed = raw.trim();
@@ -1035,16 +1127,30 @@ export function LiveVideoUploadSubTab({
     }
 
     const clampedBatch = clampBatchSize(batchSizeText);
+    const clampedParallel = clampParallelCount(parallelCountText);
     const normFrom = normalizeRowBound(fromRowText);
     const normTo = normalizeRowBound(toRowText);
     setBatchSizeText(String(clampedBatch));
+    setParallelCountText(String(clampedParallel));
     setFromRowText(String(normFrom));
     setToRowText(String(normTo));
     setForm((prev) =>
-      prev.batchSize === clampedBatch && prev.fromRow === normFrom && prev.toRow === normTo
+      prev.batchSize === clampedBatch &&
+      prev.parallelCount === clampedParallel &&
+      prev.fromRow === normFrom &&
+      prev.toRow === normTo
         ? prev
-        : { ...prev, batchSize: clampedBatch, fromRow: normFrom, toRow: normTo }
+        : {
+            ...prev,
+            batchSize: clampedBatch,
+            parallelCount: clampedParallel,
+            fromRow: normFrom,
+            toRow: normTo
+          }
     );
+
+    const effectiveRunParallel = Math.min(clampedParallel, selectedProfileJobs.length);
+    const isParallelRun = selectedProfileJobs.length > 1 && effectiveRunParallel > 1;
 
     const payload: PmLiveVideoUploadRunInput = {
       profileId: selectedProfileJobs[0].profileId,
@@ -1060,12 +1166,14 @@ export function LiveVideoUploadSubTab({
       hashtags: undefined,
       useFirstProductNameAsTitle: false,
       autoChainBatches: true,
-      checkUploadHistory: form.checkUploadHistory
+      checkUploadHistory: form.checkUploadHistory,
+      parallelCount: clampedParallel
     };
 
     preStartRunIdRef.current = status.runId ?? null;
     startingRef.current = true;
     prevRunningRef.current = true;
+    prevTotalFailedRef.current = 0;
     setStarting(true);
     setStopping(false);
     setNotice(null);
@@ -1079,6 +1187,26 @@ export function LiveVideoUploadSubTab({
       currentAccountIndex: 0,
       totalAccounts: selectedProfileJobs.length,
       currentProfileName: selectedProfileJobs[0].profileName ?? null,
+      parallelCount: effectiveRunParallel,
+      completedAccounts: 0,
+      activeProfileNames: [],
+      profileProgress: selectedProfileJobs.map((j) => ({
+        profileId: j.profileId,
+        profileName: j.profileName ?? `#${j.profileId}`,
+        status: 'pending',
+        currentShopIndex: 0,
+        totalShops: j.targets.length,
+        completedShops: 0,
+        restrictedShops: 0,
+        skippedShops: 0,
+        failedShops: 0,
+        publishedVideos: 0,
+        failedVideos: 0,
+        skippedVideos: 0,
+        currentFileName: '',
+        phaseText: 'Chờ đến lượt...',
+        error: null
+      })),
       currentShopIndex: 0,
       totalShops: selectedTargets.length,
       currentBatchIndex: 0,
@@ -1086,8 +1214,9 @@ export function LiveVideoUploadSubTab({
       currentVideoIndex: 0,
       totalVideosInBatch: 0,
       currentFileName: '',
-      phaseText:
-        selectedProfileJobs.length > 1
+      phaseText: isParallelRun
+        ? `Đang khởi chạy song song tối đa ${effectiveRunParallel}/${selectedProfileJobs.length} tài khoản (${selectedTargets.length} shop)…`
+        : selectedProfileJobs.length > 1
           ? `Đang khởi chạy tuần tự ${selectedProfileJobs.length} tài khoản (${selectedTargets.length} shop)…`
           : 'Đang khởi chạy Upload Video (Live & Video)…'
     }));
@@ -1096,6 +1225,7 @@ export function LiveVideoUploadSubTab({
       const finalStatus = await api.productMan.startLiveVideoUpload(payload);
       setStatus(finalStatus);
       prevRunningRef.current = finalStatus.running;
+      prevTotalFailedRef.current = finalStatus.totalFailed;
       void loadHistory();
       setNotice({
         level: finalStatus.ok ? 'ok' : 'warn',
@@ -1194,6 +1324,83 @@ export function LiveVideoUploadSubTab({
         'warn',
         `Không chép được lỗi: ${err instanceof Error ? err.message : String(err)}`
       );
+    }
+  };
+
+  const handleCopySavedFailed = async () => {
+    const lines: string[] = [];
+    for (const shop of failedHistory.shops) {
+      for (const entry of shop.entries) {
+        lines.push(`[${entry.shopLabel}] ${entry.fileName}: ${entry.reason} (${entry.failedAt})`);
+      }
+    }
+    if (lines.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      showCopyNotice('ok', `Đã chép ${lines.length} video lỗi đã lưu.`);
+    } catch (err) {
+      showCopyNotice(
+        'warn',
+        `Không chép được lỗi đã lưu: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  };
+
+  const handleClearSelectedFailed = async () => {
+    if (isBusy || clearingFailedHistory || selectedTargets.length === 0) return;
+    if (
+      !window.confirm(
+        `Xoá danh sách video lỗi đã lưu của ${selectedTargets.length} shop đã tick?`
+      )
+    ) {
+      return;
+    }
+    setClearingFailedHistory(true);
+    try {
+      const res = await api.productMan.clearLiveVideoFailedHistory({
+        targets: selectedTargets.map((t) => ({
+          profileId: t.profileId,
+          rowKey: t.rowKey,
+          shopId: t.shopId
+        }))
+      });
+      setFailedHistory(res.snapshot);
+      if (res.snapshot.totalVideos === 0) {
+        setShowFailedDetails(false);
+      }
+      setNotice({
+        level: 'ok',
+        text: `Đã xoá lỗi đã lưu (${res.removedVideos} video / ${res.removedShops} shop).`
+      });
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setClearingFailedHistory(false);
+    }
+  };
+
+  const handleClearAllFailed = async () => {
+    if (isBusy || clearingFailedHistory || failedHistory.totalVideos === 0) return;
+    if (
+      !window.confirm(
+        `Xoá TOÀN BỘ danh sách video lỗi đã lưu (${failedHistory.totalVideos} video / ${failedHistory.totalShops} shop)?`
+      )
+    ) {
+      return;
+    }
+    setClearingFailedHistory(true);
+    try {
+      const res = await api.productMan.clearLiveVideoFailedHistory({ all: true });
+      setFailedHistory(res.snapshot);
+      setShowFailedDetails(false);
+      setNotice({
+        level: 'ok',
+        text: `Đã xoá toàn bộ lỗi đã lưu (${res.removedVideos} video / ${res.removedShops} shop).`
+      });
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setClearingFailedHistory(false);
     }
   };
 
@@ -1321,6 +1528,7 @@ export function LiveVideoUploadSubTab({
                       const sheetSummary = selectedSheet
                         ? summaryBySheet.get(selectedSheet)
                         : undefined;
+                      const failedCount = failedCountByShopId.get(shop.id) ?? 0;
                       const shopUploadedSet = uploadedCodesByShopId.get(shop.id);
                       let shopAlreadyUploaded = 0;
                       if (shopUploadedSet && sheetSummary?.matchedCodes) {
@@ -1438,6 +1646,15 @@ export function LiveVideoUploadSubTab({
                               </span>
                             ) : (
                               <span className="muted">Chờ</span>
+                            )}
+                            {failedCount > 0 && (
+                              <span
+                                className="av-status-pill failed"
+                                style={{ marginLeft: 4 }}
+                                title={`Còn ${failedCount} video lỗi đã lưu chưa đăng lại thành công`}
+                              >
+                                {failedCount} lỗi cũ
+                              </span>
                             )}
                           </td>
                           <td style={{ fontSize: 11, wordBreak: 'break-word' }}>
@@ -1599,6 +1816,23 @@ export function LiveVideoUploadSubTab({
               onBlur={handleBatchSizeBlur}
             />
           </div>
+          <div className="field">
+            <label>Chạy song song (1 – 4 acc)</label>
+            <input
+              type="number"
+              min={1}
+              max={4}
+              className="input mono"
+              value={parallelCountText}
+              disabled={isBusy}
+              onChange={(e) => handleParallelCountChange(e.target.value)}
+              onBlur={handleParallelCountBlur}
+            />
+          </div>
+        </div>
+        <div className="muted" style={{ fontSize: 11 }}>
+          Mỗi tài khoản vẫn chạy tuần tự từng shop (tách session riêng, không đăng nhầm shop); các
+          tài khoản khác nhau chạy song song.
         </div>
 
         <div className="field">
@@ -1795,9 +2029,11 @@ export function LiveVideoUploadSubTab({
           >
             {isBusy
               ? 'Đang Upload…'
-              : selectedProfileJobs.length > 1
-                ? `Upload (${selectedProfileJobs.length} acc · ${selectedTargets.length} shop)`
-                : 'Upload'}
+              : selectedProfileJobs.length > 1 && effectiveParallelCount > 1
+                ? `Upload song song (${selectedProfileJobs.length} acc · tối đa ${Math.min(effectiveParallelCount, selectedProfileJobs.length)} luồng · ${selectedTargets.length} shop)`
+                : selectedProfileJobs.length > 1
+                  ? `Upload (${selectedProfileJobs.length} acc · ${selectedTargets.length} shop)`
+                  : 'Upload'}
           </button>
           <button
             type="button"
@@ -1835,7 +2071,18 @@ export function LiveVideoUploadSubTab({
         </div>
 
         <div className="av-progress-meta">
-          {(status.totalAccounts ?? 0) > 1 && (
+          {(status.totalAccounts ?? 0) > 1 && (status.parallelCount ?? 1) > 1 ? (
+            <span>
+              Acc:{' '}
+              <strong>
+                {status.completedAccounts ?? 0}/{status.totalAccounts}
+              </strong>{' '}
+              xong
+              {status.activeProfileNames && status.activeProfileNames.length > 0
+                ? ` · Đang chạy: ${status.activeProfileNames.join(', ')}`
+                : ''}
+            </span>
+          ) : (status.totalAccounts ?? 0) > 1 ? (
             <span>
               Acc:{' '}
               <strong>
@@ -1843,7 +2090,7 @@ export function LiveVideoUploadSubTab({
               </strong>
               {status.currentProfileName ? ` (${status.currentProfileName})` : ''}
             </span>
-          )}
+          ) : null}
           <span>
             Shop: <strong>{status.currentShopIndex}/{status.totalShops}</strong>
           </span>
@@ -1861,6 +2108,52 @@ export function LiveVideoUploadSubTab({
         <div className="pm-progress-track" aria-label="Tiến độ shop Upload Video">
           <div className="pm-progress-fill" style={{ width: `${shopPercent}%` }} />
         </div>
+
+        {status.profileProgress && status.profileProgress.length > 1 && (
+          <div className="ord-profile-progress-grid">
+            {status.profileProgress.map((pp) => {
+              const badgeMeta: Record<
+                PmLiveVideoProfileRunState,
+                { label: string; className: string }
+              > = {
+                pending: { label: 'Chờ', className: 'ord-badge ord-badge-muted' },
+                running: {
+                  label:
+                    pp.totalShops > 0
+                      ? `Đang chạy ${pp.currentShopIndex}/${pp.totalShops}`
+                      : 'Đang chạy',
+                  className: 'ord-badge ord-badge-info'
+                },
+                done: { label: 'Hoàn tất', className: 'ord-badge ord-badge-ok' },
+                needs_human: { label: '⚠ Cần xử lý', className: 'ord-badge ord-badge-warn' },
+                failed: { label: 'Lỗi', className: 'ord-badge ord-badge-danger' },
+                stopped: { label: 'Đã dừng', className: 'ord-badge ord-badge-muted' }
+              };
+              const meta = badgeMeta[pp.status] ?? badgeMeta.pending;
+              const videoStats =
+                pp.publishedVideos > 0 || pp.failedVideos > 0
+                  ? ` · ${pp.publishedVideos} đăng${pp.failedVideos > 0 ? `, ${pp.failedVideos} lỗi` : ''}`
+                  : '';
+              return (
+                <div
+                  key={pp.profileId}
+                  className={`ord-profile-progress-card is-${pp.status}`}
+                >
+                  <div className="ord-profile-progress-head">
+                    <span className="ord-profile-progress-name" title={pp.profileName}>
+                      {pp.profileName}
+                    </span>
+                    <span className={meta.className}>{meta.label}</span>
+                  </div>
+                  <div className="ord-profile-progress-phase">
+                    {pp.error || pp.phaseText || '—'}
+                    {videoStats}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         <div
           className="av-kpi-row"
@@ -1951,6 +2244,133 @@ export function LiveVideoUploadSubTab({
           </button>
           {copyNotice && (
             <span className={`av-copy-notice ${copyNotice.level}`}>{copyNotice.text}</span>
+          )}
+        </div>
+
+        <div
+          style={{
+            marginTop: 10,
+            padding: 10,
+            borderRadius: 6,
+            border: '1px solid var(--border)',
+            background: 'var(--bg-section)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <div style={{ fontSize: 12, fontWeight: 600 }}>
+              Video lỗi đã lưu: {failedHistory.totalVideos} video / {failedHistory.totalShops} shop
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Tự động lưu xuống máy (không mất khi tắt app) và tự xoá khi đăng lại thành công.
+            </div>
+          </div>
+
+          <div className="row-wrap" style={{ gap: 8, alignItems: 'center' }}>
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={failedHistory.totalVideos === 0}
+              onClick={() => setShowFailedDetails((prev) => !prev)}
+            >
+              {showFailedDetails
+                ? 'Ẩn chi tiết'
+                : `Xem chi tiết (${failedHistory.totalVideos})`}
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={failedHistory.totalVideos === 0}
+              onClick={() => void handleCopySavedFailed()}
+            >
+              Chép lỗi đã lưu ({failedHistory.totalVideos})
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={isBusy || clearingFailedHistory || selectedTargets.length === 0}
+              onClick={() => void handleClearSelectedFailed()}
+            >
+              Xoá lỗi shop đã tick ({selectedTargets.length})
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              disabled={isBusy || clearingFailedHistory || failedHistory.totalVideos === 0}
+              onClick={() => void handleClearAllFailed()}
+            >
+              Xoá toàn bộ lỗi đã lưu
+            </button>
+          </div>
+
+          {showFailedDetails && failedHistory.shops.length > 0 && (
+            <div
+              style={{
+                maxHeight: 240,
+                overflowY: 'auto',
+                border: '1px solid var(--border)',
+                borderRadius: 4,
+                padding: 8,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+                background: 'var(--bg-card)'
+              }}
+            >
+              {failedHistory.shops.map((shop) => (
+                <div
+                  key={shop.shopKey}
+                  style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
+                >
+                  <div
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 600,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      flexWrap: 'wrap'
+                    }}
+                  >
+                    <span>{shop.shopLabel}</span>
+                    {shop.profileName && (
+                      <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--text-muted)' }}>
+                        ({shop.profileName})
+                      </span>
+                    )}
+                    <span className="av-status-pill failed">{shop.failedCount} lỗi</span>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, paddingLeft: 8 }}>
+                    {shop.entries.map((entry) => (
+                      <div
+                        key={`${shop.shopKey}-${entry.code}`}
+                        style={{
+                          fontSize: 11,
+                          display: 'flex',
+                          gap: 6,
+                          alignItems: 'baseline',
+                          flexWrap: 'wrap',
+                          borderBottom: '1px solid var(--border-row)',
+                          paddingBottom: 2
+                        }}
+                      >
+                        <span className="mono" style={{ fontWeight: 600 }}>
+                          {entry.fileName}
+                        </span>
+                        <span style={{ color: 'var(--fg-danger)', wordBreak: 'break-word' }}>
+                          {entry.reason}
+                        </span>
+                        <span style={{ color: 'var(--text-muted)', marginLeft: 'auto' }}>
+                          {formatFailedTime(entry.failedAt)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </div>
 

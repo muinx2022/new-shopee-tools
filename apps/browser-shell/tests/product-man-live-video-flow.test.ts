@@ -37,10 +37,15 @@ import {
   SCRIPT_CHECK_DROPZONE,
   SCRIPT_FIND_ADD_PRODUCT_BTN,
   SCRIPT_FIND_CAPTION_EDITOR,
+  SCRIPT_FIND_CONFIRM_DELETE_BTN,
+  SCRIPT_FIND_DETAIL_CANCEL_BTN,
+  SCRIPT_FIND_LEAVE_MODAL_CANCEL_BTN,
+  SCRIPT_FIND_LEAVE_MODAL_CONFIRM_BTN,
   SCRIPT_FIND_SAVE_AND_RETURN_BTN,
   SCRIPT_INSPECT_CHOOSE_VIDEO_BTN,
   SCRIPT_INSPECT_TERMS_CHECKBOX,
   SCRIPT_IS_DETAIL_OPEN,
+  buildScriptDomClickTermsCheckbox,
   buildScriptFindMultiRowDeleteBtn,
   buildScriptFindMultiRowDetailLink,
   buildScriptInspectTermsCheckbox,
@@ -288,6 +293,7 @@ function createMockIo(overrides: Partial<LiveVideoPageIo> = {}): LiveVideoPageIo
     })),
     fillCaption: vi.fn(async (caption) => ({ ok: true, captionApplied: caption })),
     saveDetailAndReturnToList: vi.fn(async () => ({ ok: true })),
+    cancelDetailAndReturn: vi.fn(async (mode) => ({ ok: true, returnedToList: mode === 'multi' })),
     ensureTermsAccepted: vi.fn(async () => ({ ok: true, alreadyChecked: false })),
     clickPublishAndWait: vi.fn(async () => ({ ok: true })),
     ...overrides
@@ -546,7 +552,9 @@ describe('product-man-live-video-flow orchestration', () => {
     expect(io.clickPublishAndWait).toHaveBeenCalledWith(3, 'multi', expect.any(Number), undefined);
   });
 
-  it('falls back to defaultTitle + hashtag when no matching products are found', async () => {
+  it('cancels single upload and marks video failed when no matching products are found', async () => {
+    const onBatchPublished = vi.fn();
+    const onItemsFailed = vi.fn();
     const io = createMockIo({
       selectProductsInModal: vi.fn(async () => ({
         ok: true,
@@ -564,13 +572,212 @@ describe('product-man-live-video-flow orchestration', () => {
       useFirstProductNameAsTitle: true,
       autoChainBatches: false,
       io,
+      onBatchPublished,
+      onItemsFailed,
+      timings: { batchPauseMs: 0 }
+    });
+
+    expect(res.shopProgress.status).toBe('failed');
+    expect(res.shopProgress.publishedVideos).toBe(0);
+    expect(res.shopProgress.failedVideos).toBe(1);
+    expect(io.fillCaption).not.toHaveBeenCalled();
+    expect(io.cancelDetailAndReturn).toHaveBeenCalledTimes(1);
+    expect(io.cancelDetailAndReturn).toHaveBeenCalledWith('single', undefined);
+    expect(io.ensureTermsAccepted).not.toHaveBeenCalled();
+    expect(io.clickPublishAndWait).not.toHaveBeenCalled();
+    expect(onBatchPublished).not.toHaveBeenCalled();
+    expect(onItemsFailed).toHaveBeenCalledTimes(1);
+    expect(onItemsFailed).toHaveBeenCalledWith([
+      expect.objectContaining({ code: 'N0001', fileName: 'N0001.mp4', reason: 'Không tìm thấy sản phẩm' })
+    ]);
+  });
+
+  it('cancels detail and removes row for zero-product video in multi mode while publishing others', async () => {
+    const order: string[] = [];
+    const onBatchPublished = vi.fn();
+    const onItemsFailed = vi.fn();
+    const io = createMockIo({
+      openMultiRowDetail: vi.fn(async (fileName) => {
+        order.push(`open:${fileName}`);
+        return { ok: true };
+      }),
+      selectProductsInModal: vi.fn(async (keyword) => {
+        order.push(`select:${keyword}`);
+        if (keyword === 'N0002') {
+          return {
+            ok: true,
+            selectedCount: 0,
+            firstProductName: null,
+            reason: 'Không tìm thấy sản phẩm nào khớp "N0002".'
+          };
+        }
+        return { ok: true, selectedCount: 2, firstProductName: `SP ${keyword}` };
+      }),
+      fillCaption: vi.fn(async (caption) => {
+        order.push(`caption:${caption}`);
+        return { ok: true, captionApplied: caption };
+      }),
+      saveDetailAndReturnToList: vi.fn(async () => {
+        order.push('save');
+        return { ok: true };
+      }),
+      cancelDetailAndReturn: vi.fn(async (mode) => {
+        order.push(`cancel:${mode}`);
+        return { ok: true, returnedToList: true };
+      }),
+      removeFailedMultiRows: vi.fn(async (names) => {
+        order.push(`remove:${names.join(',')}`);
+        return { removed: names, remaining: [] };
+      }),
+      clickPublishAndWait: vi.fn(async (count, mode) => {
+        order.push(`publish:${mode}:${count}`);
+        return { ok: true };
+      })
+    });
+
+    const res = await runLiveVideoUploadForShop({
+      target: { discoveredShopId: 30, rowKey: 'rk-30', shopId: 1030, label: 'Shop Mixed' },
+      files: makeFileEntries(3),
+      defaultTitle: 'Fallback',
+      hashtags: '#ok',
+      useFirstProductNameAsTitle: true,
+      autoChainBatches: false,
+      io,
+      onBatchPublished,
+      onItemsFailed,
       timings: { batchPauseMs: 0 }
     });
 
     expect(res.shopProgress.status).toBe('done');
-    expect(res.shopProgress.publishedVideos).toBe(1);
-    expect(io.fillCaption).toHaveBeenCalledWith('Video mới về shop #new', undefined);
+    expect(res.shopProgress.publishedVideos).toBe(2);
+    expect(res.shopProgress.failedVideos).toBe(1);
+    expect(order).toEqual([
+      'open:N0001.mp4',
+      'select:N0001',
+      'caption:SP N0001 #ok',
+      'save',
+      'open:N0002.mp4',
+      'select:N0002',
+      'cancel:multi',
+      'remove:N0002.mp4',
+      'open:N0003.mp4',
+      'select:N0003',
+      'caption:SP N0003 #ok',
+      'save',
+      'publish:multi:2'
+    ]);
+    expect(io.saveDetailAndReturnToList).toHaveBeenCalledTimes(2);
+    expect(io.clickPublishAndWait).toHaveBeenCalledWith(2, 'multi', expect.any(Number), undefined);
+    expect(onBatchPublished).toHaveBeenCalledTimes(1);
+    expect(onBatchPublished).toHaveBeenCalledWith([
+      { code: 'N0001', fileName: 'N0001.mp4' },
+      { code: 'N0003', fileName: 'N0003.mp4' }
+    ]);
+    expect(onItemsFailed).toHaveBeenCalledTimes(1);
+    expect(onItemsFailed).toHaveBeenCalledWith([
+      expect.objectContaining({ code: 'N0002', fileName: 'N0002.mp4' })
+    ]);
+  });
+
+  it('in multi Excel mode with 0 products, fills caption first then cancels detail, deletes row, and skips save/publish', async () => {
+    const order: string[] = [];
+    const io = createMockIo({
+      openMultiRowDetail: vi.fn(async (fileName) => {
+        order.push(`open:${fileName}`);
+        return { ok: true };
+      }),
+      fillCaption: vi.fn(async (caption) => {
+        order.push(`caption:${caption}`);
+        return { ok: true, captionApplied: caption };
+      }),
+      selectProductsInModal: vi.fn(async (keyword) => {
+        order.push(`select:${keyword}`);
+        return {
+          ok: true,
+          selectedCount: 0,
+          firstProductName: null,
+          reason: `Không tìm thấy sản phẩm nào khớp "${keyword}".`
+        };
+      }),
+      cancelDetailAndReturn: vi.fn(async (mode) => {
+        order.push(`cancel:${mode}`);
+        return { ok: true, returnedToList: true };
+      }),
+      removeFailedMultiRows: vi.fn(async (names) => {
+        order.push(`remove:${names.join(',')}`);
+        return { removed: names, remaining: [] };
+      })
+    });
+
+    const files = makeFileEntries(2).map((f) => ({ ...f, excelTitle: `Tiêu đề ${f.code}` }));
+    const res = await runLiveVideoUploadForShop({
+      target: { discoveredShopId: 31, rowKey: 'rk-31', shopId: 1031, label: 'Shop Excel 0' },
+      files,
+      usingExcel: true,
+      hashtags: '#excel',
+      useFirstProductNameAsTitle: false,
+      autoChainBatches: false,
+      io,
+      timings: { batchPauseMs: 0 }
+    });
+
+    expect(order).toEqual([
+      'open:N0001.mp4',
+      'caption:Tiêu đề N0001 #excel',
+      'select:N0001',
+      'cancel:multi',
+      'remove:N0001.mp4',
+      'open:N0002.mp4',
+      'caption:Tiêu đề N0002 #excel',
+      'select:N0002',
+      'cancel:multi',
+      'remove:N0002.mp4'
+    ]);
+    expect(io.saveDetailAndReturnToList).not.toHaveBeenCalled();
+    expect(io.ensureTermsAccepted).not.toHaveBeenCalled();
+    expect(io.clickPublishAndWait).not.toHaveBeenCalled();
+    expect(res.shopProgress.publishedVideos).toBe(0);
+    expect(res.shopProgress.failedVideos).toBe(2);
+  });
+
+  it('closes batch 1 without publishing when all batch 1 videos are deleted and continues to batch 2', async () => {
+    const io = createMockIo({
+      selectProductsInModal: vi.fn(async (keyword) => {
+        if (keyword === 'N0001' || keyword === 'N0002') {
+          return {
+            ok: true,
+            selectedCount: 0,
+            firstProductName: null,
+            reason: `Không tìm thấy sản phẩm nào khớp "${keyword}".`
+          };
+        }
+        return { ok: true, selectedCount: 3, firstProductName: `SP ${keyword}` };
+      })
+    });
+
+    const res = await runLiveVideoUploadForShop({
+      target: { discoveredShopId: 32, rowKey: 'rk-32', shopId: 1032, label: 'Shop Chain Skip' },
+      files: makeFileEntries(4),
+      batchSize: 2,
+      defaultTitle: 'Fallback',
+      hashtags: '#chain',
+      useFirstProductNameAsTitle: true,
+      autoChainBatches: true,
+      io,
+      timings: { batchPauseMs: 0 }
+    });
+
+    expect(io.navigateToUploadPage).toHaveBeenCalledTimes(2);
+    expect(io.cancelDetailAndReturn).toHaveBeenCalledTimes(2);
+    expect(io.removeFailedMultiRows).toHaveBeenCalledWith(['N0001.mp4'], undefined);
+    expect(io.removeFailedMultiRows).toHaveBeenCalledWith(['N0002.mp4'], undefined);
+    expect(io.ensureTermsAccepted).toHaveBeenCalledTimes(1);
     expect(io.clickPublishAndWait).toHaveBeenCalledTimes(1);
+    expect(io.clickPublishAndWait).toHaveBeenCalledWith(2, 'multi', expect.any(Number), undefined);
+    expect(res.shopProgress.batchesRun).toBe(2);
+    expect(res.shopProgress.publishedVideos).toBe(2);
+    expect(res.shopProgress.failedVideos).toBe(2);
+    expect(res.shopProgress.status).toBe('done');
   });
 
   it('removes failed multi upload row and publishes remaining valid videos', async () => {
@@ -3252,6 +3459,382 @@ describe('Terms checkbox inspection & saveDetailAndReturnToList', () => {
     expect(res).toEqual({ ok: true });
     expect(clicks).toEqual([{ x: 880, y: 732 }]);
   });
+
+  it('buildScriptInspectTermsCheckbox(true) returns obscured: true when elementFromPoint hits sidebar outside wrap', () => {
+    const dom: FakeElSpec[] = [
+      {
+        tagName: 'aside',
+        className: 'sidebar',
+        rect: { left: 0, top: 0, width: 220, height: 900 },
+        textContent: 'Menu shop'
+      },
+      makeTermsFooter({
+        inDetail: true,
+        inputChecked: false,
+        indicatorRect: { left: 22, top: 722, width: 16, height: 16 },
+        saveBtnDisabled: true
+      })
+    ];
+    const res = runDomScript<{
+      found: boolean;
+      checked: boolean;
+      rect: FakeRect | null;
+      obscured?: boolean;
+    }>(buildScriptInspectTermsCheckbox(true), dom, {
+      hitTarget: (_cx, _cy, all) => all.find((el) => el.tagName === 'ASIDE') ?? null
+    });
+    expect(res).toEqual({
+      found: true,
+      checked: false,
+      rect: null,
+      obscured: true
+    });
+  });
+
+  it('saveDetailAndReturnToList falls back to DOM click without clicking sidebar when terms checkbox is obscured', async () => {
+    const mockTabManager = {
+      waitForTabFinishLoad: vi.fn(async () => undefined)
+    } as never;
+    let termsChecked = false;
+    let domClickCalls = 0;
+    let saveChecks = 0;
+    const clicks: Array<{ x: number; y: number }> = [];
+    const detailTermsScript = buildScriptInspectTermsCheckbox(true);
+    const domClickScript = buildScriptDomClickTermsCheckbox(true);
+
+    const { wc } = createMockWebContents({
+      executeJavaScript: async (script) => {
+        if (script === detailTermsScript) {
+          return termsChecked
+            ? { found: true, checked: true, rect: null }
+            : { found: true, checked: false, rect: null, obscured: true };
+        }
+        if (script === domClickScript) {
+          domClickCalls += 1;
+          termsChecked = true;
+          return { ok: true, alreadyChecked: false };
+        }
+        if (script === SCRIPT_FIND_SAVE_AND_RETURN_BTN) {
+          saveChecks += 1;
+          if (!termsChecked || saveChecks < 2) return null;
+          return { left: 780, top: 714, width: 200, height: 36 };
+        }
+        if (script.includes('xac nhan roi khoi')) return null;
+        return true;
+      },
+      sendCommand: async (method, params) => {
+        if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+          clicks.push({ x: Number(params.x), y: Number(params.y) });
+        }
+        return {};
+      }
+    });
+
+    const io = createWebContentsLiveVideoPageIo(wc, mockTabManager, 't-save-obscured', {
+      listReturnWaitMs: 3_000
+    });
+    const res = await io.saveDetailAndReturnToList();
+    expect(res).toEqual({ ok: true });
+    expect(domClickCalls).toBe(1);
+    expect(clicks).toEqual([{ x: 880, y: 732 }]);
+  });
+
+  it('SCRIPT_FIND_LEAVE_MODAL_CANCEL_BTN and CONFIRM_BTN match "Huỷ và quay lại" and "Xác nhận rời khỏi"', () => {
+    const cancelVideoModal: FakeElSpec[] = [
+      {
+        tagName: 'div',
+        className: 'eds-modal__box',
+        attrs: { role: 'dialog' },
+        rect: { left: 400, top: 260, width: 420, height: 220 },
+        children: [
+          {
+            tagName: 'div',
+            textContent: 'Huỷ và quay lại — Bạn có chắc chắn muốn hủy đăng video không?'
+          },
+          {
+            tagName: 'button',
+            rect: { left: 560, top: 410, width: 80, height: 34 },
+            textContent: 'Hủy'
+          },
+          {
+            tagName: 'button',
+            rect: { left: 660, top: 410, width: 110, height: 34 },
+            textContent: 'Xác nhận'
+          }
+        ]
+      }
+    ];
+    expect(runDomScript(SCRIPT_FIND_LEAVE_MODAL_CANCEL_BTN, cancelVideoModal)).toEqual({
+      left: 560,
+      top: 410,
+      width: 80,
+      height: 34
+    });
+    expect(runDomScript(SCRIPT_FIND_LEAVE_MODAL_CONFIRM_BTN, cancelVideoModal)).toEqual({
+      left: 660,
+      top: 410,
+      width: 110,
+      height: 34
+    });
+
+    const leavePageModal: FakeElSpec[] = [
+      {
+        tagName: 'div',
+        className: 'eds-modal__box',
+        attrs: { role: 'dialog' },
+        rect: { left: 400, top: 260, width: 420, height: 220 },
+        children: [
+          {
+            tagName: 'div',
+            textContent: 'Xác nhận rời khỏi trang này?'
+          },
+          {
+            tagName: 'button',
+            rect: { left: 540, top: 410, width: 82, height: 34 },
+            textContent: 'Hủy'
+          },
+          {
+            tagName: 'button',
+            rect: { left: 640, top: 410, width: 112, height: 34 },
+            textContent: 'Xác nhận'
+          }
+        ]
+      }
+    ];
+    expect(runDomScript(SCRIPT_FIND_LEAVE_MODAL_CANCEL_BTN, leavePageModal)).toEqual({
+      left: 540,
+      top: 410,
+      width: 82,
+      height: 34
+    });
+    expect(runDomScript(SCRIPT_FIND_LEAVE_MODAL_CONFIRM_BTN, leavePageModal)).toEqual({
+      left: 640,
+      top: 410,
+      width: 112,
+      height: 34
+    });
+  });
+
+  it('SCRIPT_FIND_CONFIRM_DELETE_BTN matches delete confirmation modal and ignores add-product and leave modals', () => {
+    const dom: FakeElSpec[] = [
+      {
+        tagName: 'div',
+        className: 'eds-modal__box',
+        attrs: { role: 'dialog' },
+        rect: { left: 100, top: 100, width: 520, height: 420 },
+        children: [
+          { tagName: 'div', textContent: 'Thêm sản phẩm' },
+          {
+            tagName: 'button',
+            className: 'eds-button--primary',
+            rect: { left: 480, top: 460, width: 100, height: 34 },
+            textContent: 'Xác nhận'
+          }
+        ]
+      },
+      {
+        tagName: 'div',
+        className: 'eds-modal__box',
+        attrs: { role: 'dialog' },
+        rect: { left: 200, top: 180, width: 420, height: 220 },
+        children: [
+          { tagName: 'div', textContent: 'Xác nhận rời khỏi trang này?' },
+          {
+            tagName: 'button',
+            className: 'eds-button--primary',
+            rect: { left: 490, top: 340, width: 100, height: 34 },
+            textContent: 'Xác nhận'
+          }
+        ]
+      },
+      {
+        tagName: 'div',
+        className: 'eds-modal',
+        rect: { left: 0, top: 0, width: 1280, height: 720 },
+        children: [
+          {
+            tagName: 'div',
+            className: 'eds-modal__box',
+            attrs: { role: 'dialog' },
+            rect: { left: 400, top: 240, width: 420, height: 220 },
+            children: [
+              {
+                tagName: 'div',
+                textContent: 'Xác nhận xóa video này? Video không thể khôi phục sau khi bị xóa'
+              },
+              {
+                tagName: 'button',
+                rect: { left: 560, top: 400, width: 80, height: 34 },
+                textContent: 'Hủy'
+              },
+              {
+                tagName: 'button',
+                className: 'eds-button eds-button--primary',
+                rect: { left: 660, top: 400, width: 110, height: 34 },
+                textContent: 'Xác nhận'
+              }
+            ]
+          }
+        ]
+      }
+    ];
+
+    expect(runDomScript(SCRIPT_FIND_CONFIRM_DELETE_BTN, dom)).toEqual({
+      left: 660,
+      top: 400,
+      width: 110,
+      height: 34
+    });
+  });
+
+  it('SCRIPT_FIND_DETAIL_CANCEL_BTN finds "Hủy" on detail page outside modals and sidebar', () => {
+    const dom: FakeElSpec[] = [
+      {
+        tagName: 'aside',
+        className: 'sidebar',
+        rect: { left: 0, top: 0, width: 220, height: 800 },
+        children: [
+          {
+            tagName: 'button',
+            rect: { left: 20, top: 100, width: 80, height: 32 },
+            textContent: 'Hủy'
+          }
+        ]
+      },
+      {
+        tagName: 'div',
+        className: 'eds-modal__box',
+        attrs: { role: 'dialog' },
+        rect: { left: 400, top: 240, width: 420, height: 220 },
+        children: [
+          {
+            tagName: 'button',
+            rect: { left: 560, top: 400, width: 80, height: 34 },
+            textContent: 'Hủy'
+          }
+        ]
+      },
+      {
+        tagName: 'div',
+        className: 'detail-footer',
+        rect: { left: 260, top: 680, width: 920, height: 64 },
+        children: [
+          {
+            tagName: 'button',
+            rect: { left: 760, top: 696, width: 84, height: 34 },
+            textContent: 'Hủy'
+          },
+          {
+            tagName: 'button',
+            rect: { left: 860, top: 696, width: 210, height: 34 },
+            textContent: 'Lưu và quay lại danh sách'
+          }
+        ]
+      }
+    ];
+
+    expect(runDomScript(SCRIPT_FIND_DETAIL_CANCEL_BTN, dom)).toEqual({
+      left: 760,
+      top: 696,
+      width: 84,
+      height: 34
+    });
+  });
+
+  it('cancelDetailAndReturn("multi") clicks Hủy, confirms leave dialog, and waits for list visible', async () => {
+    const mockTabManager = {
+      waitForTabFinishLoad: vi.fn(async () => undefined)
+    } as never;
+    let phase: 'detail' | 'confirm' | 'list' = 'detail';
+    const clicks: Array<{ x: number; y: number }> = [];
+
+    const { wc } = createMockWebContents({
+      executeJavaScript: async (script) => {
+        if (script === SCRIPT_FIND_DETAIL_CANCEL_BTN) {
+          return phase === 'detail' ? { left: 760, top: 696, width: 84, height: 34 } : null;
+        }
+        if (script === SCRIPT_FIND_LEAVE_MODAL_CONFIRM_BTN) {
+          return phase === 'confirm' ? { left: 660, top: 410, width: 110, height: 34 } : null;
+        }
+        if (script.includes('_findCaptionEditors().length > 0') && script.includes('thoi gian dang bai')) {
+          return phase === 'list';
+        }
+        return null;
+      },
+      sendCommand: async (method, params) => {
+        if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+          const x = Number(params.x);
+          const y = Number(params.y);
+          clicks.push({ x, y });
+          if (phase === 'detail' && x === 802 && y === 713) {
+            phase = 'confirm';
+          } else if (phase === 'confirm' && x === 715 && y === 427) {
+            phase = 'list';
+          }
+        }
+        return {};
+      }
+    });
+
+    const io = createWebContentsLiveVideoPageIo(wc, mockTabManager, 't-cancel-multi', {
+      listReturnWaitMs: 3_000
+    });
+    const res = await io.cancelDetailAndReturn('multi');
+    expect(res).toEqual({ ok: true, returnedToList: true });
+    expect(clicks).toEqual([
+      { x: 802, y: 713 },
+      { x: 715, y: 427 }
+    ]);
+  });
+
+  it('removeFailedMultiRows clicks Xóa, waits for delete confirmation modal, confirms, and waits for row removal', async () => {
+    const mockTabManager = {
+      waitForTabFinishLoad: vi.fn(async () => undefined)
+    } as never;
+    let phase: 'present' | 'confirm' | 'deleted' = 'present';
+    const clicks: Array<{ x: number; y: number }> = [];
+    const deleteBtnScript = buildScriptFindMultiRowDeleteBtn('N0031.mp4');
+
+    const { wc } = createMockWebContents({
+      executeJavaScript: async (script) => {
+        if (script === deleteBtnScript) {
+          return phase === 'present' ? { left: 920, top: 146, width: 44, height: 20 } : null;
+        }
+        if (script === SCRIPT_FIND_CONFIRM_DELETE_BTN) {
+          return phase === 'confirm' ? { left: 660, top: 400, width: 110, height: 34 } : null;
+        }
+        if (script.includes('querySelectorAll("tbody tr")') && script.includes('N0031.mp4')) {
+          return phase !== 'deleted';
+        }
+        return null;
+      },
+      sendCommand: async (method, params) => {
+        if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+          const x = Number(params.x);
+          const y = Number(params.y);
+          clicks.push({ x, y });
+          if (phase === 'present' && x === 942 && y === 156) {
+            phase = 'confirm';
+          } else if (phase === 'confirm' && x === 715 && y === 417) {
+            phase = 'deleted';
+          }
+        }
+        return {};
+      }
+    });
+
+    const io = createWebContentsLiveVideoPageIo(wc, mockTabManager, 't-remove-row', {
+      listReturnWaitMs: 3_000,
+      modalWaitMs: 3_000,
+      modalCloseWaitMs: 3_000
+    });
+    const res = await io.removeFailedMultiRows(['N0031.mp4']);
+    expect(res).toEqual({ removed: ['N0031.mp4'], remaining: [] });
+    expect(clicks).toEqual([
+      { x: 942, y: 156 },
+      { x: 715, y: 417 }
+    ]);
+  });
 });
 
 describe('Step 5 ordering (Excel mode: fillCaption before selectProductsInModal)', () => {
@@ -3327,5 +3910,247 @@ describe('Step 5 ordering (Excel mode: fillCaption before selectProductsInModal)
       'terms',
       'publish:single:1'
     ]);
+  });
+});
+
+describe('failed video history adapter integration', () => {
+  it('calls history.recordFailed with code, fileName, reason, and sheet on save/publish errors and ignores thrown errors', async () => {
+    const recordFailed = vi.fn(() => {
+      throw new Error('disk full');
+    });
+    const recordPublished = vi.fn();
+
+    const io = createMockIo({
+      saveDetailAndReturnToList: vi.fn(async () => ({
+        ok: false,
+        reason: 'Không tìm thấy nút Lưu chi tiết'
+      })),
+      clickPublishAndWait: vi.fn(async () => ({
+        ok: false,
+        reason: 'Timeout xác nhận Đăng'
+      }))
+    });
+
+    // Case 1: saveDetailAndReturnToList fails on N0001, succeeds on N0002, publish fails on N0002
+    let saveCalls = 0;
+    io.saveDetailAndReturnToList = vi.fn(async () => {
+      saveCalls += 1;
+      return saveCalls === 1
+        ? { ok: false, reason: 'Không tìm thấy nút Lưu chi tiết' }
+        : { ok: true };
+    });
+
+    const res = await executeLiveVideoUploadMultiShop({
+      input: {
+        profileId: 12,
+        targets: [
+          {
+            profileId: 12,
+            profileName: 'Acc 12',
+            discoveredShopId: 1,
+            rowKey: 'rk-fail',
+            shopId: 1201,
+            label: 'Shop Fail',
+            sheet: 'SheetF'
+          }
+        ],
+        videoDirectory: 'C:\\videos',
+        useFirstProductNameAsTitle: false,
+        autoChainBatches: false
+      },
+      files: makeFileEntries(2),
+      history: {
+        getUploadedCodes: () => new Set<string>(),
+        recordPublished,
+        recordFailed
+      },
+      openShop: async () => ({ ok: true, tabId: 'tab-f', sameTab: false, message: 'ok' }),
+      createPageIo: () => ({ io }),
+      closeOrReturnShop: async () => undefined,
+      timings: { batchPauseMs: 0 }
+    });
+
+    expect(res.totalFailed).toBe(2);
+    expect(res.totalPublished).toBe(0);
+    expect(recordPublished).not.toHaveBeenCalled();
+    expect(recordFailed).toHaveBeenCalledTimes(2);
+    expect(recordFailed).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        profileId: 12,
+        rowKey: 'rk-fail',
+        shopId: 1201,
+        label: 'Shop Fail',
+        sheet: 'SheetF'
+      }),
+      [
+        {
+          code: 'N0001',
+          fileName: 'N0001.mp4',
+          reason: 'Không tìm thấy nút Lưu chi tiết',
+          sheet: 'SheetF'
+        }
+      ]
+    );
+    expect(recordFailed).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        profileId: 12,
+        rowKey: 'rk-fail',
+        shopId: 1201,
+        label: 'Shop Fail',
+        sheet: 'SheetF'
+      }),
+      [
+        {
+          code: 'N0002',
+          fileName: 'N0002.mp4',
+          reason: 'Timeout xác nhận Đăng',
+          sheet: 'SheetF'
+        }
+      ]
+    );
+  });
+});
+
+describe('dropzone timeout retry and tab activation behavior', () => {
+  it('retries reload once on timedOutOnUploadRoute and succeeds if retry finds dropzone', async () => {
+    let navCalls = 0;
+    let dzCalls = 0;
+    const io = createMockIo({
+      navigateToUploadPage: vi.fn(async () => {
+        navCalls += 1;
+      }),
+      waitForDropzone: vi.fn(async () => {
+        dzCalls += 1;
+        return dzCalls === 1
+          ? {
+              found: false,
+              redirectedUrl: 'https://banhang.shopee.vn/creator-center/video-upload/upload',
+              timedOutOnUploadRoute: true,
+              reason: 'Quá 30s chờ khung Chọn Video tải xong (readyState=interactive)'
+            }
+          : { found: true };
+      })
+    });
+
+    const res = await executeLiveVideoUploadMultiShop({
+      input: {
+        profileId: 21,
+        targets: [
+          {
+            profileId: 21,
+            profileName: 'Acc 21',
+            discoveredShopId: 1,
+            rowKey: 'rk-dz-ok',
+            shopId: 2101,
+            label: 'Shop DZ Retry OK'
+          }
+        ],
+        videoDirectory: 'C:\\videos',
+        useFirstProductNameAsTitle: false,
+        autoChainBatches: false
+      },
+      files: makeFileEntries(1),
+      openShop: async () => ({ ok: true, tabId: 'tab-dz-ok', sameTab: false, message: 'ok' }),
+      createPageIo: () => ({ io }),
+      closeOrReturnShop: async () => undefined,
+      timings: { batchPauseMs: 0 }
+    });
+
+    expect(navCalls).toBe(2);
+    expect(dzCalls).toBe(2);
+    expect(res.restrictedShops).toBe(0);
+    expect(res.totalPublished).toBe(1);
+    expect(res.shops[0].status).toBe('done');
+  });
+
+  it('marks shop failed (not restricted) when timedOutOnUploadRoute persists after reload retry', async () => {
+    let navCalls = 0;
+    let dzCalls = 0;
+    const io = createMockIo({
+      navigateToUploadPage: vi.fn(async () => {
+        navCalls += 1;
+      }),
+      waitForDropzone: vi.fn(async () => {
+        dzCalls += 1;
+        return {
+          found: false,
+          redirectedUrl: 'https://banhang.shopee.vn/creator-center/video-upload/upload',
+          timedOutOnUploadRoute: true,
+          reason: 'Quá 30s chờ khung Chọn Video tải xong (readyState=complete)'
+        };
+      })
+    });
+
+    const res = await executeLiveVideoUploadMultiShop({
+      input: {
+        profileId: 22,
+        targets: [
+          {
+            profileId: 22,
+            profileName: 'Acc 22',
+            discoveredShopId: 1,
+            rowKey: 'rk-dz-fail',
+            shopId: 2201,
+            label: 'Shop DZ Retry Fail'
+          }
+        ],
+        videoDirectory: 'C:\\videos',
+        useFirstProductNameAsTitle: false,
+        autoChainBatches: false
+      },
+      files: makeFileEntries(2),
+      openShop: async () => ({ ok: true, tabId: 'tab-dz-fail', sameTab: false, message: 'ok' }),
+      createPageIo: () => ({ io }),
+      closeOrReturnShop: async () => undefined,
+      timings: { batchPauseMs: 0 }
+    });
+
+    expect(navCalls).toBe(2);
+    expect(dzCalls).toBe(2);
+    expect(res.restrictedShops).toBe(0);
+    expect(res.totalFailed).toBe(2);
+    expect(res.shops[0].status).toBe('failed');
+  });
+
+  it('activates tab before selectVideoFiles when background is false/omitted and skips when background is true', async () => {
+    const activateCallsFg: Array<[string, unknown]> = [];
+    const mockTabManagerFg = {
+      waitForTabFinishLoad: vi.fn(async () => undefined),
+      activateTab: vi.fn((id: string, opts?: unknown) => {
+        activateCallsFg.push([id, opts]);
+      })
+    } as never;
+    const { wc: wcFg } = createMockWebContents({
+      executeJavaScript: async () => ({ found: false }),
+      sendCommand: async () => ({})
+    });
+    const ioFg = createWebContentsLiveVideoPageIo(wcFg, mockTabManagerFg, 'tab-fg', {
+      fileChooserWaitMs: 50
+    });
+    await ioFg.selectVideoFiles(['C:\\videos\\N0001.mp4']).catch(() => undefined);
+    expect(activateCallsFg).toEqual([['tab-fg', { force: true }]]);
+
+    const activateCallsBg: Array<[string, unknown]> = [];
+    const mockTabManagerBg = {
+      waitForTabFinishLoad: vi.fn(async () => undefined),
+      activateTab: vi.fn((id: string, opts?: unknown) => {
+        activateCallsBg.push([id, opts]);
+      })
+    } as never;
+    const { wc: wcBg } = createMockWebContents({
+      executeJavaScript: async () => ({ found: false }),
+      sendCommand: async () => ({})
+    });
+    const ioBg = createWebContentsLiveVideoPageIo(
+      wcBg,
+      mockTabManagerBg,
+      'tab-bg',
+      { fileChooserWaitMs: 50 },
+      { background: true }
+    );
+    await ioBg.selectVideoFiles(['C:\\videos\\N0001.mp4']).catch(() => undefined);
+    expect(activateCallsBg).toEqual([]);
   });
 });

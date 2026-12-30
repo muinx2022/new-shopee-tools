@@ -37,6 +37,10 @@ export interface TabManagerCallbacks {
   onLog: (level: 'info' | 'warn' | 'error' | 'success', source: string, message: string) => void;
   onAttention: (tab: TabStateDto, attention: Exclude<TabAttention, null>) => void;
   onSubaccountSettled?: (tab: TabStateDto) => void;
+  shouldStealFocusOnAttention?: (
+    tab: TabStateDto,
+    attention: Exclude<TabAttention, null>
+  ) => boolean;
 }
 
 export class TabManager {
@@ -184,11 +188,11 @@ export class TabManager {
     this.syncActiveViewAttachment();
   }
 
-  private hasActiveHumanAttentionTab(): boolean {
-    return (
-      this.activeTabId !== null &&
-      Boolean(this.tabs.get(this.activeTabId)?.state.attentionRequired)
-    );
+  private hasBlockingHumanAttentionFor(profileId: number, lane: ProfileLane): boolean {
+    if (this.activeTabId === null) return false;
+    const active = this.tabs.get(this.activeTabId);
+    if (!active || !active.state.attentionRequired) return false;
+    return active.profile.id === profileId || active.state.lane === lane;
   }
 
   setOverlayVisible(visible: boolean): void {
@@ -267,6 +271,8 @@ export class TabManager {
       id: tabId,
       profileId: profile.id,
       profileName: profile.name,
+      loginType: profile.loginType,
+      subaccountUser: profile.subaccountUser ?? null,
       lane: profile.lane,
       partitionKey: profile.partitionKey,
       url,
@@ -292,7 +298,9 @@ export class TabManager {
     const shouldActivate = opts.activate !== false;
     if (
       !this.activeTabId ||
-      (shouldActivate && (!this.hasActiveHumanAttentionTab() || state.attentionRequired !== null))
+      (shouldActivate &&
+        (!this.hasBlockingHumanAttentionFor(profile.id, profile.lane) ||
+          state.attentionRequired !== null))
     ) {
       this.activeTabId = tabId;
     }
@@ -332,6 +340,8 @@ export class TabManager {
       id: tabId,
       profileId: profile.id,
       profileName: profile.name,
+      loginType: profile.loginType,
+      subaccountUser: profile.subaccountUser ?? null,
       lane: profile.lane,
       partitionKey: profile.partitionKey,
       url: resolvedUrl,
@@ -380,7 +390,7 @@ export class TabManager {
           if (
             openerTabId &&
             this.tabs.has(openerTabId) &&
-            (!this.hasActiveHumanAttentionTab() ||
+            (!this.hasBlockingHumanAttentionFor(profile.id, profile.lane) ||
               !this.activeTabId ||
               !this.tabs.has(this.activeTabId))
           ) {
@@ -405,7 +415,9 @@ export class TabManager {
     if (
       !this.activeTabId ||
       state.attentionRequired !== null ||
-      (!isBgDownload && openerIsActive && !this.hasActiveHumanAttentionTab())
+      (!isBgDownload &&
+        openerIsActive &&
+        !this.hasBlockingHumanAttentionFor(profile.id, profile.lane))
     ) {
       this.activeTabId = tabId;
     }
@@ -436,14 +448,18 @@ export class TabManager {
         attention === 'login' && alertMode === 'settled' && !wc.isLoading() && attention !== prevAttention;
 
       if (shouldNotifyVerify || shouldNotifyLogin) {
+        const stealFocus =
+          this.callbacks.shouldStealFocusOnAttention?.({ ...managed.state }, attention) ?? true;
         this.callbacks.onLog(
           'warn',
           'human-gate',
           attention === 'verify'
-            ? `[${managed.profile.name}] Phát hiện trang xác minh (/verify) — chuyển tab để người dùng xử lý trực tiếp.`
-            : `[${managed.profile.name}] Phát hiện trang đăng nhập — chuyển tab để người dùng đăng nhập.`
+            ? `[${managed.profile.name}] Phát hiện trang xác minh (/verify)${stealFocus ? ' — chuyển tab để người dùng xử lý trực tiếp.' : ' — giữ tab nền để không chiếm focus.'}`
+            : `[${managed.profile.name}] Phát hiện trang đăng nhập${stealFocus ? ' — chuyển tab để người dùng đăng nhập.' : ' — giữ tab nền để không chiếm focus.'}`
         );
-        this.activateTab(managed.state.id, { force: true });
+        if (stealFocus) {
+          this.activateTab(managed.state.id, { force: true });
+        }
         this.callbacks.onAttention({ ...managed.state }, attention);
       }
 
@@ -672,7 +688,7 @@ export class TabManager {
     if (
       !opts?.force &&
       this.activeTabId !== tabId &&
-      this.hasActiveHumanAttentionTab() &&
+      this.hasBlockingHumanAttentionFor(target.profile.id, target.state.lane) &&
       target.state.attentionRequired === null
     ) {
       return;
@@ -685,11 +701,11 @@ export class TabManager {
     }
   }
 
-  setTabAttention(tabId: string, attention: TabAttention): void {
+  setTabAttention(tabId: string, attention: TabAttention, opts?: { activate?: boolean }): void {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     tab.state.attentionRequired = attention;
-    if (attention !== null) {
+    if (attention !== null && opts?.activate !== false) {
       this.activeTabId = tabId;
       this.syncActiveViewAttachment();
     }
@@ -822,6 +838,8 @@ export class TabManager {
           partitionKey: tab.state.partitionKey
         };
         tab.state.profileName = profile.name;
+        tab.state.loginType = profile.loginType;
+        tab.state.subaccountUser = profile.subaccountUser ?? null;
         changed = true;
       }
     }

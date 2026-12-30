@@ -5,6 +5,7 @@ import type {
   TabStateDto
 } from '@new-shopee-tools/shared-contracts';
 import { formatActiveFlowSummary, hasActiveFlows } from './flow-status-utils';
+import { formatTabProfileBadge } from './tab-badge-utils';
 import {
   applyUiThemeToDocument,
   DEFAULT_UI_THEME,
@@ -189,7 +190,7 @@ export function BrowserWindowApp(): React.ReactElement {
             }
             title={`${tab.profileName} [${TAB_LANE_BADGE[tab.lane]}] — ${tab.url}`}
           >
-            <span className="badge badge-lane">{tab.profileName.slice(0, 8)}</span>
+            <span className="badge badge-lane tab-profile-badge">{formatTabProfileBadge(tab)}</span>
             <span className="badge badge-lane" title={`Mục: ${tab.lane}`}>
               {TAB_LANE_BADGE[tab.lane]}
             </span>

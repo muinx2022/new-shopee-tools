@@ -8,7 +8,8 @@ import {
   resolveWindowKindFromSearch,
   sanitizeViewportBounds,
   shouldAutoRevealBrowserOnAttention,
-  shouldInterceptBrowserWindowClose
+  shouldInterceptBrowserWindowClose,
+  shouldStealBrowserFocusOnAttention
 } from '../src/main/window-routing';
 import {
   formatActiveFlowSummary,
@@ -525,5 +526,68 @@ describe('flow-status-utils', () => {
       };
       expect(resolveProfileScopedXemProgress(otherProfileHuman, 20)).toBe(IDLE_FLOW_PROGRESS);
     });
+  });
+});
+
+describe('shouldStealBrowserFocusOnAttention', () => {
+  it('blocks marketing focus steal when foreground Product Man automation is busy', () => {
+    expect(
+      shouldStealBrowserFocusOnAttention({
+        attention: 'verify',
+        profileAction: null,
+        lane: 'marketing',
+        isHarvestLaneBusy: false,
+        profileId: 12,
+        foregroundAutomationBusy: true
+      })
+    ).toBe(false);
+    expect(
+      shouldStealBrowserFocusOnAttention({
+        attention: 'login',
+        profileAction: null,
+        lane: 'orders',
+        isHarvestLaneBusy: false,
+        profileId: 15,
+        foregroundAutomationBusy: true,
+        foregroundAutomationModuleLane: 'xem'
+      })
+    ).toBe(false);
+  });
+
+  it('allows focus steal for the active foreground lane or when foreground automation is idle', () => {
+    expect(
+      shouldStealBrowserFocusOnAttention({
+        attention: 'verify',
+        profileAction: null,
+        lane: 'xem',
+        isHarvestLaneBusy: false,
+        profileId: 10,
+        foregroundAutomationBusy: true
+      })
+    ).toBe(true);
+    expect(
+      shouldStealBrowserFocusOnAttention({
+        attention: 'verify',
+        profileAction: null,
+        lane: 'marketing',
+        isHarvestLaneBusy: false,
+        profileId: 12,
+        foregroundAutomationBusy: false
+      })
+    ).toBe(true);
+  });
+
+  it('still respects shouldAutoRevealBrowserOnAttention false rules', () => {
+    expect(
+      shouldStealBrowserFocusOnAttention({
+        attention: 'login',
+        isLoginAttentionSuppressed: true,
+        profileAction: null,
+        lane: 'xem',
+        isHarvestLaneBusy: false,
+        profileId: 10,
+        foregroundAutomationBusy: false
+      })
+    ).toBe(false);
   });
 });

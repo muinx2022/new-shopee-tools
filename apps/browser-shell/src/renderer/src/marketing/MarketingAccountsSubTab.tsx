@@ -8,6 +8,7 @@ import {
   parseStrictInt,
   sortProgramsByPriority,
   type FlowLogEntry,
+  type MktConfigDto,
   type MktFormattedCell,
   type MktGlobalSettingsDto,
   type MktProfileSummaryDto,
@@ -35,13 +36,26 @@ interface MarketingAccountsSubTabProps {
   onSyncHub: () => Promise<void>;
   onSaveSettings: (next: MktGlobalSettingsDto) => Promise<void>;
   onChangeFlashCheDo: (profileId: number, flashCheDo: number) => Promise<void>;
-  onStartRun: (profileIds: number[], programs: MktProgramKind[]) => Promise<void>;
+  onToggleProgram: (profileId: number, kind: MktProgramKind, checked: boolean) => Promise<void>;
+  onStartRun: (
+    profileIds: number[],
+    programs: MktProgramKind[],
+    programsByProfile?: Record<number, MktProgramKind[]>
+  ) => Promise<void>;
   onStopRun: () => Promise<void>;
   onOpenSubaccount: (profileId: number) => void;
   onClearLogs: () => void;
 }
 
 type LogFilter = 'all' | 'info' | 'success' | 'warn' | 'error';
+
+export function getProfileSelectedPrograms(cfg: MktConfigDto): MktProgramKind[] {
+  const list: MktProgramKind[] = [];
+  if (cfg.chonFlash) list.push('flash');
+  if (cfg.chonKm) list.push('km');
+  if (cfg.chonCombo) list.push('combo');
+  return sortProgramsByPriority(list);
+}
 
 function renderProgramCell(formatted: MktFormattedCell): React.ReactElement {
   return (
@@ -90,6 +104,7 @@ export function MarketingAccountsSubTab({
   onSyncHub,
   onSaveSettings,
   onChangeFlashCheDo,
+  onToggleProgram,
   onStartRun,
   onStopRun,
   onOpenSubaccount,
@@ -105,6 +120,7 @@ export function MarketingAccountsSubTab({
   const [syncingHub, setSyncingHub] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [changingFlashMode, setChangingFlashMode] = useState(false);
+  const [savingProgramKey, setSavingProgramKey] = useState<MktProgramKind | null>(null);
 
   useEffect(() => {
     if (runStatus.running) {
@@ -113,10 +129,6 @@ export function MarketingAccountsSubTab({
       setStopping(false);
     }
   }, [runStatus.running]);
-
-  const [selectedPrograms, setSelectedPrograms] = useState<Set<MktProgramKind>>(
-    () => new Set<MktProgramKind>(MKT_PRIORITY_ORDER)
-  );
 
   const [logOpen, setLogOpen] = useState(true);
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
@@ -127,7 +139,12 @@ export function MarketingAccountsSubTab({
     setRestMinDraft(String(globalSettings.restMinSeconds));
     setRestMaxDraft(String(globalSettings.restMaxSeconds));
     setAutoSchedDraft(globalSettings.autoScheduleEnabled);
-  }, [globalSettings]);
+  }, [
+    globalSettings.parallelCount,
+    globalSettings.restMinSeconds,
+    globalSettings.restMaxSeconds,
+    globalSettings.autoScheduleEnabled
+  ]);
 
   const filteredLogs = useMemo(() => {
     if (logFilter === 'all') return logs;
@@ -145,22 +162,45 @@ export function MarketingAccountsSubTab({
     [profiles, selectedProfileId]
   );
 
-  const orderedSelectedPrograms = useMemo(
-    () => sortProgramsByPriority(Array.from(selectedPrograms)),
-    [selectedPrograms]
-  );
-  const checkedIdsList = useMemo(
-    () => profiles.filter((p) => checkedProfileIds.has(p.profileId)).map((p) => p.profileId),
+  const checkedProfiles = useMemo(
+    () => profiles.filter((p) => checkedProfileIds.has(p.profileId)),
     [profiles, checkedProfileIds]
   );
+  const checkedIdsList = useMemo(
+    () => checkedProfiles.map((p) => p.profileId),
+    [checkedProfiles]
+  );
+  const programsByProfile = useMemo(() => {
+    const map: Record<number, MktProgramKind[]> = {};
+    for (const p of checkedProfiles) {
+      map[p.profileId] = getProfileSelectedPrograms(p.config);
+    }
+    return map;
+  }, [checkedProfiles]);
+  const unionSelectedPrograms = useMemo(
+    () => sortProgramsByPriority(checkedProfiles.flatMap((p) => programsByProfile[p.profileId])),
+    [checkedProfiles, programsByProfile]
+  );
+  const readyCheckedCount = useMemo(
+    () => checkedProfiles.filter((p) => programsByProfile[p.profileId].length > 0).length,
+    [checkedProfiles, programsByProfile]
+  );
 
-  const toggleProgram = (kind: MktProgramKind) => {
-    setSelectedPrograms((prev) => {
-      const next = new Set(prev);
-      if (next.has(kind)) next.delete(kind);
-      else next.add(kind);
-      return next;
-    });
+  const handleToggleProgram = async (kind: MktProgramKind, checked: boolean) => {
+    if (!activeProfile || savingProgramKey !== null) return;
+    setSavingProgramKey(kind);
+    try {
+      await onToggleProgram(activeProfile.profileId, kind, checked);
+    } finally {
+      setSavingProgramKey(null);
+    }
+  };
+
+  const isProgramChecked = (kind: MktProgramKind): boolean => {
+    if (!activeProfile) return false;
+    if (kind === 'flash') return Boolean(activeProfile.config.chonFlash);
+    if (kind === 'km') return Boolean(activeProfile.config.chonKm);
+    return Boolean(activeProfile.config.chonCombo);
   };
 
   const handleSaveGlobalSettings = async (e: React.FormEvent) => {
@@ -187,7 +227,8 @@ export function MarketingAccountsSubTab({
         parallelCount: parallel,
         restMinSeconds: minSec,
         restMaxSeconds: maxSec,
-        autoScheduleEnabled: autoSchedDraft
+        autoScheduleEnabled: autoSchedDraft,
+        autoScheduleProfileIds: checkedIdsList
       });
     } finally {
       setSavingSettings(false);
@@ -204,10 +245,10 @@ export function MarketingAccountsSubTab({
   };
 
   const handleStartRun = async () => {
-    if (checkedIdsList.length === 0 || orderedSelectedPrograms.length === 0) return;
+    if (checkedIdsList.length === 0 || unionSelectedPrograms.length === 0) return;
     setStarting(true);
     try {
-      await onStartRun(checkedIdsList, orderedSelectedPrograms);
+      await onStartRun(checkedIdsList, unionSelectedPrograms, programsByProfile);
     } finally {
       setStarting(false);
     }
@@ -233,6 +274,7 @@ export function MarketingAccountsSubTab({
   };
 
   const flashModeDisabled = !sidecarConnected || !activeProfile || changingFlashMode;
+  const programCheckDisabled = !sidecarConnected || !activeProfile || savingProgramKey !== null;
   const flashModeName = `mkt-main-flashCheDo-${activeProfile?.profileId ?? 'none'}`;
 
   const showProgressBanner =
@@ -267,7 +309,7 @@ export function MarketingAccountsSubTab({
           <span className="muted">{profiles.length} tài khoản</span>
         </div>
         <div className="muted" style={{ fontSize: 11 }}>
-          Tick chọn tài khoản ở <strong>cột trái</strong> để chạy hàng loạt — phiên trình duyệt Marketing chạy độc lập.
+          Tick chọn tài khoản ở <strong>cột trái</strong> để chạy hàng loạt. Lịch tự động chỉ chạy khi bật &ldquo;Tự động theo lịch&rdquo; và tài khoản đang được tick ở cột trái.
         </div>
 
         <form className="mkt-settings-bar" onSubmit={(e) => void handleSaveGlobalSettings(e)}>
@@ -309,7 +351,18 @@ export function MarketingAccountsSubTab({
             <input
               type="checkbox"
               checked={autoSchedDraft}
-              onChange={(e) => setAutoSchedDraft(e.target.checked)}
+              disabled={!sidecarConnected || savingSettings}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setAutoSchedDraft(checked);
+                if (!sidecarConnected || savingSettings) return;
+                setSavingSettings(true);
+                void onSaveSettings({
+                  ...globalSettings,
+                  autoScheduleEnabled: checked,
+                  autoScheduleProfileIds: checkedIdsList
+                }).finally(() => setSavingSettings(false));
+              }}
             />
             <span>Tự động theo lịch</span>
           </label>
@@ -322,12 +375,28 @@ export function MarketingAccountsSubTab({
           </button>
         </form>
         {settingsErr && <div className="mkt-inline-error">{settingsErr}</div>}
+        {globalSettings.autoScheduleEnabled && checkedIdsList.length === 0 && (
+          <div className="mkt-notice mkt-notice-warn" role="alert" style={{ marginTop: 6 }}>
+            <span>
+              ⚠ &ldquo;Tự động theo lịch&rdquo; đang bật nhưng chưa tick tài khoản nào ở cột trái — lịch tự động sẽ không chạy.
+            </span>
+          </div>
+        )}
       </section>
 
       {/* Run Controls & Live Progress Banner */}
       <section className="card">
         <div className="mkt-run-header">
-          <span className="card-title">Điều phối chạy Marketing</span>
+          <div className="row-wrap" style={{ alignItems: 'center', gap: 6 }}>
+            <span className="card-title">Điều phối chạy Marketing</span>
+            {activeProfile ? (
+              <span className="badge badge-lane">{activeProfile.name}</span>
+            ) : (
+              <span className="muted" style={{ fontSize: 11 }}>
+                Chọn 1 tài khoản ở cột trái để cấu hình
+              </span>
+            )}
+          </div>
           <span className="mkt-priority-hint">
             Ưu tiên: <strong>Flash Sale → KM của Shop → Combo KM</strong>
           </span>
@@ -341,8 +410,9 @@ export function MarketingAccountsSubTab({
                   <label className="checkbox-row">
                     <input
                       type="checkbox"
-                      checked={selectedPrograms.has(kind)}
-                      onChange={() => toggleProgram(kind)}
+                      checked={isProgramChecked(kind)}
+                      disabled={programCheckDisabled}
+                      onChange={(e) => void handleToggleProgram(kind, e.target.checked)}
                     />
                     <span>Flash Sale:</span>
                   </label>
@@ -388,8 +458,9 @@ export function MarketingAccountsSubTab({
                 <label key={kind} className="checkbox-row">
                   <input
                     type="checkbox"
-                    checked={selectedPrograms.has(kind)}
-                    onChange={() => toggleProgram(kind)}
+                    checked={isProgramChecked(kind)}
+                    disabled={programCheckDisabled}
+                    onChange={(e) => void handleToggleProgram(kind, e.target.checked)}
                   />
                   <span>{MKT_PROGRAM_LABELS[kind]}</span>
                 </label>
@@ -397,7 +468,14 @@ export function MarketingAccountsSubTab({
             )}
           </div>
           <div className="row" style={{ alignItems: 'center' }}>
-            <span className="shop-sub">Đã tick {checkedIdsList.length}/{profiles.length} acc ở cột trái</span>
+            <span className="shop-sub">
+              Đã tick {checkedIdsList.length}/{profiles.length} acc ở cột trái
+              {checkedIdsList.length > 0 && readyCheckedCount < checkedIdsList.length && (
+                <span style={{ marginLeft: 6, color: 'var(--warn, #d97706)' }}>
+                  ({readyCheckedCount}/{checkedIdsList.length} acc đã chọn chương trình)
+                </span>
+              )}
+            </span>
             <button
               type="button"
               className="btn btn-xs btn-shopee"
@@ -406,7 +484,7 @@ export function MarketingAccountsSubTab({
                 runStatus.running ||
                 starting ||
                 checkedIdsList.length === 0 ||
-                orderedSelectedPrograms.length === 0
+                unionSelectedPrograms.length === 0
               }
               onClick={() => void handleStartRun()}
             >

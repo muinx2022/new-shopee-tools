@@ -57,6 +57,20 @@ export function sortProgramsByPriority(programs: readonly MktProgramKind[]): Mkt
   return valid.sort((a, b) => PROGRAM_PRIORITY_ORDER[a] - PROGRAM_PRIORITY_ORDER[b]);
 }
 
+export function resolveProgramsForProfile(
+  input: MktRunInput,
+  profileId: number
+): MktProgramKind[] {
+  if (input.diagnosticMode) return [input.diagnosticMode];
+  if (
+    input.programsByProfile &&
+    Object.prototype.hasOwnProperty.call(input.programsByProfile, profileId)
+  ) {
+    return sortProgramsByPriority(input.programsByProfile[profileId] ?? []);
+  }
+  return sortProgramsByPriority(input.programs);
+}
+
 export function createIdleMktRunStatus(): MktRunStatusDto {
   return {
     running: false,
@@ -250,6 +264,7 @@ export interface MarketingFlowDeps {
   dbgDetach?: (tabId: string) => Promise<void>;
   getCookie?: (profileId: number, name: string) => Promise<string | null>;
   markTabAttention?: (tabId: string, reason: 'verify' | 'login') => void;
+  onProfileNeedsHuman?: (profileId: number, reason: 'login' | 'verify') => void;
   isSubaccountBusyByProductMan?: (subaccountUser: string | null) => boolean;
   onStatusChange?: (status: MktRunStatusDto) => void;
   onLog?: (level: LogLevel, source: string, message: string) => void;
@@ -377,7 +392,11 @@ export async function runMarketingFlow(
   };
   emitStatus({});
 
-  if (orderedPrograms.length === 0) {
+  const hasAnyProgramToRun =
+    Boolean(input.diagnosticMode) ||
+    orderedPrograms.length > 0 ||
+    input.profileIds.some((pid) => resolveProgramsForProfile(input, pid).length > 0);
+  if (!hasAnyProgramToRun) {
     const msg = 'Chưa chọn chương trình nào (Flash Sale / KM / Combo).';
     log('warn', msg);
     emitStatus({ running: false, ok: false, phaseText: msg, summaryText: msg, message: msg });
@@ -424,6 +443,12 @@ export async function runMarketingFlow(
     const isProfileOrRunAborted = () => profileSignal.aborted || signal.aborted;
     let profileCaptcha = false;
     let profileAborted = false;
+    let reportedNeedsHuman = false;
+    const notifyNeedsHuman = (reason: 'login' | 'verify') => {
+      if (reportedNeedsHuman) return;
+      reportedNeedsHuman = true;
+      deps.onProfileNeedsHuman?.(profile.profileId, reason);
+    };
 
     const workerCtx = supportsAls
       ? vendor.core.createDefaultMarketingCtx!()
@@ -455,6 +480,7 @@ export async function runMarketingFlow(
           profileCaptcha = true;
           anyProfileCaptcha = true;
           status = { ...status, captcha: true };
+          notifyNeedsHuman('verify');
           log('error', `[${profile.name}] Phát hiện xác minh/captcha (/verify): ${obj.message ?? ''}`);
           if (activeRealTabId) {
             deps.markTabAttention?.(activeRealTabId, 'verify');
@@ -522,6 +548,7 @@ export async function runMarketingFlow(
                 profileCaptcha = true;
                 anyProfileCaptcha = true;
                 status = { ...status, captcha: true };
+                notifyNeedsHuman('verify');
               }
             }
           }
@@ -597,20 +624,34 @@ export async function runMarketingFlow(
         return;
       }
 
+      const profilePrograms = resolveProgramsForProfile(input, profile.profileId);
+      if (profilePrograms.length === 0) {
+        const msg = `[${profile.name}] Bỏ qua: chưa tick chương trình nào (Flash Sale / KM / Combo).`;
+        log('warn', msg);
+        emitStatus({ phaseText: msg });
+        return;
+      }
+
       log('info', `[${profile.name}] Mở danh sách shop (/portal/shop)...`);
       const picker = await deps.ensurePickerAndReadShops(profile, profileSignal);
       if (isProfileOrRunAborted()) {
         profileAborted = true;
         if (signal.aborted) globalAborted = true;
-        if (deps.getProfileAbortReason?.(profile.profileId) === 'verify') {
-          profileCaptcha = true;
-          anyProfileCaptcha = true;
-          emitStatus({ captcha: true });
+        const abortReason = deps.getProfileAbortReason?.(profile.profileId);
+        if (abortReason === 'login' || abortReason === 'verify') {
+          notifyNeedsHuman(abortReason);
+          if (abortReason === 'verify') {
+            profileCaptcha = true;
+            anyProfileCaptcha = true;
+            emitStatus({ captcha: true });
+          }
         }
         return;
       }
       if (!picker.ok) {
         if (picker.needsHuman) {
+          const abortReason = deps.getProfileAbortReason?.(profile.profileId);
+          notifyNeedsHuman(abortReason ?? 'login');
           profileCaptcha = true;
           anyProfileCaptcha = true;
           emitStatus({ captcha: true });
@@ -619,7 +660,7 @@ export async function runMarketingFlow(
         return;
       }
 
-      for (const program of orderedPrograms) {
+      for (const program of profilePrograms) {
         if (isProfileOrRunAborted()) {
           profileAborted = true;
           if (signal.aborted) globalAborted = true;
@@ -747,6 +788,10 @@ export async function runMarketingFlow(
           if (isProfileOrRunAborted()) {
             profileAborted = true;
             if (signal.aborted) globalAborted = true;
+            const abortReason = deps.getProfileAbortReason?.(profile.profileId);
+            if (abortReason === 'login' || abortReason === 'verify') {
+              notifyNeedsHuman(abortReason);
+            }
             break;
           }
           if (!openRes.ok || !openRes.tabId) {
@@ -754,6 +799,7 @@ export async function runMarketingFlow(
             totalFailed++;
             const msg = openRes.message || 'Không mở được tab shop';
             if (openRes.needsHuman) {
+              notifyNeedsHuman('verify');
               programCaptcha = true;
               profileCaptcha = true;
               anyProfileCaptcha = true;
@@ -851,11 +897,15 @@ export async function runMarketingFlow(
           if (isProfileOrRunAborted() && !daTao && !shopCaptcha) {
             profileAborted = true;
             if (signal.aborted) globalAborted = true;
-            if (deps.getProfileAbortReason?.(profile.profileId) === 'verify') {
-              programCaptcha = true;
-              profileCaptcha = true;
-              anyProfileCaptcha = true;
-              emitStatus({ captcha: true });
+            const abortReason = deps.getProfileAbortReason?.(profile.profileId);
+            if (abortReason === 'login' || abortReason === 'verify') {
+              notifyNeedsHuman(abortReason);
+              if (abortReason === 'verify') {
+                programCaptcha = true;
+                profileCaptcha = true;
+                anyProfileCaptcha = true;
+                emitStatus({ captcha: true });
+              }
             }
             break;
           }
@@ -874,6 +924,7 @@ export async function runMarketingFlow(
           }
 
           if (shopCaptcha) {
+            notifyNeedsHuman('verify');
             programCaptcha = true;
             profileCaptcha = true;
             anyProfileCaptcha = true;

@@ -157,4 +157,152 @@ describe('live-video-history helpers & store', () => {
       codesByShopKey: {}
     });
   });
+
+  it('persists recordFailed with details and reloads getFailedSnapshot()', () => {
+    const file = makeTempHistoryFile();
+    const store = new LiveVideoUploadHistoryStore(file);
+    const shop = {
+      profileId: 5,
+      rowKey: 'rk-err',
+      shopId: 505,
+      label: 'Shop Lỗi',
+      profileName: 'Acc 5',
+      sheet: 'SheetErr'
+    };
+
+    expect(store.recordFailed(shop, [])).toBe(0);
+    expect(
+      store.recordFailed(
+        shop,
+        [
+          {
+            code: 'N0002',
+            fileName: 'N0002.mp4',
+            reason: 'Không lưu được chi tiết video'
+          },
+          {
+            code: 'n0001.MP4',
+            fileName: 'n0001.MP4',
+            sheet: 'SheetCustom',
+            reason: '   '
+          }
+        ],
+        '2026-12-30T10:00:00.000Z'
+      )
+    ).toBe(2);
+
+    const reloaded = new LiveVideoUploadHistoryStore(file);
+    expect(reloaded.getSnapshot()).toEqual({ totalShops: 0, totalVideos: 0, codesByShopKey: {} });
+    const snap = reloaded.getFailedSnapshot();
+    expect(snap.totalShops).toBe(1);
+    expect(snap.totalVideos).toBe(2);
+    expect(snap.shops[0]).toMatchObject({
+      shopKey: 'shop:505',
+      shopLabel: 'Shop Lỗi',
+      profileName: 'Acc 5',
+      failedCount: 2,
+      updatedAt: '2026-12-30T10:00:00.000Z'
+    });
+    expect(snap.shops[0].entries).toEqual([
+      {
+        shopKey: 'shop:505',
+        shopLabel: 'Shop Lỗi',
+        profileName: 'Acc 5',
+        code: 'n0001.MP4',
+        fileName: 'n0001.MP4',
+        sheet: 'SheetCustom',
+        reason: 'Lỗi không xác định',
+        failedAt: '2026-12-30T10:00:00.000Z'
+      },
+      {
+        shopKey: 'shop:505',
+        shopLabel: 'Shop Lỗi',
+        profileName: 'Acc 5',
+        code: 'N0002',
+        fileName: 'N0002.mp4',
+        sheet: 'SheetErr',
+        reason: 'Không lưu được chi tiết video',
+        failedAt: '2026-12-30T10:00:00.000Z'
+      }
+    ]);
+  });
+
+  it('automatically removes failed entries (including row: fallback) when recordPublished succeeds', () => {
+    const file = makeTempHistoryFile();
+    const store = new LiveVideoUploadHistoryStore(file);
+
+    store.recordFailed(
+      { profileId: 7, rowKey: 'rk-cross', shopId: null, label: 'Shop Cross', profileName: 'Acc 7' },
+      [
+        { code: 'N0001', fileName: 'N0001.mp4', reason: 'Lỗi cũ' },
+        { code: 'N0002', fileName: 'N0002.mp4', reason: 'Vẫn lỗi' }
+      ],
+      '2026-12-30T08:00:00.000Z'
+    );
+    store.recordFailed(
+      { profileId: 7, rowKey: 'rk-cross', shopId: 707, label: 'Shop Cross', profileName: 'Acc 7' },
+      [{ code: 'N0001', fileName: 'N0001.mp4', reason: 'Lỗi ở shop key' }],
+      '2026-12-30T08:30:00.000Z'
+    );
+
+    // Publish N0001 -> must remove N0001 from both shop:707 and row:7:rk-cross
+    store.recordPublished(
+      { profileId: 7, rowKey: 'rk-cross', shopId: 707, label: 'Shop Cross', profileName: 'Acc 7' },
+      [{ code: 'n0001.mp4', fileName: 'N0001.mp4' }],
+      '2026-12-30T09:00:00.000Z'
+    );
+    expect(store.getFailedSnapshot().totalVideos).toBe(1);
+    expect(store.getFailedSnapshot().shops.map((s) => s.shopKey)).toEqual(['row:7:rk-cross']);
+    expect(store.getFailedSnapshot().shops[0].entries.map((e) => e.code)).toEqual(['N0002']);
+
+    // Publish N0002 -> must remove N0002 and delete empty row:7:rk-cross bucket
+    store.recordPublished(
+      { profileId: 7, rowKey: 'rk-cross', shopId: 707, label: 'Shop Cross', profileName: 'Acc 7' },
+      [{ code: 'N0002', fileName: 'N0002.mp4' }],
+      '2026-12-30T09:30:00.000Z'
+    );
+    expect(store.getFailedSnapshot()).toEqual({ totalShops: 0, totalVideos: 0, shops: [] });
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    expect(raw.shops['row:7:rk-cross']).toBeUndefined();
+  });
+
+  it('keeps failedVideos on clear() and keeps published videos on clearFailed()', () => {
+    const file = makeTempHistoryFile();
+    const store = new LiveVideoUploadHistoryStore(file);
+    const shopA = { profileId: 3, rowKey: 'rk-a', shopId: 301, label: 'Shop A' };
+    const shopB = { profileId: 3, rowKey: 'rk-b', shopId: 302, label: 'Shop B' };
+
+    store.recordPublished(shopA, [{ code: 'P1', fileName: 'P1.mp4' }]);
+    store.recordFailed(shopA, [{ code: 'F1', fileName: 'F1.mp4', reason: 'Lỗi A' }]);
+    store.recordPublished(shopB, [{ code: 'P2', fileName: 'P2.mp4' }]);
+    store.recordFailed(shopB, [{ code: 'F2', fileName: 'F2.mp4', reason: 'Lỗi B' }]);
+
+    // clear() targeted shopA must remove only P1, keeping F1 & shopB
+    const clearedA = store.clear({ targets: [shopA] });
+    expect(clearedA.removedShops).toBe(1);
+    expect(clearedA.removedVideos).toBe(1);
+    expect(clearedA.snapshot.codesByShopKey).toEqual({ 'shop:302': ['p2'] });
+    expect(store.getFailedSnapshot().totalVideos).toBe(2);
+
+    // clear({ all: true }) must remove P2 while keeping F1 and F2
+    const clearedAll = store.clear({ all: true });
+    expect(clearedAll.removedShops).toBe(1);
+    expect(clearedAll.removedVideos).toBe(1);
+    expect(store.getSnapshot()).toEqual({ totalShops: 0, totalVideos: 0, codesByShopKey: {} });
+    expect(store.getFailedSnapshot().totalVideos).toBe(2);
+
+    // Re-add published video on shopB, then clearFailed() must keep it
+    store.recordPublished(shopB, [{ code: 'P3', fileName: 'P3.mp4' }]);
+    const clearedFailA = store.clearFailed({ targets: [shopA] });
+    expect(clearedFailA.removedShops).toBe(1);
+    expect(clearedFailA.removedVideos).toBe(1);
+    expect(clearedFailA.snapshot.totalVideos).toBe(1);
+    expect(store.getSnapshot().codesByShopKey).toEqual({ 'shop:302': ['p3'] });
+
+    const clearedFailAll = store.clearFailed({ all: true });
+    expect(clearedFailAll.removedShops).toBe(1);
+    expect(clearedFailAll.removedVideos).toBe(1);
+    expect(clearedFailAll.snapshot).toEqual({ totalShops: 0, totalVideos: 0, shops: [] });
+    expect(store.getSnapshot().codesByShopKey).toEqual({ 'shop:302': ['p3'] });
+  });
 });

@@ -65,7 +65,8 @@ export const DEFAULT_MKT_GLOBAL_SETTINGS: MktGlobalSettingsDto = {
   parallelCount: 1,
   restMinSeconds: 5,
   restMaxSeconds: 15,
-  autoScheduleEnabled: false
+  autoScheduleEnabled: false,
+  autoScheduleProfileIds: []
 };
 
 export const IDLE_MKT_RUN_STATUS: MktRunStatusDto = {

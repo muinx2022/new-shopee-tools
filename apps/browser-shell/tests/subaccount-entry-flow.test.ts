@@ -1007,3 +1007,260 @@ describe('shop-picker-flow direct account guards', () => {
     }
   });
 });
+
+describe('seller auto-login integration', () => {
+  function makeSubaccountPickerDeps(opts: {
+    initialUrl: string;
+    autoLoginOutcome?: 'logged_in' | 'skipped_no_password' | 'needs_verify_code';
+    loginFormChecks?: () => boolean;
+    execResults?: (fnName: string) => unknown;
+  }) {
+    let curUrl = opts.initialUrl;
+    const wc = {
+      id: 99,
+      getURL: vi.fn(() => curUrl),
+      loadURL: vi.fn(async (nextUrl: string) => {
+        curUrl = nextUrl;
+      }),
+      isDestroyed: vi.fn(() => false),
+      isLoading: vi.fn(() => false),
+      debugger: {
+        isAttached: vi.fn(() => false),
+        attach: vi.fn(),
+        detach: vi.fn(),
+        on: vi.fn(),
+        sendCommand: vi.fn(async () => ({}))
+      },
+      once: vi.fn(),
+      executeJavaScript: vi.fn(async (script: string) => {
+        if (script.includes('pageProbeSellerLoginState')) {
+          const isLogin = opts.loginFormChecks ? opts.loginFormChecks() : curUrl.includes('/login');
+          return {
+            hasForm: isLogin,
+            userRect: isLogin ? { x: 10, y: 10, width: 100, height: 30 } : null,
+            passRect: isLogin ? { x: 10, y: 50, width: 100, height: 30 } : null,
+            submitRect: isLogin ? { x: 10, y: 90, width: 100, height: 30 } : null,
+            submitDisabled: false,
+            hasVerifyCodeInput: curUrl.includes('/verify/email'),
+            hasVerifyCodeText: false,
+            hasCaptchaWidget: false,
+            alertText: ''
+          };
+        }
+        if (script.includes('pageIsLoginForm')) {
+          return opts.loginFormChecks ? opts.loginFormChecks() : curUrl.includes('/login');
+        }
+        if (script.includes('pageLocateByText')) {
+          return { x: 50, y: 50 };
+        }
+        if (script.includes('pageShopRowCount')) {
+          return curUrl.includes('/portal/shop') ? 2 : 0;
+        }
+        return opts.execResults ? opts.execResults(script) : null;
+      })
+    };
+
+    const setTabAttention = vi.fn();
+    const watchTabForVerifyCode = vi.fn();
+    const onNeedsHumanAttention = vi.fn();
+    const autoLoginOnTab = vi.fn(async () => {
+      const outcome = opts.autoLoginOutcome ?? 'logged_in';
+      if (outcome === 'logged_in') {
+        curUrl = 'https://subaccount.shopee.com/account';
+        return { outcome: 'logged_in' as const, message: 'OK' };
+      }
+      if (outcome === 'needs_verify_code') {
+        curUrl = 'https://subaccount.shopee.com/verify/email';
+        return {
+          outcome: 'needs_verify_code' as const,
+          openedHotmail: true,
+          message: 'Đã tự đăng nhập — Shopee yêu cầu mã xác minh.'
+        };
+      }
+      return {
+        outcome: 'skipped_no_password' as const,
+        message: 'Không có mật khẩu Shopee trong app — bỏ qua tự động đăng nhập.'
+      };
+    });
+
+    const newWc = {
+      ...wc,
+      getURL: vi.fn(() => PORTAL_SHOP_URL),
+      executeJavaScript: vi.fn(async (script: string) => {
+        if (script.includes('pageShopRowCount')) return 2;
+        return null;
+      })
+    };
+
+    const deps = {
+      sidecar: {},
+      sessionManager: {},
+      tabManager: {
+        getWebContents: vi.fn((tid: string) => (tid === 'banhang-sso-tab' ? newWc : wc)),
+        getTab: vi.fn((tid: string) => ({ state: { id: tid, url: curUrl } })),
+        getTabIdsForProfile: vi.fn(() => new Set(['sub-tab'])),
+        waitForNewBanhangTab: vi.fn(async () => ({ tabId: 'banhang-sso-tab' })),
+        waitForTabFinishLoad: vi.fn(async () => undefined),
+        activateTab: vi.fn(),
+        setTabAttention,
+        closeTab: vi.fn(),
+        closeSubaccountAndLoginTabs: vi.fn()
+      },
+      autoLoginOnTab,
+      openHotmailForProfile: vi.fn(async () => true),
+      watchTabForVerifyCode,
+      onNeedsHumanAttention,
+      onLog: vi.fn(),
+      onShopsChanged: vi.fn()
+    } as unknown as ShopPickerFlowDeps;
+
+    return {
+      deps,
+      autoLoginOnTab,
+      setTabAttention,
+      watchTabForVerifyCode,
+      onNeedsHumanAttention,
+      setUrl: (u: string) => { curUrl = u; }
+    };
+  }
+
+  it('gotoSellerCentreFromSubaccount runs autoLoginOnTab and continues SSO to /portal/shop when logged_in', async () => {
+    const profile = makeProfile({ loginType: 'subaccount', password: 'secret' });
+    const { deps, autoLoginOnTab } = makeSubaccountPickerDeps({
+      initialUrl: 'https://subaccount.shopee.com/login',
+      autoLoginOutcome: 'logged_in'
+    });
+
+    const res = await gotoSellerCentreFromSubaccount(deps, profile, 'sub-tab');
+
+    expect(autoLoginOnTab).toHaveBeenCalledTimes(1);
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'banhang-sso-tab',
+      message: 'Đã vào /portal/shop thành công.'
+    });
+  });
+
+  it('gotoSellerCentreFromSubaccount does not loop autoLoginOnTab if login still persists', async () => {
+    const profile = makeProfile({ loginType: 'subaccount', password: 'secret' });
+    const { deps, autoLoginOnTab, setTabAttention, watchTabForVerifyCode } = makeSubaccountPickerDeps({
+      initialUrl: 'https://subaccount.shopee.com/login',
+      autoLoginOutcome: 'logged_in',
+      loginFormChecks: () => true
+    });
+
+    const res = await gotoSellerCentreFromSubaccount(deps, profile, 'sub-tab');
+
+    expect(autoLoginOnTab).toHaveBeenCalledTimes(1);
+    expect(res.ok).toBe(false);
+    expect(res.needsHuman).toBe(true);
+    expect(setTabAttention).toHaveBeenCalledWith('sub-tab', 'login');
+    expect(watchTabForVerifyCode).toHaveBeenCalledWith(profile, 'sub-tab');
+  });
+
+  it('gotoSellerCentreFromSubaccount stops with needsHuman on skipped_no_password and needs_verify_code', async () => {
+    const profileNoPass = makeProfile({ loginType: 'subaccount', password: '' });
+    const skipCase = makeSubaccountPickerDeps({
+      initialUrl: 'https://subaccount.shopee.com/login',
+      autoLoginOutcome: 'skipped_no_password'
+    });
+    const skipRes = await gotoSellerCentreFromSubaccount(skipCase.deps, profileNoPass, 'sub-tab');
+    expect(skipRes).toMatchObject({ ok: false, needsHuman: true, tabId: 'sub-tab' });
+    expect(skipCase.setTabAttention).toHaveBeenCalledWith('sub-tab', 'login');
+
+    const profileWithPass = makeProfile({ loginType: 'subaccount', password: 'secret' });
+    const verifyCase = makeSubaccountPickerDeps({
+      initialUrl: 'https://subaccount.shopee.com/login',
+      autoLoginOutcome: 'needs_verify_code'
+    });
+    const verifyRes = await gotoSellerCentreFromSubaccount(verifyCase.deps, profileWithPass, 'sub-tab');
+    expect(verifyRes).toMatchObject({ ok: false, needsHuman: true, tabId: 'sub-tab' });
+    expect(verifyCase.setTabAttention).toHaveBeenCalledWith('sub-tab', 'verify');
+    expect(verifyCase.onNeedsHumanAttention).toHaveBeenCalledWith('sub-tab', 'verify');
+  });
+
+  it('ensureShopListTab runs autoLoginDirect under withLoginAttentionSuppressed for direct profile with password', async () => {
+    const profile = makeProfile({ loginType: 'direct', password: 'secret' });
+    let curUrl = 'https://banhang.shopee.vn/account/signin';
+    const { io, events } = makeIo({
+      getTabUrl: vi.fn(() => curUrl),
+      autoLoginDirect: vi.fn(async () => {
+        events.push('autoLoginDirect');
+        curUrl = SELLER_HOME_URL;
+        return { outcome: 'logged_in' as const, message: 'OK' };
+      })
+    });
+
+    const okRes = await ensureShopListTab(profile, io);
+    expect(okRes).toEqual({
+      ok: true,
+      tabId: 'tab-new',
+      message: 'Đã tự đăng nhập và mở Kênh Người bán (banhang.shopee.vn).'
+    });
+    expect(events.indexOf('suppress:enter')).toBeLessThan(events.indexOf('autoLoginDirect'));
+    expect(events.indexOf('autoLoginDirect')).toBeLessThan(events.indexOf('suppress:exit'));
+
+    curUrl = 'https://banhang.shopee.vn/account/signin';
+    const verifyRes = await ensureShopListTab(
+      profile,
+      makeIo({
+        getTabUrl: vi.fn(() => curUrl),
+        autoLoginDirect: vi.fn(async () => ({
+          outcome: 'needs_verify_code' as const,
+          openedHotmail: true,
+          message: 'Cần nhập mã xác minh.'
+        }))
+      }).io
+    );
+    expect(verifyRes).toMatchObject({
+      ok: false,
+      needsHuman: true,
+      tabId: 'tab-new',
+      message: 'Cần nhập mã xác minh.'
+    });
+
+    const skipRes = await ensureShopListTab(
+      makeProfile({ loginType: 'direct', password: '' }),
+      makeIo({
+        getTabUrl: vi.fn(() => curUrl),
+        autoLoginDirect: vi.fn(async () => ({
+          outcome: 'skipped_no_password' as const,
+          message: 'Không có mật khẩu Shopee.'
+        }))
+      }).io
+    );
+    expect(skipRes).toMatchObject({
+      ok: false,
+      needsHuman: true,
+      tabId: 'tab-new',
+      message: 'Không có mật khẩu Shopee.'
+    });
+  });
+
+  it('ensureShopListTab reuses findExistingLoginTab for direct profile instead of opening a duplicate tab', async () => {
+    const profile = makeProfile({ loginType: 'direct', password: 'secret' });
+    let curUrl = 'https://banhang.shopee.vn/account/signin';
+    const { io } = makeIo({
+      findExistingLoginTab: vi.fn(() => ({
+        id: 'existing-login-tab',
+        url: 'https://banhang.shopee.vn/account/signin'
+      })),
+      getTabUrl: vi.fn(() => curUrl),
+      autoLoginDirect: vi.fn(async () => {
+        curUrl = SELLER_HOME_URL;
+        return { outcome: 'logged_in' as const, message: 'OK' };
+      })
+    });
+
+    const res = await ensureShopListTab(profile, io);
+
+    expect(io.openTab).not.toHaveBeenCalled();
+    expect(io.activateTab).toHaveBeenCalledWith('existing-login-tab');
+    expect(io.autoLoginDirect).toHaveBeenCalledWith(profile, 'existing-login-tab', undefined);
+    expect(res).toEqual({
+      ok: true,
+      tabId: 'existing-login-tab',
+      message: 'Đã tự đăng nhập và mở Kênh Người bán (banhang.shopee.vn).'
+    });
+  });
+});

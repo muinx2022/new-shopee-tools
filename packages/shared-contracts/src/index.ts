@@ -1,5 +1,10 @@
 export type ProfileLane = 'xem' | 'orders' | 'marketing' | 'harvest';
-export type FlowSlot = ProfileLane | 'xem_upload' | 'xem_video' | 'xem_live_video';
+export type FlowSlot =
+  | ProfileLane
+  | 'xem_upload'
+  | 'xem_video'
+  | 'xem_live_video'
+  | 'xem_price_auction';
 export type LoginType = 'subaccount' | 'direct';
 export type TabAttention = 'verify' | 'login' | null;
 export type TabRole = 'general' | 'picker' | 'shop';
@@ -247,6 +252,8 @@ export interface TabStateDto {
   id: string;
   profileId: number;
   profileName: string;
+  loginType?: LoginType;
+  subaccountUser?: string | null;
   lane: ProfileLane;
   partitionKey: string;
   url: string;
@@ -1129,6 +1136,7 @@ export interface PmLiveVideoUploadRunInput {
   useFirstProductNameAsTitle: boolean;
   autoChainBatches?: boolean;
   checkUploadHistory?: boolean;
+  parallelCount?: number;
 }
 
 export interface PmLiveVideoItemResultDto {
@@ -1168,6 +1176,32 @@ export interface PmLiveVideoShopProgressDto {
   errorLines: string[];
 }
 
+export type PmLiveVideoProfileRunState =
+  | 'pending'
+  | 'running'
+  | 'done'
+  | 'needs_human'
+  | 'failed'
+  | 'stopped';
+
+export interface PmLiveVideoProfileProgressDto {
+  profileId: number;
+  profileName: string;
+  status: PmLiveVideoProfileRunState;
+  currentShopIndex: number;
+  totalShops: number;
+  completedShops: number;
+  restrictedShops: number;
+  skippedShops: number;
+  failedShops: number;
+  publishedVideos: number;
+  failedVideos: number;
+  skippedVideos: number;
+  currentFileName: string;
+  phaseText: string;
+  error?: string | null;
+}
+
 export interface PmLiveVideoUploadRunStatusDto extends FlowActionResult {
   running: boolean;
   runId: string | null;
@@ -1175,6 +1209,10 @@ export interface PmLiveVideoUploadRunStatusDto extends FlowActionResult {
   currentAccountIndex?: number;
   totalAccounts?: number;
   currentProfileName?: string | null;
+  parallelCount?: number;
+  completedAccounts?: number;
+  activeProfileNames?: string[];
+  profileProgress?: PmLiveVideoProfileProgressDto[];
   currentShopIndex: number;
   totalShops: number;
   currentBatchIndex: number;
@@ -1216,6 +1254,133 @@ export interface PmLiveVideoClearHistoryResultDto {
   removedShops: number;
   removedVideos: number;
   snapshot: PmLiveVideoUploadHistorySnapshotDto;
+}
+
+export interface PmLiveVideoFailedEntryDto {
+  shopKey: string;
+  shopLabel: string;
+  profileName?: string | null;
+  code: string;
+  fileName: string;
+  sheet?: string | null;
+  reason: string;
+  failedAt: string;
+}
+
+export interface PmLiveVideoFailedShopSummaryDto {
+  shopKey: string;
+  shopLabel: string;
+  profileName?: string | null;
+  sheet?: string | null;
+  failedCount: number;
+  updatedAt: string;
+  entries: PmLiveVideoFailedEntryDto[];
+}
+
+export interface PmLiveVideoFailedHistorySnapshotDto {
+  totalShops: number;
+  totalVideos: number;
+  shops: PmLiveVideoFailedShopSummaryDto[];
+}
+
+export interface PmLiveVideoClearFailedResultDto {
+  removedShops: number;
+  removedVideos: number;
+  snapshot: PmLiveVideoFailedHistorySnapshotDto;
+}
+
+export interface PmPriceAuctionShopTargetInput {
+  profileId?: number;
+  profileName?: string;
+  discoveredShopId: number;
+  rowKey: string;
+  shopId?: number | null;
+  label: string;
+}
+
+export interface PmPriceAuctionProfileJobInput {
+  profileId: number;
+  profileName?: string;
+  targets: PmPriceAuctionShopTargetInput[];
+}
+
+export interface PmPriceAuctionRunInput {
+  profileId: number;
+  targets: PmPriceAuctionShopTargetInput[];
+  profileJobs?: PmPriceAuctionProfileJobInput[];
+  parallelCount?: number;
+  maxProductsPerShop?: number;
+  delayAfterNominateMs?: number;
+}
+
+export type PmPriceAuctionShopStatus = 'pending' | 'running' | 'done' | 'skipped' | 'failed';
+
+export type PmPriceAuctionProfileRunState =
+  | 'pending'
+  | 'running'
+  | 'done'
+  | 'failed'
+  | 'needs_human'
+  | 'stopped';
+
+export interface PmPriceAuctionProfileProgressDto {
+  profileId: number;
+  profileName: string;
+  status: PmPriceAuctionProfileRunState;
+  currentShopIndex: number;
+  totalShops: number;
+  completedShops: number;
+  skippedShops: number;
+  failedShops: number;
+  nominatedProducts: number;
+  failedProducts: number;
+  currentProductName: string;
+  phaseText: string;
+  error: string | null;
+}
+
+export interface PmPriceAuctionShopProgressDto {
+  profileId?: number;
+  profileName?: string;
+  discoveredShopId: number;
+  rowKey: string;
+  shopId: number | null;
+  label: string;
+  status: PmPriceAuctionShopStatus;
+  stepLabel: string;
+  homeAuctionCount: number | null;
+  nominatedProducts: number;
+  failedProducts: number;
+  skippedProducts: number;
+  pagesVisited: number;
+  summary: string;
+  errorLines: string[];
+}
+
+export interface PmPriceAuctionRunStatusDto extends FlowActionResult {
+  running: boolean;
+  runId: string | null;
+  profileId: number | null;
+  currentAccountIndex?: number;
+  totalAccounts?: number;
+  currentProfileName?: string | null;
+  parallelCount?: number;
+  completedAccounts?: number;
+  activeProfileNames?: string[];
+  profileProgress?: PmPriceAuctionProfileProgressDto[];
+  currentShopIndex: number;
+  totalShops: number;
+  currentProductName: string;
+  phaseText: string;
+  needsHuman: boolean;
+  completedShops: number;
+  skippedShops: number;
+  failedShops: number;
+  totalNominated: number;
+  totalFailed: number;
+  shops: PmPriceAuctionShopProgressDto[];
+  errorLines: string[];
+  summaryText: string;
 }
 
 export function normalizeLiveVideoCodeKey(raw: string): string {
@@ -2093,6 +2258,7 @@ export interface MktGlobalSettingsDto {
   restMinSeconds: number;
   restMaxSeconds: number;
   autoScheduleEnabled: boolean;
+  autoScheduleProfileIds?: number[];
 }
 
 export interface MktConfigDto {
@@ -2277,6 +2443,7 @@ export interface MktSyncHubResultDto {
 export interface MktRunInput {
   profileIds: number[];
   programs: MktProgramKind[];
+  programsByProfile?: Record<number, MktProgramKind[]>;
   manual: boolean;
   diagnosticMode?: MktProgramKind | null;
   customTenKm?: string | null;
@@ -2422,6 +2589,7 @@ export interface MktCheckDueSchedulesInput {
   includePlan?: boolean | null;
   maxItems?: number | null;
   onePerProfile?: boolean;
+  includeProfileIds?: number[];
   excludeProfileIds?: number[];
 }
 
@@ -3271,7 +3439,14 @@ export interface ShopeeShellApi {
     clearLiveVideoUploadHistory: (
       input?: PmLiveVideoClearHistoryInput
     ) => Promise<PmLiveVideoClearHistoryResultDto>;
+    getLiveVideoFailedHistory: () => Promise<PmLiveVideoFailedHistorySnapshotDto>;
+    clearLiveVideoFailedHistory: (
+      input?: PmLiveVideoClearHistoryInput
+    ) => Promise<PmLiveVideoClearFailedResultDto>;
     pickVideoFolder: (defaultPath?: string) => Promise<string | null>;
+    startPriceAuction: (input: PmPriceAuctionRunInput) => Promise<PmPriceAuctionRunStatusDto>;
+    getPriceAuctionStatus: () => Promise<PmPriceAuctionRunStatusDto>;
+    stopPriceAuction: () => Promise<void>;
     getAutoDeleteWorkerStatus: () => Promise<PmAutoDeleteWorkerStatusDto>;
     setAutoDeleteWorkerEnabled: (enabled: boolean) => Promise<PmAutoDeleteWorkerStatusDto>;
   };
@@ -3376,6 +3551,7 @@ export interface ShopeeShellApi {
   marketing: {
     getSettings: () => Promise<MktGlobalSettingsDto>;
     saveSettings: (input: MktGlobalSettingsDto) => Promise<MktGlobalSettingsDto>;
+    setAutoScheduleProfileIds: (profileIds: number[]) => Promise<MktGlobalSettingsDto>;
     listProfiles: () => Promise<MktProfileSummaryDto[]>;
     importProfiles: () => Promise<MktImportProfilesResultDto>;
     readShopList: (profileId: number) => Promise<FlowActionResult>;
@@ -3432,6 +3608,7 @@ export interface ShopeeShellApi {
     onShopsChanged: (cb: (profileId: number) => void) => () => void;
     onSidecarStatus: (cb: (status: { connected: boolean; lastError: string | null; info: SidecarPingResultDto | null }) => void) => () => void;
     onMktStatusChanged: (cb: (status: MktRunStatusDto) => void) => () => void;
+    onMktSettingsChanged: (cb: (settings: MktGlobalSettingsDto) => void) => () => void;
     onMktLog: (cb: (entry: FlowLogEntry) => void) => () => void;
     onHarvestStatusChanged: (cb: (status: HarvestRunStatusDto) => void) => () => void;
     onHarvestLog: (cb: (entry: FlowLogEntry) => void) => () => void;

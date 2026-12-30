@@ -29,13 +29,20 @@ export const FLOW_SLOT_LABELS: Record<FlowSlot, string> = {
   xem_upload: 'Auto Upload',
   xem_video: 'Gắn video',
   xem_live_video: 'Upload Video (Live & Video)',
+  xem_price_auction: 'Đấu Giá Rẻ Vô Địch',
   orders: 'Check đơn',
   marketing: 'Marketing',
   harvest: 'Scrape Data'
 };
 
 function slotToLaneKey(slot: FlowSlot): ProfileLane {
-  if (slot === 'xem' || slot === 'xem_upload' || slot === 'xem_video' || slot === 'xem_live_video') {
+  if (
+    slot === 'xem' ||
+    slot === 'xem_upload' ||
+    slot === 'xem_video' ||
+    slot === 'xem_live_video' ||
+    slot === 'xem_price_auction'
+  ) {
     return 'xem';
   }
   return slot;

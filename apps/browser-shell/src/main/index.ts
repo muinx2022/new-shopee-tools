@@ -73,6 +73,8 @@ import type {
   PmLiveVideoScanFolderInput,
   PmLiveVideoUploadRunInput,
   PmLiveVideoUploadRunStatusDto,
+  PmPriceAuctionRunInput,
+  PmPriceAuctionRunStatusDto,
   PmProfileRowKeysJobInput,
   PmSaveShopExportConfigInput,
   PmStartExportInput,
@@ -84,10 +86,12 @@ import type {
   FlowSlot,
   ProfileLane,
   TabAttention,
+  TabStateDto,
   ViewportBounds
 } from '@new-shopee-tools/shared-contracts';
 import { AppUpdaterService } from './app-updater';
 import { applyShopeeChromiumFlags, buildCleanChromeUserAgent } from './chromium-flags';
+import { FileLogger } from './file-logger';
 import {
   FlowCoordinator,
   normalizeSubaccountUser,
@@ -116,14 +120,22 @@ import {
   scanLiveVideoFolder
 } from './flows/product-man-live-video-flow';
 import {
+  createIdlePriceAuctionStatus,
+  runPriceAuctionMultiShop
+} from './flows/product-man-price-auction-flow';
+import {
   normalizeAttachVideoJobs,
   normalizeAutoUploadJobs,
   normalizeLiveVideoJobs,
+  normalizeLiveVideoParallelCount,
+  normalizePriceAuctionJobs,
+  normalizePriceAuctionParallelCount,
   normalizeRowKeysJobs,
   runSequentialAttachVideoProfiles,
   runSequentialAutoUploadProfiles,
   runSequentialDraftActionProfiles,
   runSequentialLiveVideoProfiles,
+  runSequentialPriceAuctionProfiles,
   runSequentialSyncProfiles
 } from './flows/product-man-multi-profile-runner';
 import {
@@ -192,6 +204,16 @@ import {
   SubaccountAutoSsoCoordinator,
   type ShopListEntryIo
 } from './flows/subaccount-entry-flow';
+import {
+  attemptSellerAutoLogin,
+  classifySellerLoginState,
+  createEmptySellerLoginProbe,
+  HOTMAIL_URL,
+  isHotmailRelatedUrl,
+  pageProbeSellerLoginState,
+  VerifyCodeHotmailWatcher,
+  type SellerAutoLoginResult
+} from './flows/seller-auto-login';
 import { readShopInfoOnly } from './flows/seller-sync-runner';
 import { classifyShopeeTabAlert, isBanhangUrl, isShopPickerUrl } from './shopee-url-classifier';
 import {
@@ -204,6 +226,7 @@ import {
   resolveInitialMainWindowBounds,
   shouldAutoRevealBrowserOnAttention,
   shouldInterceptBrowserWindowClose,
+  shouldStealBrowserFocusOnAttention,
   type AppWindowKind
 } from './window-routing';
 import {
@@ -266,6 +289,8 @@ let sidecarClient: SidecarClient | null = null;
 let appUpdater: AppUpdaterService | null = null;
 let sessionManager: SessionManager | null = null;
 let tabManager: TabManager | null = null;
+let verifyCodeHotmailWatcher: VerifyCodeHotmailWatcher | null = null;
+const openingHotmailKeys = new Set<string>();
 const flowCoordinator = new FlowCoordinator();
 const suppressLoginAttentionCounts = new Map<string, number>();
 const autoSsoCoordinator = new SubaccountAutoSsoCoordinator();
@@ -297,6 +322,7 @@ let currentProgress: FlowProgressState = buildFullProgress();
 let autoUploadStatus: PmAutoUploadRunStatusDto = createIdleAutoUploadStatus();
 let attachVideoStatus: PmAttachVideoRunStatusDto = createIdleAttachVideoStatus();
 let liveVideoUploadStatus: PmLiveVideoUploadRunStatusDto = createIdleLiveVideoUploadStatus();
+let priceAuctionStatus: PmPriceAuctionRunStatusDto = createIdlePriceAuctionStatus();
 let liveVideoHistoryStore: LiveVideoUploadHistoryStore | null = null;
 function getLiveVideoHistoryStore(): LiveVideoUploadHistoryStore {
   if (!liveVideoHistoryStore) {
@@ -311,6 +337,63 @@ let mktRunStatus: MktRunStatusDto = createIdleMktRunStatus();
 let mktSchedulerTimer: NodeJS.Timeout | null = null;
 let mktSchedulerTickRunning = false;
 let mktSchedulerEpoch = 0;
+let mktDeferredForPmLogged = false;
+let fileLoggerInstance: FileLogger | null = null;
+
+function getFileLogger(): FileLogger | null {
+  if (isSmokeTest) return null;
+  if (!fileLoggerInstance) {
+    try {
+      fileLoggerInstance = new FileLogger(join(app.getPath('userData'), 'logs'));
+    } catch {
+      return null;
+    }
+  }
+  return fileLoggerInstance;
+}
+
+function isForegroundProductManFlowBusy(): boolean {
+  return (
+    flowCoordinator.isLaneBusy('xem_live_video') ||
+    flowCoordinator.isLaneBusy('xem_upload') ||
+    flowCoordinator.isLaneBusy('xem_video') ||
+    flowCoordinator.isLaneBusy('xem_price_auction')
+  );
+}
+
+function canStealFocusForAttention(tab: TabStateDto, attention: 'verify' | 'login'): boolean {
+  const profileAction = flowCoordinator.getActionForProfile(tab.profileId, tab.lane);
+  const suppressKey = loginAttentionSuppressKey(tab.profileId, tab.lane);
+  const isLoginAttentionSuppressed = (suppressLoginAttentionCounts.get(suppressKey) ?? 0) > 0;
+  return shouldStealBrowserFocusOnAttention({
+    attention,
+    isLoginAttentionSuppressed,
+    profileAction,
+    lane: tab.lane,
+    isHarvestLaneBusy: flowCoordinator.isLaneBusy('harvest'),
+    profileId: tab.profileId,
+    foregroundAutomationBusy: isForegroundProductManFlowBusy(),
+    foregroundAutomationModuleLane: 'xem'
+  });
+}
+const mktAutoPausedByProfile = new Map<number, { dayKey: string; reason: 'login' | 'verify' }>();
+
+function getLocalDayKey(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function normalizeProfileIds(ids: readonly number[] | undefined | null): number[] {
+  if (!ids || ids.length === 0) return [];
+  const seen = new Set<number>();
+  for (const raw of ids) {
+    const n = Math.floor(Number(raw));
+    if (Number.isFinite(n) && n > 0) seen.add(n);
+  }
+  return Array.from(seen).sort((a, b) => a - b);
+}
 let harvestRunStatus: HarvestRunStatusDto = createIdleHarvestRunStatus();
 let activeHarvestEvictAccount: ((accountId: number, reason: string) => boolean) | null = null;
 let harvestCheckStatus: HarvestCheckRunStatusDto = createIdleHarvestCheckStatus();
@@ -339,7 +422,7 @@ let pmAutoDeleteStatus: PmAutoDeleteWorkerStatusDto = {
 
 function isSubaccountBusyByProductMan(subaccountUser: string | null): boolean {
   return flowCoordinator.isSubaccountBusyInSlots(
-    ['xem', 'xem_upload', 'xem_video', 'xem_live_video'],
+    ['xem', 'xem_upload', 'xem_video', 'xem_live_video', 'xem_price_auction'],
     subaccountUser
   );
 }
@@ -533,6 +616,7 @@ function emitLog(level: LogLevel, source: string, message: string): void {
     console.log(`[${level.toUpperCase()}][${source}] ${message}`);
     return;
   }
+  getFileLogger()?.write(entry);
   sendToRenderer('event:log', entry);
 }
 
@@ -587,6 +671,7 @@ function emitMktLog(level: LogLevel, source: string, message: string): void {
     console.log(`[${level.toUpperCase()}][${source}] ${message}`);
     return;
   }
+  getFileLogger()?.write(entry);
   sendToRenderer('event:log', entry);
   sendToRenderer('event:mktLog', entry);
 }
@@ -608,6 +693,7 @@ function emitHarvestLog(level: LogLevel, source: string, message: string): void 
     console.log(`[${level.toUpperCase()}][${source}] ${message}`);
     return;
   }
+  getFileLogger()?.write(entry);
   sendToRenderer('event:log', entry);
   sendToRenderer('event:harvestLog', entry);
 }
@@ -629,6 +715,7 @@ function emitHarvestCheckLog(level: LogLevel, source: string, message: string): 
     console.log(`[${level.toUpperCase()}][${source}] ${message}`);
     return;
   }
+  getFileLogger()?.write(entry);
   sendToRenderer('event:log', entry);
   sendToRenderer('event:harvestCheckLog', entry);
 }
@@ -705,6 +792,7 @@ function closeTabsForPartition(partitionKey: string): number {
 
 function closeTabWithFlowAbort(tabId: string): void {
   if (!tabManager) return;
+  verifyCodeHotmailWatcher?.cancelTab(tabId);
   const closingTab = tabManager.getTab(tabId);
   const closingProfileId = closingTab?.profile.id ?? null;
   const closingLane = closingTab?.state.lane ?? null;
@@ -729,6 +817,7 @@ function closeTabWithFlowAbort(tabId: string): void {
 }
 
 function closeAllBrowserTabs(): number {
+  verifyCodeHotmailWatcher?.cancelAll();
   const ids = tabManager ? tabManager.listTabs().tabs.map((t) => t.id) : [];
   for (const id of ids) {
     closeTabWithFlowAbort(id);
@@ -740,6 +829,7 @@ function stopAndCloseBrowserProcess(
   source: string,
   logMessage: string
 ): BrowserStopAndCloseResultDto {
+  verifyCodeHotmailWatcher?.cancelAll();
   const stoppedFlows = stopLaneFlowCore('all', source, logMessage);
   const closedTabs = closeAllBrowserTabs();
   if (flowCoordinator.isLaneBusy('xem')) {
@@ -951,6 +1041,13 @@ function stopLaneFlowCore(slot: FlowSlot | 'all', source: string, logMessage: st
       message: 'Đang dừng Upload Video (Live & Video)...'
     };
   }
+  if ((slot === 'all' || slot === 'xem_price_auction') && priceAuctionStatus.running) {
+    priceAuctionStatus = {
+      ...priceAuctionStatus,
+      phaseText: 'Đang dừng Tham gia Đấu Giá Rẻ Vô Địch...',
+      message: 'Đang dừng Tham gia Đấu Giá Rẻ Vô Địch...'
+    };
+  }
   if ((slot === 'all' || slot === 'orders') && ordersCheckStatus.running) {
     ordersCheckStatus = {
       ...ordersCheckStatus,
@@ -1024,13 +1121,183 @@ async function getRuntimeProfileById(
   return toRuntimeProfile(profile, lane);
 }
 
+function findExistingLoginTabForLane(
+  profileId: number,
+  moduleLane: ProfileLane
+): { id: string; url: string } | null {
+  if (!tabManager) return null;
+  const found = tabManager.listTabs().tabs.find((t) => {
+    if (t.profileId !== profileId || t.lane !== moduleLane || t.attentionRequired !== 'login') {
+      return false;
+    }
+    try {
+      const host = new URL(t.url).hostname.toLowerCase();
+      return host === 'banhang.shopee.vn' || host === 'accounts.shopee.vn';
+    } catch {
+      return false;
+    }
+  });
+  return found ? { id: found.id, url: found.url } : null;
+}
+
+async function openHotmailTabForProfile(profile: BrowserProfileDto): Promise<boolean> {
+  if (!tabManager || profile.id <= 0 || profile.lane === 'harvest') {
+    return false;
+  }
+  const key = `${profile.id}:${profile.lane}`;
+  if (openingHotmailKeys.has(key)) {
+    return false;
+  }
+  const alreadyOpen = tabManager
+    .listTabs()
+    .tabs.some(
+      (t) =>
+        t.profileId === profile.id &&
+        t.lane === profile.lane &&
+        isHotmailRelatedUrl(t.url)
+    );
+  if (alreadyOpen) {
+    emitLog(
+      'info',
+      'auto-login',
+      `[${profile.name}] Tab hộp thư Hotmail/Outlook đã mở sẵn — bỏ qua mở trùng.`
+    );
+    return false;
+  }
+  openingHotmailKeys.add(key);
+  try {
+    await tabManager.openTab(profile, HOTMAIL_URL, { activate: false, role: 'general' });
+    emitLog(
+      'info',
+      'auto-login',
+      `[${profile.name}] Cần nhập mã xác minh — đã mở sẵn tab hotmail.com để bạn đăng nhập mail và lấy mã.`
+    );
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    emitLog('warn', 'auto-login', `[${profile.name}] Không mở được tab hotmail.com: ${msg}`);
+    return false;
+  } finally {
+    openingHotmailKeys.delete(key);
+  }
+}
+
+async function checkTabVerifyAndMaybeOpenHotmail(
+  profile: BrowserProfileDto,
+  tabId: string,
+  urlOverride?: string
+): Promise<void> {
+  if (profile.id <= 0 || profile.lane === 'harvest') return;
+  const wc = tabManager?.getWebContents(tabId);
+  if (!wc || wc.isDestroyed()) return;
+  const url = urlOverride ?? wc.getURL();
+  if (url.toLowerCase().includes('/verify/traffic')) return;
+
+  const probe = await execPageFn(wc, pageProbeSellerLoginState).catch(() =>
+    createEmptySellerLoginProbe()
+  );
+  const state = classifySellerLoginState(url, probe, profile.loginType);
+  if (state === 'needs_verify_code') {
+    tabManager?.setTabAttention(tabId, 'verify');
+    await openHotmailTabForProfile(profile);
+    verifyCodeHotmailWatcher?.cancelTab(tabId);
+  } else if (
+    state === 'needs_captcha' ||
+    state === 'login_form' ||
+    classifyShopeeTabAlert(url) !== null
+  ) {
+    verifyCodeHotmailWatcher?.watchTab(profile, tabId);
+  }
+}
+
+async function runSellerAutoLoginOnTab(
+  profile: BrowserProfileDto,
+  tabId: string,
+  signal?: AbortSignal
+): Promise<SellerAutoLoginResult> {
+  const res = await attemptSellerAutoLogin({
+    profile,
+    signal,
+    deps: {
+      getUrl: async () =>
+        tabManager?.getWebContents(tabId)?.getURL() ?? tabManager?.getTab(tabId)?.state.url ?? '',
+      probePage: async () => {
+        const wc = tabManager?.getWebContents(tabId);
+        if (!wc || wc.isDestroyed()) return createEmptySellerLoginProbe();
+        return execPageFn(wc, pageProbeSellerLoginState).catch(() =>
+          createEmptySellerLoginProbe()
+        );
+      },
+      clickAt: async (x, y) => {
+        const wc = tabManager?.getWebContents(tabId);
+        if (!wc || wc.isDestroyed()) throw new Error('Tab đã đóng');
+        await trustedClick(wc, x, y);
+      },
+      clearFocusedInput: async () => {
+        const wc = tabManager?.getWebContents(tabId);
+        if (!wc || wc.isDestroyed()) throw new Error('Tab đã đóng');
+        await trustedClearFocusedInput(wc);
+      },
+      typeText: async (text, sig) => {
+        const wc = tabManager?.getWebContents(tabId);
+        if (!wc || wc.isDestroyed()) throw new Error('Tab đã đóng');
+        await trustedTypeText(wc, text, { signal: sig });
+      },
+      pressEnter: async () => {
+        const wc = tabManager?.getWebContents(tabId);
+        if (!wc || wc.isDestroyed()) throw new Error('Tab đã đóng');
+        await trustedPressKey(wc, 'Enter');
+      },
+      detachDebugger: () => {
+        const wc = tabManager?.getWebContents(tabId);
+        if (wc) detachTrustedDebugger(wc, { force: true });
+      },
+      openHotmail: () => openHotmailTabForProfile(profile),
+      onLog: emitLog
+    }
+  });
+
+  if (res.outcome === 'needs_verify_code') {
+    tabManager?.setTabAttention(tabId, 'verify');
+    tabManager?.activateTab(tabId, { force: true });
+    revealBrowserWindow({ focus: true });
+  } else if (res.outcome === 'needs_captcha') {
+    tabManager?.setTabAttention(tabId, 'verify');
+    tabManager?.activateTab(tabId, { force: true });
+    revealBrowserWindow({ focus: true });
+    verifyCodeHotmailWatcher?.watchTab(profile, tabId);
+  } else if (
+    res.outcome === 'skipped_no_password' ||
+    res.outcome === 'skipped_no_username' ||
+    res.outcome === 'wrong_credentials' ||
+    res.outcome === 'account_locked' ||
+    res.outcome === 'form_not_found' ||
+    res.outcome === 'timeout'
+  ) {
+    tabManager?.setTabAttention(tabId, 'login');
+    tabManager?.activateTab(tabId, { force: true });
+    verifyCodeHotmailWatcher?.watchTab(profile, tabId);
+  }
+
+  return res;
+}
+
 function flowDeps() {
   return {
     sidecar: ensureSidecar(),
     sessionManager: sessionManager!,
     tabManager: tabManager!,
     onLog: emitLog,
-    onShopsChanged: (profileId: number) => sendToRenderer('event:shopsChanged', profileId)
+    onShopsChanged: (profileId: number) => sendToRenderer('event:shopsChanged', profileId),
+    autoLoginOnTab: runSellerAutoLoginOnTab,
+    openHotmailForProfile: openHotmailTabForProfile,
+    watchTabForVerifyCode: (p: BrowserProfileDto, tid: string) =>
+      verifyCodeHotmailWatcher?.watchTab(p, tid),
+    onNeedsHumanAttention: (_tid: string, attention: 'verify' | 'login') => {
+      if (attention === 'verify') {
+        revealBrowserWindow({ focus: true });
+      }
+    }
   };
 }
 
@@ -1644,6 +1911,9 @@ function registerIpcHandlers(): void {
       );
       return found ? { id: found.id, url: found.url } : null;
     },
+    findExistingLoginTab: (pid) => findExistingLoginTabForLane(pid, moduleLane),
+    autoLoginDirect: runSellerAutoLoginOnTab,
+    handleVerifyTab: (p, tid, url) => checkTabVerifyAndMaybeOpenHotmail(p, tid, url),
     activateTab: (tabId) => tabManager!.activateTab(tabId),
     navigateTab: async (tabId, url) => {
       tabManager!.navigate(tabId, url);
@@ -2775,6 +3045,15 @@ function registerIpcHandlers(): void {
     (_e, input?: PmLiveVideoClearHistoryInput) => getLiveVideoHistoryStore().clear(input)
   );
 
+  ipcMain.handle('productMan:getLiveVideoFailedHistory', () =>
+    getLiveVideoHistoryStore().getFailedSnapshot()
+  );
+
+  ipcMain.handle(
+    'productMan:clearLiveVideoFailedHistory',
+    (_e, input?: PmLiveVideoClearHistoryInput) => getLiveVideoHistoryStore().clearFailed(input)
+  );
+
   ipcMain.handle('productMan:getLiveVideoUploadStatus', () => liveVideoUploadStatus);
 
   ipcMain.handle('productMan:stopLiveVideoUpload', () => {
@@ -2797,6 +3076,16 @@ function registerIpcHandlers(): void {
         'productMan:startLiveVideoUpload',
         async (signal, getAbortReason, handle) => {
           const bootRunId = `boot-${randomUUID()}`;
+          const effectiveParallel = Math.min(
+            normalizeLiveVideoParallelCount(input.parallelCount),
+            Math.max(1, jobs.length)
+          );
+          const isParallel = jobs.length > 1 && effectiveParallel > 1;
+          const bootPhase = isParallel
+            ? `Đang khởi chạy song song tối đa ${effectiveParallel}/${jobs.length} tài khoản (${allBootTargets.length} shop)...`
+            : jobs.length > 1
+              ? `Đang khởi chạy tuần tự ${jobs.length} tài khoản (${allBootTargets.length} shop)...`
+              : 'Đang kiểm tra / mở danh sách shop (/portal/shop)...';
           const bootStatus: PmLiveVideoUploadRunStatusDto = {
             ...createIdleLiveVideoUploadStatus(),
             ok: true,
@@ -2806,10 +3095,30 @@ function registerIpcHandlers(): void {
             currentAccountIndex: 0,
             totalAccounts: jobs.length,
             currentProfileName: jobs[0]?.profileName ?? null,
+            parallelCount: effectiveParallel,
+            completedAccounts: 0,
+            activeProfileNames: [],
+            profileProgress: jobs.map((j) => ({
+              profileId: j.profileId,
+              profileName: j.profileName ?? `#${j.profileId}`,
+              status: 'pending',
+              currentShopIndex: 0,
+              totalShops: j.targets.length,
+              completedShops: 0,
+              restrictedShops: 0,
+              skippedShops: 0,
+              failedShops: 0,
+              publishedVideos: 0,
+              failedVideos: 0,
+              skippedVideos: 0,
+              currentFileName: '',
+              phaseText: 'Chờ đến lượt...',
+              error: null
+            })),
             currentShopIndex: 0,
             totalShops: allBootTargets.length,
-            phaseText: 'Đang kiểm tra / mở danh sách shop (/portal/shop)...',
-            message: 'Đang kiểm tra / mở danh sách shop (/portal/shop)...',
+            phaseText: bootPhase,
+            message: bootPhase,
             needsHuman: false,
             shops: allBootTargets.map((t) => ({
               profileId: t.profileId,
@@ -2839,12 +3148,18 @@ function registerIpcHandlers(): void {
               input,
               runId: bootRunId,
               getProfile: (pid) => getRuntimeProfileById(pid, 'xem'),
-              ensurePicker: async (profile, sig) => {
-              const ens = await ensurePickerTabInFlow(profile, sig, 'xem');
-              return ens.ok
-                ? ens
-                : { ok: false, needsHuman: ens.failedResult.needsHuman, message: ens.failedResult.message };
-            },
+              ensurePicker: async (profile, sig, opts) => {
+                const ens = await ensurePickerForProfileInCurrentFlow(profile, sig, {
+                  background: opts?.background ?? isParallel
+                });
+                return ens.ok
+                  ? ens
+                  : {
+                      ok: false,
+                      needsHuman: ens.failedResult.needsHuman,
+                      message: ens.failedResult.message
+                    };
+              },
               getProfileSignal: (pid) => handle.getProfileSignal(pid),
               getProfileAbortReason: (pid) => handle.getProfileAbortReason(pid),
               signal,
@@ -2855,18 +3170,32 @@ function registerIpcHandlers(): void {
               onStatusChange: (next) => {
                 liveVideoUploadStatus = next;
               },
-              runSingleProfile: ({ profile, pickerTabId, input: singleInput, signal: pSig, onStatusChange }) =>
+              runSingleProfile: ({
+                profile,
+                pickerTabId,
+                input: singleInput,
+                signal: pSig,
+                background,
+                onStatusChange
+              }) =>
                 runLiveVideoUploadMultiShop({
                   input: singleInput,
                   sessionManager: sessionManager!,
                   tabManager: tabManager!,
                   profile,
-                  openShopFn: (rk) => openShopFromPicker(flowDeps(), profile, pickerTabId, rk, pSig),
+                  background: Boolean(background),
+                  openShopFn: (rk) =>
+                    openShopFromPicker(flowDeps(), profile, pickerTabId, rk, pSig, {
+                      background: Boolean(background)
+                    }),
                   history: {
                     getUploadedCodes: (target) =>
                       getLiveVideoHistoryStore().getUploadedCodeSet(target),
                     recordPublished: (target, items) => {
                       getLiveVideoHistoryStore().recordPublished(target, items);
+                    },
+                    recordFailed: (target, items) => {
+                      getLiveVideoHistoryStore().recordFailed(target, items);
                     }
                   },
                   onStatusChange,
@@ -2917,6 +3246,191 @@ function registerIpcHandlers(): void {
           ...liveVideoUploadStatus,
           ok: false,
           needsHuman: res.needsHuman,
+          message: res.message
+        };
+      }
+      return res;
+    }
+  );
+
+  // Price Auction (Đấu Giá Rẻ Vô Địch) IPC handlers
+  ipcMain.handle('productMan:getPriceAuctionStatus', () => priceAuctionStatus);
+
+  ipcMain.handle('productMan:stopPriceAuction', () => {
+    stopLaneFlowCore(
+      'xem_price_auction',
+      'price-auction',
+      'Đang yêu cầu dừng luồng Tham gia Đấu Giá Rẻ Vô Địch...'
+    );
+  });
+
+  ipcMain.handle(
+    'productMan:startPriceAuction',
+    async (_e, input: PmPriceAuctionRunInput): Promise<PmPriceAuctionRunStatusDto> => {
+      revealBrowserWindow({ focus: true });
+      const jobs = normalizePriceAuctionJobs(input);
+      const lockProfileIds = jobs.map((j) => j.profileId);
+      const allBootTargets = jobs.flatMap((j) => j.targets);
+      const res = await runExclusiveFlow<PmPriceAuctionRunStatusDto>(
+        'xem_price_auction',
+        'productMan:startPriceAuction',
+        async (signal, getAbortReason, handle) => {
+          const bootRunId = `boot-${randomUUID()}`;
+          const effectiveParallel = Math.min(
+            normalizePriceAuctionParallelCount(input.parallelCount),
+            Math.max(1, jobs.length)
+          );
+          const isParallel = jobs.length > 1 && effectiveParallel > 1;
+          const bootPhase = isParallel
+            ? `Đang khởi chạy song song tối đa ${effectiveParallel}/${jobs.length} tài khoản (${allBootTargets.length} shop)...`
+            : jobs.length > 1
+              ? `Đang khởi chạy tuần tự ${jobs.length} tài khoản (${allBootTargets.length} shop)...`
+              : 'Đang kiểm tra / mở danh sách shop (/portal/shop)...';
+          const bootStatus: PmPriceAuctionRunStatusDto = {
+            ...createIdlePriceAuctionStatus(),
+            ok: true,
+            running: true,
+            runId: bootRunId,
+            profileId: jobs[0]?.profileId ?? input.profileId,
+            currentAccountIndex: 0,
+            totalAccounts: jobs.length,
+            currentProfileName: jobs[0]?.profileName ?? null,
+            parallelCount: effectiveParallel,
+            completedAccounts: 0,
+            activeProfileNames: [],
+            profileProgress: jobs.map((j) => ({
+              profileId: j.profileId,
+              profileName: j.profileName ?? `#${j.profileId}`,
+              status: 'pending',
+              currentShopIndex: 0,
+              totalShops: j.targets.length,
+              completedShops: 0,
+              skippedShops: 0,
+              failedShops: 0,
+              nominatedProducts: 0,
+              failedProducts: 0,
+              currentProductName: '',
+              phaseText: 'Chờ đến lượt...',
+              error: null
+            })),
+            currentShopIndex: 0,
+            totalShops: allBootTargets.length,
+            phaseText: bootPhase,
+            message: bootPhase,
+            needsHuman: false,
+            shops: allBootTargets.map((t) => ({
+              profileId: t.profileId,
+              profileName: t.profileName,
+              discoveredShopId: t.discoveredShopId,
+              rowKey: t.rowKey,
+              shopId: t.shopId ?? null,
+              label: t.label,
+              status: 'pending',
+              stepLabel: 'Chờ',
+              homeAuctionCount: null,
+              nominatedProducts: 0,
+              failedProducts: 0,
+              skippedProducts: 0,
+              pagesVisited: 0,
+              summary: '',
+              errorLines: []
+            })),
+            errorLines: [],
+            summaryText: ''
+          };
+          priceAuctionStatus = bootStatus;
+          try {
+            const finalStatus = await runSequentialPriceAuctionProfiles({
+              input,
+              runId: bootRunId,
+              getProfile: (pid) => getRuntimeProfileById(pid, 'xem'),
+              ensurePicker: async (profile, sig, opts) => {
+                const ens = await ensurePickerForProfileInCurrentFlow(profile, sig, {
+                  background: opts?.background ?? isParallel
+                });
+                return ens.ok
+                  ? ens
+                  : {
+                      ok: false,
+                      needsHuman: ens.failedResult.needsHuman,
+                      message: ens.failedResult.message
+                    };
+              },
+              getProfileSignal: (pid) => handle.getProfileSignal(pid),
+              getProfileAbortReason: (pid) => handle.getProfileAbortReason(pid),
+              signal,
+              onLog: emitLog,
+              onShopsChanged: (pid) => sendToRenderer('event:shopsChanged', pid),
+              formatHumanAbortMessage,
+              createIdleStatus: createIdlePriceAuctionStatus,
+              onStatusChange: (next) => {
+                priceAuctionStatus = next;
+              },
+              runSingleProfile: ({
+                profile,
+                pickerTabId,
+                input: singleInput,
+                signal: pSig,
+                background,
+                onStatusChange
+              }) =>
+                runPriceAuctionMultiShop({
+                  input: singleInput,
+                  sessionManager: sessionManager!,
+                  tabManager: tabManager!,
+                  profile,
+                  openShopFn: (rk) =>
+                    openShopFromPicker(flowDeps(), profile, pickerTabId, rk, pSig, {
+                      background: Boolean(background)
+                    }),
+                  onStatusChange,
+                  onLog: emitLog,
+                  signal: pSig
+                })
+            });
+            priceAuctionStatus = finalStatus;
+            return finalStatus;
+          } catch (err) {
+            const abortReason = getAbortReason();
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const finalMsg = abortReason ? formatHumanAbortMessage(abortReason) : rawMsg;
+            if (!signal.aborted && !abortReason) {
+              emitLog('error', 'productMan:startPriceAuction', rawMsg);
+            }
+            const failed: PmPriceAuctionRunStatusDto = {
+              ...priceAuctionStatus,
+              ok: false,
+              running: false,
+              needsHuman: Boolean(abortReason),
+              phaseText: finalMsg,
+              message: finalMsg,
+              summaryText: priceAuctionStatus.summaryText || finalMsg
+            };
+            priceAuctionStatus = failed;
+            return failed;
+          }
+        },
+        lockProfileIds.length > 0 ? lockProfileIds : input.profileId
+      );
+
+      if (!Array.isArray((res as Partial<PmPriceAuctionRunStatusDto>).shops)) {
+        if (
+          !flowCoordinator.isLaneBusy('xem_price_auction') &&
+          String(priceAuctionStatus.runId ?? '').startsWith('boot-')
+        ) {
+          priceAuctionStatus = {
+            ...priceAuctionStatus,
+            ok: false,
+            running: false,
+            needsHuman: Boolean(res.needsHuman),
+            phaseText: res.message,
+            message: res.message
+          };
+        }
+        return {
+          ...priceAuctionStatus,
+          ok: false,
+          needsHuman: Boolean(res.needsHuman),
           message: res.message
         };
       }
@@ -3305,9 +3819,34 @@ function registerIpcHandlers(): void {
 
   // Stage 4 Marketing IPC handlers
   ipcMain.handle('mkt:getSettings', () => ensureSidecar().mktGetSettings());
-  ipcMain.handle('mkt:saveSettings', (_e, input: MktGlobalSettingsDto) =>
-    ensureSidecar().mktSaveSettings(input)
-  );
+  ipcMain.handle('mkt:saveSettings', async (_e, input: MktGlobalSettingsDto) => {
+    const saved = await ensureSidecar().mktSaveSettings(input);
+    if (!saved.autoScheduleEnabled) {
+      mktSchedulerEpoch += 1;
+      mktAutoPausedByProfile.clear();
+    }
+    sendToRenderer('event:mktSettingsChanged', saved);
+    return saved;
+  });
+  ipcMain.handle('mkt:setAutoScheduleProfileIds', async (_e, profileIds: number[]) => {
+    const cleanIds = normalizeProfileIds(Array.isArray(profileIds) ? profileIds : []);
+    const current = await ensureSidecar().mktGetSettings();
+    const prevSet = new Set(normalizeProfileIds(current.autoScheduleProfileIds));
+    for (const id of cleanIds) {
+      if (!prevSet.has(id)) {
+        mktAutoPausedByProfile.delete(id);
+      }
+    }
+    const saved = await ensureSidecar().mktSaveSettings({
+      ...current,
+      autoScheduleProfileIds: cleanIds
+    });
+    if (cleanIds.length === 0) {
+      mktSchedulerEpoch += 1;
+    }
+    sendToRenderer('event:mktSettingsChanged', saved);
+    return saved;
+  });
   ipcMain.handle('mkt:listProfiles', () => ensureSidecar().mktListProfiles());
   ipcMain.handle('mkt:importProfiles', () => ensureSidecar().mktImportProfiles());
   ipcMain.handle(
@@ -3904,6 +4443,9 @@ async function ensurePickerForProfileInCurrentFlow(
         );
         return found ? { id: found.id, url: found.url } : null;
       },
+      findExistingLoginTab: (pid) => findExistingLoginTabForLane(pid, moduleLane),
+      autoLoginDirect: runSellerAutoLoginOnTab,
+      handleVerifyTab: (p, tid, url) => checkTabVerifyAndMaybeOpenHotmail(p, tid, url),
       activateTab: (tid) => {
         if (!isBg) tabManager!.activateTab(tid);
       },
@@ -4477,6 +5019,11 @@ async function startHarvestRunInternal(input: HarvestRunInput): Promise<HarvestR
 }
 
 async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStatusDto> {
+  if (input.manual) {
+    for (const pid of input.profileIds) {
+      mktAutoPausedByProfile.delete(pid);
+    }
+  }
   const pickerTabByProfile = new Map<number, string>();
   let lockProfileIds: readonly number[] = input.profileIds;
   if (input.profileIds.length > 1 && sidecarClient?.getStatus().connected) {
@@ -4628,8 +5175,21 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
             return value || null;
           },
           markTabAttention: (tabId, reason) => {
-            tabManager!.setTabAttention(tabId, reason);
-            revealBrowserWindow({ focus: true });
+            const tab = tabManager?.getTab(tabId)?.state;
+            const stealFocus = !tab || canStealFocusForAttention(tab, reason);
+            tabManager!.setTabAttention(tabId, reason, { activate: stealFocus });
+            if (stealFocus) {
+              revealBrowserWindow({ focus: true });
+            }
+          },
+          onProfileNeedsHuman: (pid, reason) => {
+            if (input.manual) return;
+            mktAutoPausedByProfile.set(pid, { dayKey: getLocalDayKey(), reason });
+            emitMktLog(
+              'warn',
+              'mkt-scheduler',
+              `Tạm dừng tự động chạy Marketing trong ngày cho hồ sơ #${pid} vì cần ${reason === 'verify' ? 'xác minh/CAPTCHA' : 'đăng nhập'} thủ công.`
+            );
           },
           isSubaccountBusyByProductMan,
           onStatusChange: (next) => {
@@ -4645,6 +5205,20 @@ async function startMarketingRunInternal(input: MktRunInput): Promise<MktRunStat
         };
       } catch (err) {
         const abortReason = getAbortReason();
+        if (!input.manual && (abortReason === 'login' || abortReason === 'verify')) {
+          const todayKey = getLocalDayKey();
+          for (const pid of lockProfileIds) {
+            const existing = mktAutoPausedByProfile.get(pid);
+            if (!existing || existing.dayKey !== todayKey) {
+              mktAutoPausedByProfile.set(pid, { dayKey: todayKey, reason: abortReason });
+              emitMktLog(
+                'warn',
+                'mkt-scheduler',
+                `Tạm dừng tự động chạy Marketing trong ngày cho hồ sơ #${pid} vì cần ${abortReason === 'verify' ? 'xác minh/CAPTCHA' : 'đăng nhập'} thủ công.`
+              );
+            }
+          }
+        }
         const msg = abortReason
           ? formatHumanAbortMessage(abortReason)
           : err instanceof Error
@@ -4702,8 +5276,40 @@ async function runMktSchedulerTick(): Promise<void> {
     const settings = await sidecarClient.mktGetSettings();
     if (!settings.autoScheduleEnabled || mktSchedulerEpoch !== startEpoch) return;
 
+    if (isForegroundProductManFlowBusy()) {
+      if (!mktDeferredForPmLogged) {
+        mktDeferredForPmLogged = true;
+        emitMktLog(
+          'info',
+          'mkt-scheduler',
+          'Tạm hoãn lịch Marketing tự động vì Product Man (Live & Video / Upload) đang chạy.'
+        );
+      }
+      return;
+    }
+    mktDeferredForPmLogged = false;
+
+    const allowedProfileIds = normalizeProfileIds(settings.autoScheduleProfileIds);
+    if (allowedProfileIds.length === 0) return;
+
+    const todayKey = getLocalDayKey();
+    const pausedTodayIds: number[] = [];
+    for (const [pid, entry] of mktAutoPausedByProfile.entries()) {
+      if (entry.dayKey !== todayKey) {
+        mktAutoPausedByProfile.delete(pid);
+      } else {
+        pausedTodayIds.push(pid);
+      }
+    }
+
+    const attentionProfileIds =
+      tabManager
+        ?.listTabs()
+        .tabs.filter((t) => t.lane === 'marketing' && Boolean(t.attentionRequired))
+        .map((t) => t.profileId) ?? [];
+
     const allProfiles = await sidecarClient.listProfiles().catch(() => [] as BrowserProfileDto[]);
-    const excludeProfileIds = allProfiles
+    const busyProfileIds = allProfiles
       .filter(
         (p) =>
           flowCoordinator.isProfileBusy(p.id, 'marketing') ||
@@ -4711,10 +5317,15 @@ async function runMktSchedulerTick(): Promise<void> {
       )
       .map((p) => p.id);
 
+    const excludeSet = new Set<number>([...busyProfileIds, ...pausedTodayIds, ...attentionProfileIds]);
+    const excludeProfileIds = Array.from(excludeSet);
+    if (!allowedProfileIds.some((id) => !excludeSet.has(id))) return;
+
     const rawDue = await sidecarClient.mktCheckDueSchedules({
       claimAttempt: false,
       includePlan: true,
       onePerProfile: true,
+      includeProfileIds: allowedProfileIds,
       excludeProfileIds
     });
     if (!rawDue.length || mktSchedulerEpoch !== startEpoch) return;
@@ -5164,7 +5775,7 @@ async function runPmAutoDeleteTick(): Promise<void> {
       if (
         profile.subaccountUser &&
         flowCoordinator.isSubaccountBusyInSlots(
-          ['marketing', 'xem_upload', 'xem_video', 'xem_live_video'],
+          ['marketing', 'xem_upload', 'xem_video', 'xem_live_video', 'xem_price_auction'],
           profile.subaccountUser
         )
       ) {
@@ -5519,10 +6130,21 @@ async function createMainWindow(): Promise<void> {
   tabManager = new TabManager(browserWindow, sessionManager, {
     onTabsChanged: (payload) => sendToRenderer('event:tabsChanged', payload),
     onLog: emitLog,
+    shouldStealFocusOnAttention: (tab, attention) => canStealFocusForAttention(tab, attention),
     onAttention: (tab, attention) => {
       const profileAction = flowCoordinator.getActionForProfile(tab.profileId, tab.lane);
       const suppressKey = loginAttentionSuppressKey(tab.profileId, tab.lane);
       const isLoginAttentionSuppressed = (suppressLoginAttentionCounts.get(suppressKey) ?? 0) > 0;
+      if (tab.profileId > 0 && tab.lane !== 'harvest') {
+        const tabProfile = tabManager?.getTab(tab.id)?.profile;
+        if (tabProfile) {
+          if (attention === 'verify') {
+            void checkTabVerifyAndMaybeOpenHotmail(tabProfile, tab.id, tab.url);
+          } else if (attention === 'login' && !isLoginAttentionSuppressed) {
+            verifyCodeHotmailWatcher?.watchTab(tabProfile, tab.id);
+          }
+        }
+      }
       if (
         !shouldAutoRevealBrowserOnAttention({
           attention,
@@ -5535,7 +6157,10 @@ async function createMainWindow(): Promise<void> {
       ) {
         return;
       }
-      revealBrowserWindow({ focus: true });
+      const stealFocus = canStealFocusForAttention(tab, attention);
+      if (stealFocus) {
+        revealBrowserWindow({ focus: true });
+      }
       const isXemModule = slotToModuleLane(tab.lane) === 'xem';
       const wasXem = isXemModule && flowCoordinator.laneHoldsProfile('xem', tab.profileId);
       const aborted = flowCoordinator.abortProfile(tab.profileId, attention, tab.lane);
@@ -5571,8 +6196,20 @@ async function createMainWindow(): Promise<void> {
             },
             isLoginFormVisible: async (tid) => {
               const wc = tabManager?.getWebContents(tid);
-              if (!wc) return true;
-              return execPageFn(wc, pageIsLoginForm).catch(() => true);
+              if (!wc || wc.isDestroyed()) return true;
+              const probe = await execPageFn(wc, pageProbeSellerLoginState).catch(() => null);
+              if (!probe) {
+                return execPageFn(wc, pageIsLoginForm).catch(() => true);
+              }
+              if (probe.hasVerifyCodeInput || probe.hasVerifyCodeText) {
+                tabManager?.setTabAttention(tid, 'verify');
+                const tabProfile = tabManager?.getTab(tid)?.profile;
+                if (tabProfile) {
+                  void openHotmailTabForProfile(tabProfile);
+                }
+                return true;
+              }
+              return probe.hasForm || probe.hasCaptchaWidget;
             },
             triggerSsoToShopList: async (pid, tid) => {
               const profile = await getRuntimeProfileById(pid, moduleLane);
@@ -5615,6 +6252,24 @@ async function createMainWindow(): Promise<void> {
     }
   });
 
+  verifyCodeHotmailWatcher = new VerifyCodeHotmailWatcher({
+    getTabState: (tid) => {
+      const wc = tabManager?.getWebContents(tid);
+      if (!wc || wc.isDestroyed()) return null;
+      return { url: wc.getURL(), destroyed: false };
+    },
+    probeTab: async (tid) => {
+      const wc = tabManager?.getWebContents(tid);
+      if (!wc || wc.isDestroyed()) return createEmptySellerLoginProbe();
+      return execPageFn(wc, pageProbeSellerLoginState).catch(() => createEmptySellerLoginProbe());
+    },
+    onVerifyCodeDetected: async (profile, tid) => {
+      tabManager?.setTabAttention(tid, 'verify');
+      await openHotmailTabForProfile(profile);
+    },
+    onLog: emitLog
+  });
+
   sidecarClient = new SidecarClient({
     info: (s, m) => emitLog('info', s, m),
     warn: (s, m) => emitLog('warn', s, m),
@@ -5637,6 +6292,7 @@ async function createMainWindow(): Promise<void> {
       stopOrdersAutoLoop();
       stopPmAutoDeleteWorker();
       flowCoordinator.abortAll();
+      verifyCodeHotmailWatcher?.cancelAll();
       tabManager?.destroyAll();
       closeSplashWindow();
       if (sidecarClient) {
@@ -5722,6 +6378,7 @@ app.whenReady().then(async () => {
     await runSmokeTest();
     return;
   }
+  getFileLogger()?.writeBanner(`App started v${app.getVersion()} pid=${process.pid}`);
   await createMainWindow();
 });
 
@@ -5734,6 +6391,7 @@ app.on('before-quit', async (event) => {
   stopOrdersAutoLoop();
   stopPmAutoDeleteWorker();
   flowCoordinator.abortAll();
+  verifyCodeHotmailWatcher?.cancelAll();
   tabManager?.destroyAll();
   if (sidecarClient) {
     event.preventDefault();

@@ -67,7 +67,7 @@ export interface LiveVideoTimings {
 
 export const DEFAULT_LIVE_VIDEO_TIMINGS: Readonly<LiveVideoTimings> = Object.freeze({
   dropzoneWaitMs: 30_000,
-  fileChooserWaitMs: 4_000,
+  fileChooserWaitMs: 8_000,
   uploadWaitMs: 180_000,
   detailWaitMs: 15_000,
   modalWaitMs: 15_000,
@@ -669,6 +669,10 @@ export function createIdleLiveVideoUploadStatus(): PmLiveVideoUploadRunStatusDto
     running: false,
     runId: null,
     profileId: null,
+    parallelCount: 1,
+    completedAccounts: 0,
+    activeProfileNames: [],
+    profileProgress: [],
     currentShopIndex: 0,
     totalShops: 0,
     currentBatchIndex: 0,
@@ -725,6 +729,7 @@ export interface LiveVideoDropzoneCheckResult {
   locked?: boolean;
   redirectedUrl?: string | null;
   reason?: string;
+  timedOutOnUploadRoute?: boolean;
 }
 
 export interface LiveVideoSelectFilesResult {
@@ -773,6 +778,10 @@ export interface LiveVideoPageIo {
   saveDetailAndReturnToList: (
     signal?: AbortSignal
   ) => Promise<{ ok: boolean; reason?: string }>;
+  cancelDetailAndReturn: (
+    mode: LiveVideoMode,
+    signal?: AbortSignal
+  ) => Promise<{ ok: boolean; returnedToList?: boolean; reason?: string }>;
   ensureTermsAccepted: (
     signal?: AbortSignal
   ) => Promise<{ ok: boolean; alreadyChecked: boolean; reason?: string }>;
@@ -841,6 +850,15 @@ export interface LiveVideoHistoryAdapter {
     target: PmLiveVideoShopTargetInput,
     items: Array<{ code: string; fileName: string; sheet?: string | null }>
   ) => void;
+  recordFailed?: (
+    target: PmLiveVideoShopTargetInput,
+    items: Array<{
+      code: string;
+      fileName: string;
+      reason: string;
+      sheet?: string | null;
+    }>
+  ) => void;
 }
 
 export interface LiveVideoShopDeps {
@@ -848,6 +866,9 @@ export interface LiveVideoShopDeps {
   files: PmLiveVideoFileEntryDto[];
   skippedFiles?: PmLiveVideoFileEntryDto[];
   onBatchPublished?: (items: Array<{ code: string; fileName: string }>) => void;
+  onItemsFailed?: (
+    items: Array<{ code: string; fileName: string; reason: string }>
+  ) => void;
   batchSize?: number;
   usingExcel?: boolean;
   defaultTitle?: string;
@@ -942,14 +963,29 @@ export async function runLiveVideoUploadForShop(
     });
   };
 
+  const failedBuffer: Array<{ code: string; fileName: string; reason: string }> = [];
+
+  const flushFailedBuffer = () => {
+    if (failedBuffer.length === 0) return;
+    const batch = failedBuffer.slice();
+    failedBuffer.length = 0;
+    try {
+      deps.onItemsFailed?.(batch);
+    } catch {
+      // do not abort active upload if failed history persistence fails
+    }
+  };
+
   const recordItem = (item: PmLiveVideoItemResultDto) => {
     shopProgress.items.push(item);
     if (item.status === 'published') {
       shopProgress.publishedVideos += 1;
     } else if (item.status === 'failed') {
       shopProgress.failedVideos += 1;
-      const errLine = `${item.fileName}: ${item.reason || 'Lỗi không xác định'}`;
+      const reason = item.reason || 'Lỗi không xác định';
+      const errLine = `${item.fileName}: ${reason}`;
       shopProgress.errorLines.push(errLine);
+      failedBuffer.push({ code: item.code, fileName: item.fileName, reason });
     }
   };
 
@@ -1024,6 +1060,7 @@ export async function runLiveVideoUploadForShop(
           reason: `Không mở được trang upload: ${msg}`
         });
       }
+      flushFailedBuffer();
       deps.onLog?.('error', 'live-video', `[${deps.target.label}] Lỗi mở trang upload: ${msg}`);
       continue;
     }
@@ -1034,10 +1071,85 @@ export async function runLiveVideoUploadForShop(
     emit(`[${deps.target.label}] Đợt ${curBatchIdx}/${batches.length}: chờ dropzone Chọn Video…`);
     const dropzoneRes = await deps.io.waitForDropzone(t.dropzoneWaitMs, deps.signal);
     if (checkGuard()) break;
-    const dz: LiveVideoDropzoneCheckResult =
+    let dz: LiveVideoDropzoneCheckResult =
       typeof dropzoneRes === 'boolean'
         ? { found: dropzoneRes, redirectedUrl: deps.io.getUrl() }
         : dropzoneRes;
+    if (
+      bIdx === 0 &&
+      shopProgress.publishedVideos === 0 &&
+      !dz.found &&
+      !dz.locked &&
+      dz.timedOutOnUploadRoute
+    ) {
+      deps.onLog?.(
+        'warn',
+        'live-video',
+        `[${deps.target.label}] Quá thời gian chờ khung Chọn Video — đang tải lại trang upload thử lại 1 lần…`
+      );
+      let retryNavFailed = false;
+      try {
+        await deps.io.navigateToUploadPage(deps.signal);
+      } catch (err) {
+        if (deps.signal?.aborted) {
+          aborted = true;
+          stopReason = 'Đã dừng bởi người dùng.';
+          break;
+        }
+        const msg = trunc((err as Error)?.message ?? err);
+        if (isHumanAuthError(msg)) {
+          needsHuman = true;
+          stopReason = msg;
+          break;
+        }
+        retryNavFailed = true;
+        const failReason = `Không mở lại được trang upload sau timeout dropzone: ${msg}`;
+        for (const f of batch) {
+          recordItem({
+            fileName: f.fileName,
+            code: f.code,
+            status: 'failed',
+            selectedProducts: 0,
+            captionUsed: '',
+            reason: failReason
+          });
+        }
+        flushFailedBuffer();
+        deps.onLog?.('error', 'live-video', `[${deps.target.label}] ${failReason}`);
+      }
+      if (retryNavFailed) break;
+      if (checkGuard()) break;
+
+      const retryDropzoneRes = await deps.io.waitForDropzone(t.dropzoneWaitMs, deps.signal);
+      if (checkGuard()) break;
+      dz =
+        typeof retryDropzoneRes === 'boolean'
+          ? { found: retryDropzoneRes, redirectedUrl: deps.io.getUrl() }
+          : retryDropzoneRes;
+
+      if (!dz.found && !dz.locked && dz.timedOutOnUploadRoute) {
+        const failReason =
+          dz.reason ||
+          `Quá thời gian chờ khung Chọn Video sau khi tải lại (đợt ${curBatchIdx}).`;
+        for (const f of batch) {
+          recordItem({
+            fileName: f.fileName,
+            code: f.code,
+            status: 'failed',
+            selectedProducts: 0,
+            captionUsed: '',
+            reason: failReason
+          });
+        }
+        flushFailedBuffer();
+        deps.onLog?.(
+          'error',
+          'live-video',
+          `[${deps.target.label}] ${failReason} (không đánh dấu bị khoá).`
+        );
+        break;
+      }
+    }
     if (!dz.found) {
       const redirectUrl = dz.redirectedUrl ?? deps.io.getUrl();
       const urlNote = formatRedirectUrlNote(redirectUrl, dz.reason);
@@ -1075,6 +1187,7 @@ export async function runLiveVideoUploadForShop(
           });
         }
       }
+      flushFailedBuffer();
       deps.onLog?.(
         'error',
         'live-video',
@@ -1127,6 +1240,7 @@ export async function runLiveVideoUploadForShop(
             });
           }
         }
+        flushFailedBuffer();
         deps.onLog?.(
           'warn',
           'live-video',
@@ -1145,6 +1259,7 @@ export async function runLiveVideoUploadForShop(
           reason
         });
       }
+      flushFailedBuffer();
       deps.onLog?.('error', 'live-video', `[${deps.target.label}] ${reason}`);
       continue;
     }
@@ -1201,6 +1316,7 @@ export async function runLiveVideoUploadForShop(
             });
           }
         }
+        flushFailedBuffer();
       }
     }
 
@@ -1217,6 +1333,7 @@ export async function runLiveVideoUploadForShop(
           reason
         });
       }
+      flushFailedBuffer();
       deps.onLog?.('error', 'live-video', `[${deps.target.label}] ${reason}`);
       continue;
     }
@@ -1261,6 +1378,7 @@ export async function runLiveVideoUploadForShop(
             captionUsed: '',
             reason: openRes.reason || 'Không mở được form "Thêm tiêu đề".'
           });
+          flushFailedBuffer();
           deps.onLog?.(
             'error',
             'live-video',
@@ -1281,6 +1399,7 @@ export async function runLiveVideoUploadForShop(
         !deps.usingExcel && Boolean(deps.useFirstProductNameAsTitle);
       let selectedProducts = 0;
       let firstProductName: string | null = null;
+      let productReason: string | undefined;
       let captionUsed = '';
       let note: string | undefined;
 
@@ -1298,17 +1417,12 @@ export async function runLiveVideoUploadForShop(
 
         selectedProducts = prodRes.ok ? Math.max(0, prodRes.selectedCount) : 0;
         firstProductName = prodRes.ok ? prodRes.firstProductName : null;
+        productReason = prodRes.reason;
         if (selectedProducts > 0) {
           deps.onLog?.(
             'info',
             'live-video',
             `[${deps.target.label}] ${file.fileName}: đã chọn ${selectedProducts} SP${firstProductName ? ` (đầu tiên: "${trunc(firstProductName, 60)}")` : ''}.`
-          );
-        } else {
-          deps.onLog?.(
-            'warn',
-            'live-video',
-            `[${deps.target.label}] ${file.fileName}: không tìm thấy SP khớp mã "${file.code}"${prodRes.reason ? ` (${prodRes.reason})` : ''} — vẫn tiếp tục với tiêu đề từ Excel.`
           );
         }
         return true;
@@ -1347,10 +1461,72 @@ export async function runLiveVideoUploadForShop(
 
       if (needsFirstProductForTitle) {
         if (!(await runSelectProducts())) break;
-        if (!(await runFillCaption())) break;
+        if (selectedProducts > 0) {
+          if (!(await runFillCaption())) break;
+        }
       } else {
         if (!(await runFillCaption())) break;
         if (!(await runSelectProducts())) break;
+      }
+
+      if (selectedProducts === 0) {
+        const baseReason = productReason || `Không tìm thấy sản phẩm nào khớp "${file.code}".`;
+        shopProgress.stepLabel = `Đợt ${curBatchIdx}/${batches.length} · Huỷ ${file.fileName}`;
+        emit(
+          `[${deps.target.label}] (${curVideoIdx}/${validFiles.length}) Không tìm thấy SP khớp mã "${file.code}" — bấm Hủy…`
+        );
+        deps.onLog?.(
+          'warn',
+          'live-video',
+          `[${deps.target.label}] ${file.fileName}: không tìm thấy SP khớp mã "${file.code}"${productReason ? ` (${productReason})` : ''} — bấm Hủy và xoá video khỏi danh sách.`
+        );
+        const cancelRes = await deps.io.cancelDetailAndReturn(mode, deps.signal);
+        if (checkGuard()) break;
+
+        let cleanupNote = '';
+        if (!cancelRes.ok) {
+          cleanupNote = cancelRes.reason || 'Không bấm Hủy & quay lại được danh sách video.';
+          deps.onLog?.('error', 'live-video', `[${deps.target.label}] ${file.fileName}: ${cleanupNote}`);
+        } else if (mode === 'multi' || cancelRes.returnedToList) {
+          shopProgress.stepLabel = `Đợt ${curBatchIdx}/${batches.length} · Xoá ${file.fileName}`;
+          emit(
+            `[${deps.target.label}] (${curVideoIdx}/${validFiles.length}) Đang xoá ${file.fileName} khỏi danh sách…`
+          );
+          const delRes = await deps.io
+            .removeFailedMultiRows([file.fileName], deps.signal)
+            .catch(() => ({ removed: [] as string[], remaining: [file.fileName] }));
+          if (checkGuard()) break;
+
+          const targetLower = file.fileName.toLowerCase();
+          const wasRemoved = delRes.removed.some((n) => n.toLowerCase() === targetLower);
+          if (wasRemoved) {
+            deps.onLog?.(
+              'info',
+              'live-video',
+              `[${deps.target.label}] ${file.fileName}: đã xoá video khỏi danh sách.`
+            );
+          } else {
+            cleanupNote = 'Không xoá được dòng video khỏi danh sách.';
+            deps.onLog?.('warn', 'live-video', `[${deps.target.label}] ${file.fileName}: ${cleanupNote}`);
+          }
+        } else {
+          deps.onLog?.(
+            'info',
+            'live-video',
+            `[${deps.target.label}] ${file.fileName}: đã huỷ tải lên video đơn.`
+          );
+        }
+
+        recordItem({
+          fileName: file.fileName,
+          code: file.code,
+          status: 'failed',
+          selectedProducts: 0,
+          captionUsed: '',
+          reason: cleanupNote ? `${baseReason} (${cleanupNote})` : baseReason
+        });
+        flushFailedBuffer();
+        continue;
       }
 
       // Bước 5c: Nếu multi thì Lưu và quay lại danh sách
@@ -1370,6 +1546,7 @@ export async function runLiveVideoUploadForShop(
             captionUsed,
             reason: saveRes.reason || 'Không lưu & quay lại được danh sách video.'
           });
+          flushFailedBuffer();
           deps.onLog?.(
             'error',
             'live-video',
@@ -1385,6 +1562,17 @@ export async function runLiveVideoUploadForShop(
     if (aborted || needsHuman) break;
 
     if (preparedForPublish.length === 0) {
+      const hasNextBatch = bIdx < batches.length - 1;
+      deps.onLog?.(
+        'info',
+        'live-video',
+        `[${deps.target.label}] Đợt ${curBatchIdx}/${batches.length}: không còn video nào sau khi lọc/xoá — đóng đợt tải lên này${hasNextBatch ? ` và chuyển sang đợt ${curBatchIdx + 1}/${batches.length}.` : '.'}`
+      );
+      if (hasNextBatch && t.batchPauseMs > 0 && !deps.signal?.aborted) {
+        shopProgress.stepLabel = `Nghỉ trước đợt ${curBatchIdx + 1}`;
+        emit(`[${deps.target.label}] Nghỉ trước đợt ${curBatchIdx + 1}/${batches.length}…`);
+        await sleep(t.batchPauseMs, deps.signal).catch(() => undefined);
+      }
       continue;
     }
 
@@ -1405,6 +1593,7 @@ export async function runLiveVideoUploadForShop(
           reason
         });
       }
+      flushFailedBuffer();
       deps.onLog?.('error', 'live-video', `[${deps.target.label}] ${reason}`);
       continue;
     }
@@ -1439,6 +1628,7 @@ export async function runLiveVideoUploadForShop(
           reason: stopReason
         });
       }
+      flushFailedBuffer();
       break;
     }
     if (checkGuard()) break;
@@ -1478,6 +1668,7 @@ export async function runLiveVideoUploadForShop(
           reason
         });
       }
+      flushFailedBuffer();
       deps.onLog?.('error', 'live-video', `[${deps.target.label}] ${reason}`);
     }
 
@@ -1519,6 +1710,7 @@ export async function runLiveVideoUploadForShop(
         : `Đã đăng ${shopProgress.publishedVideos}/${totalVideos} video (${shopProgress.batchesRun} đợt${shopProgress.failedVideos > 0 ? `, ${shopProgress.failedVideos} lỗi` : ''}).`;
   }
 
+  flushFailedBuffer();
   emit(`[${deps.target.label}] ${shopProgress.stepLabel}`);
   return {
     shopProgress: cloneShopProgress(shopProgress),
@@ -1941,6 +2133,20 @@ export async function executeLiveVideoUploadMultiShop(
         onBatchPublished: deps.history
           ? (items) => {
               deps.history!.recordPublished(
+                {
+                  ...targetWithProfile,
+                  sheet: shopRow.sheet ?? target.sheet ?? null
+                },
+                items.map((it) => ({
+                  ...it,
+                  sheet: shopRow.sheet ?? target.sheet ?? null
+                }))
+              );
+            }
+          : undefined,
+        onItemsFailed: deps.history?.recordFailed
+          ? (items) => {
+              deps.history!.recordFailed!(
                 {
                   ...targetWithProfile,
                   sheet: shopRow.sheet ?? target.sheet ?? null
@@ -2767,26 +2973,57 @@ export const buildScriptFindMultiRowDeleteBtn = (fileName: string) => `(() => {
   ${HELPER_NA_SOURCE}
   const group = _findMultiRowGroupByFile(${JSON.stringify(fileName)});
   if (!group) return null;
-  const btn = _pickInnermostAction(group.trs, (t, el) => {
+  const matchFn = (t, el) => {
     if (t !== "xoa" && t !== "delete") return false;
     const tag = String(el.tagName || "").toUpperCase();
     return tag === "DIV" || tag === "P" || tag === "SPAN" || tag === "A" || tag === "BUTTON" || el.getAttribute?.("role") === "button";
-  });
+  };
+  const lastVisibleTds = [];
+  for (const tr of group.trs || []) {
+    if (!tr || !tr.querySelectorAll) continue;
+    const tds = [...tr.querySelectorAll("td")].filter(_vis);
+    if (tds.length > 0) lastVisibleTds.push(tds[tds.length - 1]);
+  }
+  if (lastVisibleTds.length > 0) {
+    const inLast = _pickInnermostAction(lastVisibleTds, matchFn);
+    if (inLast) return _rect(inLast);
+  }
+  const btn = _pickInnermostAction(group.trs, matchFn);
   return btn ? _rect(btn) : null;
 })()`;
 
-const SCRIPT_FIND_CONFIRM_DELETE_BTN = `(() => {
+export const SCRIPT_FIND_CONFIRM_DELETE_BTN = `(() => {
   ${HELPER_NA_SOURCE}
-  const modals = [...document.querySelectorAll('.eds-modal, .eds-modal__box, [role="dialog"]')].filter((m) => {
-    if (!_vis(m)) return false;
-    return !_na(m.textContent).includes("xac nhan roi khoi");
+  const raw = [...document.querySelectorAll('.eds-modal, .eds-modal__box, [role="dialog"], [class*="modal"], [class*="dialog"]')].filter((m) => {
+    if (!m) return false;
+    const tag = String(m.tagName || "").toUpperCase();
+    if (tag === "BODY" || tag === "HTML" || !_vis(m)) return false;
+    const r = m.getBoundingClientRect();
+    if (!r || !(r.width >= 200 && r.height >= 100)) return false;
+    const t = _na(m.textContent);
+    return !t.includes("xac nhan roi khoi") && !t.includes("them san pham");
   });
-  const m = modals[modals.length - 1];
-  if (!m) return null;
-  const btn = _pickInnermostAction([m], (t, el) =>
-    _isActionTagOrBtn(el) && (t === "xac nhan" || t === "xoa" || t === "dong y")
-  );
-  return btn ? _rect(btn) : null;
+  const innermost = raw.filter((m) => !raw.some((other) => other !== m && m.contains && m.contains(other)));
+  const pool = innermost.length > 0 ? innermost : raw;
+  const preferred = pool.filter((m) => {
+    const t = _na(m.textContent);
+    return t.includes("xac nhan xoa") || t.includes("xoa video") || t.includes("khong the khoi phuc");
+  });
+  const targetPool = preferred.length > 0 ? preferred : pool;
+  for (let i = targetPool.length - 1; i >= 0; i--) {
+    const btn = _pickInnermostAction(
+      [targetPool[i]],
+      (t, el) => _isActionTagOrBtn(el) && (t === "xac nhan" || t === "xoa" || t === "dong y"),
+      (t, el) => {
+        const cls = String(el.className || el.getAttribute?.("class") || "").toLowerCase();
+        const isPrimary = cls.includes("primary") ? 0 : 1;
+        const labelRank = t === "xac nhan" ? 0 : 1;
+        return labelRank * 2 + isPrimary;
+      }
+    );
+    if (btn) return _rect(btn);
+  }
+  return null;
 })()`;
 
 const buildScriptRowExists = (fileName: string) => `(() => {
@@ -2893,6 +3130,21 @@ const SCRIPT_FIND_PRODUCT_MODAL = `(() => {
     searchRect: searchInput ? _rect(searchInput) : null,
     applyRect: applyBtn ? _rect(applyBtn) : null
   };
+})()`;
+
+const SCRIPT_FOCUS_PRODUCT_MODAL_SEARCH = `(() => {
+  ${HELPER_NA_SOURCE}
+  const modals = _findProductModals();
+  if (modals.length === 0) return false;
+  const m = modals[modals.length - 1];
+  const inputs = [...m.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"])')].filter(_vis);
+  const searchInput = inputs.find((inp) => {
+    const ph = _na(inp.getAttribute("placeholder") || "");
+    return ph.includes("tim kiem ten san pham") || ph.includes("tim kiem") || ph.includes("ten san pham");
+  }) || inputs[0];
+  if (!searchInput) return false;
+  searchInput.focus();
+  return true;
 })()`;
 
 const SCRIPT_READ_PRODUCT_MODAL_STATE = `(() => {
@@ -3064,13 +3316,18 @@ const SCRIPT_READ_CAPTION_VALUE = `(() => {
   return String(el.innerText || el.textContent || "");
 })()`;
 
-const SCRIPT_FIND_LEAVE_MODAL_CANCEL_BTN = `(() => {
+export const SCRIPT_FIND_LEAVE_MODAL_CANCEL_BTN = `(() => {
   ${HELPER_NA_SOURCE}
   const modals = [...document.querySelectorAll('.eds-modal, .eds-modal__box, [role="dialog"], [class*="modal"], [class*="dialog"]')].filter((m) => {
     if (!m) return false;
     const tag = String(m.tagName || "").toUpperCase();
     if (tag === "BODY" || tag === "HTML" || !_vis(m)) return false;
-    return _na(m.textContent).includes("xac nhan roi khoi");
+    const t = _na(m.textContent);
+    return (
+      t.includes("xac nhan roi khoi") ||
+      t.includes("huy va quay lai") ||
+      t.includes("huy dang video")
+    );
   });
   const m = modals[modals.length - 1];
   if (!m) return null;
@@ -3081,21 +3338,71 @@ const SCRIPT_FIND_LEAVE_MODAL_CANCEL_BTN = `(() => {
   return null;
 })()`;
 
-const SCRIPT_FIND_LEAVE_MODAL_CONFIRM_BTN = `(() => {
+export const SCRIPT_FIND_LEAVE_MODAL_CONFIRM_BTN = `(() => {
   ${HELPER_NA_SOURCE}
-  const modals = [...document.querySelectorAll('.eds-modal, .eds-modal__box, [role="dialog"], [class*="modal"], [class*="dialog"]')].filter((m) => {
+  const raw = [...document.querySelectorAll('.eds-modal, .eds-modal__box, [role="dialog"], [class*="modal"], [class*="dialog"]')].filter((m) => {
     if (!m) return false;
     const tag = String(m.tagName || "").toUpperCase();
     if (tag === "BODY" || tag === "HTML" || !_vis(m)) return false;
-    return _na(m.textContent).includes("xac nhan roi khoi");
+    const r = m.getBoundingClientRect();
+    if (!r || !(r.width >= 200 && r.height >= 100)) return false;
+    const t = _na(m.textContent);
+    if (t.includes("them san pham") || t.includes("xac nhan xoa") || t.includes("khong the khoi phuc")) {
+      return false;
+    }
+    return (
+      t.includes("xac nhan roi khoi") ||
+      t.includes("huy va quay lai") ||
+      t.includes("huy dang video") ||
+      t.includes("xac nhan huy") ||
+      t.includes("ban co chac chan muon huy") ||
+      t.includes("chua duoc luu") ||
+      t.includes("roi khoi trang")
+    );
   });
-  const m = modals[modals.length - 1];
-  if (!m) return null;
-  const btn = _pickInnermostAction([m], (t, el) => _isActionTagOrBtn(el) && (t === "xac nhan" || t === "dong y"));
-  return btn ? _rect(btn) : null;
+  const innermost = raw.filter((m) => !raw.some((other) => other !== m && m.contains && m.contains(other)));
+  const pool = innermost.length > 0 ? innermost : raw;
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const btn = _pickInnermostAction(
+      [pool[i]],
+      (t, el) => _isActionTagOrBtn(el) && (t === "xac nhan" || t === "dong y" || t === "roi khoi"),
+      (t) => (t === "xac nhan" ? 0 : 1)
+    );
+    if (btn) return _rect(btn);
+  }
+  return null;
 })()`;
 
-const SCRIPT_FIND_DETAIL_CANCEL_BTN = `(() => {
+const SCRIPT_FIND_GENERIC_CANCEL_CONFIRM_BTN = `(() => {
+  ${HELPER_NA_SOURCE}
+  const raw = [...document.querySelectorAll('.eds-modal, .eds-modal__box, [role="dialog"], [class*="modal"], [class*="dialog"]')].filter((m) => {
+    if (!m) return false;
+    const tag = String(m.tagName || "").toUpperCase();
+    if (tag === "BODY" || tag === "HTML" || !_vis(m)) return false;
+    const r = m.getBoundingClientRect();
+    if (!r || !(r.width >= 200 && r.height >= 100)) return false;
+    const t = _na(m.textContent);
+    if (t.includes("them san pham") || t.includes("xac nhan xoa") || t.includes("khong the khoi phuc")) {
+      return false;
+    }
+    return true;
+  });
+  const innermost = raw.filter((m) => !raw.some((other) => other !== m && m.contains && m.contains(other)));
+  const pool = innermost.length > 0 ? innermost : raw;
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const m = pool[i];
+    const cancelBtn = _pickInnermostAction([m], (t, el) => _isActionTagOrBtn(el) && _vis(el) && !_dis(el) && t === "huy");
+    const confirmBtn = _pickInnermostAction(
+      [m],
+      (t, el) => _isActionTagOrBtn(el) && _vis(el) && !_dis(el) && (t === "xac nhan" || t === "dong y"),
+      (t) => (t === "xac nhan" ? 0 : 1)
+    );
+    if (cancelBtn && confirmBtn) return _rect(confirmBtn);
+  }
+  return null;
+})()`;
+
+export const SCRIPT_FIND_DETAIL_CANCEL_BTN = `(() => {
   ${HELPER_NA_SOURCE}
   const root = document.body || document.documentElement;
   const btn = _pickInnermostAction(
@@ -3103,8 +3410,9 @@ const SCRIPT_FIND_DETAIL_CANCEL_BTN = `(() => {
     (t, el) => {
       if (_isInShellNav(el) || _isNavLink(el)) return false;
       if (el.closest?.('.eds-modal, .eds-modal__box, [role="dialog"]')) return false;
-      return _isActionTagOrBtn(el) && t === "huy";
-    }
+      return _isActionTagOrBtn(el) && (t === "huy" || t === "huy bo" || t === "cancel");
+    },
+    (t) => (t === "huy" ? 0 : 1)
   );
   return btn ? _rect(btn) : null;
 })()`;
@@ -3168,12 +3476,17 @@ const SCRIPT_IS_MULTI_LIST_VISIBLE = `(() => {
     return t.length <= 45 && t.includes("luu va quay lai danh sach");
   });
   if (hasSaveBtn) return false;
+  if (_findCaptionEditors().length > 0) return false;
+  if (_findChooseVideoBtn() !== null) return false;
   const txt = _na(document.body ? document.body.innerText : "");
-  return txt.includes("thoi gian dang bai") || txt.includes("tai video len") || txt.includes("san pham lien quan");
+  return (
+    txt.includes("thoi gian dang bai") ||
+    txt.includes("san pham lien quan") ||
+    _findMultiVideoRowGroups().length > 0
+  );
 })()`;
 
-export const buildScriptInspectTermsCheckbox = (preferDetailFooter = false) => `(() => {
-  ${HELPER_NA_SOURCE}
+const buildTermsCheckboxLookupSource = (preferDetailFooter: boolean) => `
   const preferDetail = ${preferDetailFooter ? 'true' : 'false'};
   const _hasCheckedCls = (el) => {
     const raw =
@@ -3219,7 +3532,34 @@ export const buildScriptInspectTermsCheckbox = (preferDetailFooter = false) => `
     const r = el.getBoundingClientRect();
     return Boolean(r && r.width > 0 && r.height > 0 && r.width <= 40 && r.height <= 40);
   };
+  const _buildIndicatorPool = ({ wrap, checkboxEl, inputEl }) => {
+    const indicatorSelectors = [
+      ".eds-checkbox__indicator",
+      '[class*="checkbox__indicator"]',
+      '[class*="checkbox-inner"]',
+      '[class*="checkbox__inner"]',
+      '[class*="checkbox-box"]'
+    ];
+    const indicatorPool = [];
+    for (const sel of indicatorSelectors) {
+      const hit = wrap.querySelector?.(sel);
+      if (hit) indicatorPool.push(hit);
+    }
+    if (checkboxEl && _isCompactBox(checkboxEl)) {
+      indicatorPool.push(checkboxEl);
+    }
+    if (checkboxEl?.querySelectorAll) {
+      for (const inner of checkboxEl.querySelectorAll("span, i, svg, div")) {
+        if (_isCompactBox(inner)) indicatorPool.push(inner);
+      }
+    }
+    if (inputEl) indicatorPool.push(inputEl);
+    if (checkboxEl) indicatorPool.push(checkboxEl);
+    return indicatorPool;
+  };
 
+  let chosen = null;
+  let lookupReason = "";
   const nodes = [...document.querySelectorAll("label, div, span, p")].filter((el) => {
     if (!_vis(el) || _isInShellNav(el)) return false;
     if (el.closest?.('.eds-modal, .eds-modal__box, [role="dialog"]')) return false;
@@ -3230,99 +3570,85 @@ export const buildScriptInspectTermsCheckbox = (preferDetailFooter = false) => `
     );
   });
   if (nodes.length === 0) {
-    return { found: false, reason: 'Không thấy dòng "Điều khoản dịch vụ Shopee Video".' };
-  }
+    lookupReason = 'Không thấy dòng "Điều khoản dịch vụ Shopee Video".';
+  } else {
+    nodes.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
 
-  nodes.sort((a, b) => (a.textContent || "").length - (b.textContent || "").length);
-
-  const candidates = [];
-  const seenKeys = new Set();
-  for (const textNode of nodes) {
-    let wrap = textNode;
-    let checkboxEl = null;
-    let inputEl = null;
-    for (
-      let depth = 0;
-      depth < 6 && wrap && wrap !== document.body && wrap !== document.documentElement;
-      depth++, wrap = wrap.parentElement
-    ) {
-      if (wrap.closest?.('.eds-modal, .eds-modal__box, [role="dialog"]')) {
-        wrap = null;
-        break;
+    const candidates = [];
+    const seenKeys = new Set();
+    for (const textNode of nodes) {
+      let wrap = textNode;
+      let checkboxEl = null;
+      let inputEl = null;
+      for (
+        let depth = 0;
+        depth < 6 && wrap && wrap !== document.body && wrap !== document.documentElement;
+        depth++, wrap = wrap.parentElement
+      ) {
+        if (wrap.closest?.('.eds-modal, .eds-modal__box, [role="dialog"]')) {
+          wrap = null;
+          break;
+        }
+        inputEl = wrap.querySelector?.('input[type="checkbox"]') || null;
+        checkboxEl = _isCheckboxEl(wrap)
+          ? wrap
+          : wrap.querySelector?.('.eds-checkbox, [role="checkbox"], [class*="checkbox"]') || null;
+        if (inputEl || checkboxEl) break;
       }
-      inputEl = wrap.querySelector?.('input[type="checkbox"]') || null;
-      checkboxEl = _isCheckboxEl(wrap)
-        ? wrap
-        : wrap.querySelector?.('.eds-checkbox, [role="checkbox"], [class*="checkbox"]') || null;
-      if (inputEl || checkboxEl) break;
-    }
-    if (!wrap || (!inputEl && !checkboxEl)) continue;
+      if (!wrap || (!inputEl && !checkboxEl)) continue;
 
-    const dedupeKey = checkboxEl || inputEl;
-    if (seenKeys.has(dedupeKey)) continue;
-    seenKeys.add(dedupeKey);
+      const dedupeKey = checkboxEl || inputEl;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
 
-    const checkNodes = [inputEl, checkboxEl, wrap];
-    const checked =
-      Boolean(inputEl && inputEl.checked) ||
-      checkNodes.some(
-        (n) => n && (n.getAttribute?.("aria-checked") === "true" || _hasCheckedCls(n))
-      );
+      const checkNodes = [inputEl, checkboxEl, wrap];
+      const checked =
+        Boolean(inputEl && inputEl.checked) ||
+        checkNodes.some(
+          (n) => n && (n.getAttribute?.("aria-checked") === "true" || _hasCheckedCls(n))
+        );
 
-    let inDetailFooter = false;
-    for (
-      let anc = wrap, d = 0;
-      anc && anc !== document.body && anc !== document.documentElement && d < 6;
-      anc = anc.parentElement, d++
-    ) {
-      if (_isFullPageWrapper(anc)) break;
-      const nt = _na(anc.textContent);
-      if (nt.length > 400) break;
-      if (nt.includes("luu va quay lai danh sach") || nt.includes("luu va quay lai")) {
-        inDetailFooter = true;
-        break;
+      let inDetailFooter = false;
+      for (
+        let anc = wrap, d = 0;
+        anc && anc !== document.body && anc !== document.documentElement && d < 6;
+        anc = anc.parentElement, d++
+      ) {
+        if (_isFullPageWrapper(anc)) break;
+        const nt = _na(anc.textContent);
+        if (nt.length > 400) break;
+        if (nt.includes("luu va quay lai danh sach") || nt.includes("luu va quay lai")) {
+          inDetailFooter = true;
+          break;
+        }
       }
+
+      candidates.push({ wrap, checkboxEl, inputEl, checked, inDetailFooter });
     }
 
-    candidates.push({ wrap, checkboxEl, inputEl, checked, inDetailFooter });
+    if (candidates.length === 0) {
+      lookupReason = "Không tìm thấy ô checkbox Điều khoản dịch vụ.";
+    } else {
+      chosen = preferDetail
+        ? candidates.find((c) => c.inDetailFooter) || candidates[0]
+        : candidates.find((c) => !c.inDetailFooter) || candidates[0];
+    }
   }
+`;
 
-  if (candidates.length === 0) {
-    return { found: false, reason: "Không tìm thấy ô checkbox Điều khoản dịch vụ." };
+export const buildScriptInspectTermsCheckbox = (preferDetailFooter = false) => `(() => {
+  ${HELPER_NA_SOURCE}
+  ${buildTermsCheckboxLookupSource(preferDetailFooter)}
+  if (!chosen) {
+    return { found: false, reason: lookupReason || "Không tìm thấy ô checkbox Điều khoản dịch vụ." };
   }
-
-  const chosen = preferDetail
-    ? candidates.find((c) => c.inDetailFooter) || candidates[0]
-    : candidates.find((c) => !c.inDetailFooter) || candidates[0];
 
   if (chosen.checked) {
     return { found: true, checked: true, rect: null };
   }
 
-  const { wrap, checkboxEl, inputEl } = chosen;
-  const indicatorSelectors = [
-    ".eds-checkbox__indicator",
-    '[class*="checkbox__indicator"]',
-    '[class*="checkbox-inner"]',
-    '[class*="checkbox__inner"]',
-    '[class*="checkbox-box"]'
-  ];
-  const indicatorPool = [];
-  for (const sel of indicatorSelectors) {
-    const hit = wrap.querySelector?.(sel);
-    if (hit) indicatorPool.push(hit);
-  }
-  if (checkboxEl && _isCompactBox(checkboxEl)) {
-    indicatorPool.push(checkboxEl);
-  }
-  if (checkboxEl?.querySelectorAll) {
-    for (const inner of checkboxEl.querySelectorAll("span, i, svg, div")) {
-      if (_isCompactBox(inner)) indicatorPool.push(inner);
-    }
-  }
-  if (inputEl) indicatorPool.push(inputEl);
-  if (checkboxEl) indicatorPool.push(checkboxEl);
-
+  const { wrap } = chosen;
+  const indicatorPool = _buildIndicatorPool(chosen);
   const indicator = indicatorPool.find(
     (ind) => ind && _vis(ind) && !ind.closest?.("a")
   );
@@ -3330,7 +3656,36 @@ export const buildScriptInspectTermsCheckbox = (preferDetailFooter = false) => `
     return { found: false, reason: "Không định vị được ô vuông checkbox Điều khoản." };
   }
 
-  const r = _rect(indicator);
+  const _resetHorizScroll = () => {
+    try { window.scrollTo?.(0, window.scrollY || 0); } catch {}
+    try {
+      if (document.documentElement && document.documentElement.scrollLeft > 0) {
+        document.documentElement.scrollLeft = 0;
+      }
+    } catch {}
+    try {
+      if (document.body && document.body.scrollLeft > 0) {
+        document.body.scrollLeft = 0;
+      }
+    } catch {}
+    try {
+      for (
+        let anc = wrap;
+        anc && anc !== document.body && anc !== document.documentElement;
+        anc = anc.parentElement
+      ) {
+        if (anc.scrollLeft > 0) anc.scrollLeft = 0;
+      }
+    } catch {}
+  };
+
+  _resetHorizScroll();
+  try {
+    indicator.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
+  } catch {}
+  _resetHorizScroll();
+
+  const r = indicator.getBoundingClientRect();
   if (!r || !(r.width > 0 && r.height > 0)) {
     return { found: false, reason: "Không định vị được ô vuông checkbox Điều khoản." };
   }
@@ -3346,11 +3701,56 @@ export const buildScriptInspectTermsCheckbox = (preferDetailFooter = false) => `
       reason: "Toạ độ checkbox trùng với thẻ link <a> — từ chối click để tránh mở trang điều khoản."
     };
   }
+  const vw = typeof window !== "undefined" ? (window.innerWidth || 0) : 0;
+  const vh = typeof window !== "undefined" ? (window.innerHeight || 0) : 0;
+  const isOffscreen =
+    clickX < 0 ||
+    clickY < 0 ||
+    (vw > 0 && clickX > vw) ||
+    (vh > 0 && clickY > vh);
+  const isCoveredByNav = Boolean(hit && _isInShellNav(hit));
+  const isCoveredByOther = Boolean(
+    hit &&
+    !(wrap.contains && wrap.contains(hit)) &&
+    !(hit.contains && hit.contains(indicator))
+  );
+  if (isOffscreen || isCoveredByNav || isCoveredByOther) {
+    return { found: true, checked: false, rect: null, obscured: true };
+  }
   return {
     found: true,
     checked: false,
     rect: { left: clickX - 1, top: clickY - 1, width: 2, height: 2 }
   };
+})()`;
+
+export const buildScriptDomClickTermsCheckbox = (preferDetailFooter = false) => `(() => {
+  ${HELPER_NA_SOURCE}
+  ${buildTermsCheckboxLookupSource(preferDetailFooter)}
+  if (!chosen) {
+    return { ok: false, alreadyChecked: false };
+  }
+  if (chosen.checked) {
+    return { ok: true, alreadyChecked: true };
+  }
+  const { checkboxEl, inputEl } = chosen;
+  const indicatorPool = _buildIndicatorPool(chosen);
+  const indicator = indicatorPool.find(
+    (ind) => ind && _vis(ind) && !ind.closest?.("a")
+  );
+  const safeTargets = [inputEl, indicator, checkboxEl].filter(
+    (el) => el && !el.closest?.("a") && typeof el.click === "function"
+  );
+  const target = safeTargets[0] || null;
+  if (!target) {
+    return { ok: false, alreadyChecked: false };
+  }
+  try {
+    target.click();
+    return { ok: true, alreadyChecked: false };
+  } catch {
+    return { ok: false, alreadyChecked: false };
+  }
 })()`;
 
 export const SCRIPT_INSPECT_TERMS_CHECKBOX = buildScriptInspectTermsCheckbox(false);
@@ -3791,7 +4191,8 @@ export function createWebContentsLiveVideoPageIo(
   wc: WebContents,
   tabManager: TabManager,
   tabId: string,
-  timings: Partial<LiveVideoTimings> = {}
+  timings: Partial<LiveVideoTimings> = {},
+  opts: { background?: boolean } = {}
 ): LiveVideoPageIo {
   const t: LiveVideoTimings = { ...DEFAULT_LIVE_VIDEO_TIMINGS, ...timings };
   const exec = async <T>(script: string): Promise<T> => {
@@ -3804,15 +4205,18 @@ export function createWebContentsLiveVideoPageIo(
     opts: { required: boolean; preferDetailFooter: boolean }
   ): Promise<{ ok: boolean; alreadyChecked: boolean; found: boolean; reason?: string }> => {
     const inspectScript = buildScriptInspectTermsCheckbox(opts.preferDetailFooter);
+    const domClickScript = buildScriptDomClickTermsCheckbox(opts.preferDetailFooter);
     const info = await exec<{
       found: boolean;
       checked?: boolean;
       rect?: DomRect | null;
+      obscured?: boolean;
       reason?: string;
     }>(inspectScript).catch((err) => ({
       found: false,
       checked: false,
       rect: null,
+      obscured: false,
       reason: trunc(err)
     }));
 
@@ -3831,72 +4235,188 @@ export function createWebContentsLiveVideoPageIo(
       return { ok: true, alreadyChecked: true, found: true };
     }
 
+    let obscured = Boolean(info.obscured);
     let clickRect = info.rect ?? null;
+    let lastAttemptUnclickable = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (signal?.aborted) {
         return { ok: false, alreadyChecked: false, found: true, reason: 'Đã dừng.' };
       }
-      if (!clickRect) {
-        return {
-          ok: false,
-          alreadyChecked: false,
-          found: true,
-          reason: 'Không có toạ độ hợp lệ để tick checkbox Điều khoản.'
-        };
+      if (obscured || !clickRect || attempt === 1) {
+        const domRes = await exec<{ ok: boolean; alreadyChecked?: boolean }>(domClickScript).catch(
+          () => ({ ok: false })
+        );
+        if (!domRes.ok && (obscured || !clickRect)) {
+          lastAttemptUnclickable = true;
+          continue;
+        }
+        lastAttemptUnclickable = false;
+      } else {
+        lastAttemptUnclickable = false;
+        await clickRectCenter(wc, clickRect);
       }
-      await clickRectCenter(wc, clickRect);
       await sleepOrReject(250, signal).catch(() => undefined);
 
       const after = await exec<{
         found: boolean;
         checked?: boolean;
         rect?: DomRect | null;
-      }>(inspectScript).catch(() => ({ found: false, checked: false, rect: null }));
+        obscured?: boolean;
+      }>(inspectScript).catch(() => ({
+        found: false,
+        checked: false,
+        rect: null,
+        obscured: false
+      }));
       if (after.checked) {
         return { ok: true, alreadyChecked: false, found: true };
       }
-      if (after.rect) {
-        clickRect = after.rect;
-      }
+      obscured = Boolean(after.obscured);
+      clickRect = after.rect ?? null;
     }
 
     return {
       ok: false,
       alreadyChecked: false,
       found: true,
-      reason: 'Đã bấm checkbox nhưng chưa thấy trạng thái đã tick.'
+      reason: lastAttemptUnclickable
+        ? 'Checkbox Điều khoản đang bị che hoặc không có toạ độ hợp lệ để tick.'
+        : 'Đã bấm checkbox nhưng chưa thấy trạng thái đã tick.'
+    };
+  };
+
+  const cancelDetailWithTimeout = async (
+    mode: LiveVideoMode,
+    maxWaitMs: number,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; returnedToList?: boolean; reason?: string }> => {
+    const findConfirmRect = async (): Promise<DomRect | null> => {
+      const leaveRect = await exec<DomRect | null>(SCRIPT_FIND_LEAVE_MODAL_CONFIRM_BTN).catch(
+        () => null
+      );
+      if (leaveRect) return leaveRect;
+      return exec<DomRect | null>(SCRIPT_FIND_GENERIC_CANCEL_CONFIRM_BTN).catch(() => null);
+    };
+
+    const checkExited = async (
+      allowDetailClosedCheck: boolean
+    ): Promise<{ exited: boolean; returnedToList: boolean }> => {
+      const multiBack = await exec<boolean>(SCRIPT_IS_MULTI_LIST_VISIBLE).catch(() => false);
+      if (multiBack) return { exited: true, returnedToList: true };
+      if (mode === 'single') {
+        const curUrl = wc.isDestroyed() ? '' : wc.getURL();
+        if (curUrl && !curUrl.includes('/video-upload/upload')) {
+          return { exited: true, returnedToList: false };
+        }
+        const dz = await exec<{ found?: boolean } | null>(SCRIPT_CHECK_DROPZONE).catch(() => null);
+        if (dz?.found === true) {
+          return { exited: true, returnedToList: false };
+        }
+        if (allowDetailClosedCheck) {
+          const detailOpen = await exec<boolean>(SCRIPT_IS_DETAIL_OPEN).catch(() => true);
+          if (detailOpen === false) {
+            return { exited: true, returnedToList: false };
+          }
+        }
+      }
+      return { exited: false, returnedToList: false };
+    };
+
+    let cancelClickedAt = 0;
+    let confirmClickedAt = 0;
+    let retriedCancel = false;
+
+    const existingConfirm = await findConfirmRect();
+    if (!existingConfirm) {
+      const findDeadline = Date.now() + Math.min(3_000, maxWaitMs);
+      let cancelRect: DomRect | null = null;
+      while (Date.now() <= findDeadline) {
+        if (signal?.aborted) {
+          return { ok: false, returnedToList: false, reason: 'Đã dừng bởi người dùng.' };
+        }
+        if (wc.isDestroyed()) {
+          return { ok: false, returnedToList: false, reason: 'Tab shop đã đóng.' };
+        }
+        const ex = await checkExited(false);
+        if (ex.exited) {
+          return { ok: true, returnedToList: ex.returnedToList };
+        }
+        cancelRect = await exec<DomRect | null>(SCRIPT_FIND_DETAIL_CANCEL_BTN).catch(() => null);
+        if (cancelRect) break;
+        if (Date.now() >= findDeadline) break;
+        await sleepOrReject(200, signal).catch(() => undefined);
+      }
+
+      if (!cancelRect) {
+        const ex = await checkExited(true);
+        if (ex.exited) {
+          return { ok: true, returnedToList: ex.returnedToList };
+        }
+        return {
+          ok: false,
+          returnedToList: false,
+          reason: 'Không tìm thấy nút "Hủy" trên trang chi tiết video.'
+        };
+      }
+
+      await clickRectCenter(wc, cancelRect).catch(() => undefined);
+      cancelClickedAt = Date.now();
+    }
+
+    const startMs = Date.now();
+    const waitDeadline = startMs + maxWaitMs;
+    const retryCancelAt = startMs + Math.round(maxWaitMs / 2);
+
+    while (Date.now() < waitDeadline) {
+      if (signal?.aborted) {
+        return { ok: false, returnedToList: false, reason: 'Đã dừng bởi người dùng.' };
+      }
+      if (wc.isDestroyed()) {
+        return { ok: false, returnedToList: false, reason: 'Tab shop đã đóng.' };
+      }
+
+      const confirmRect = await findConfirmRect();
+      if (confirmRect && (confirmClickedAt === 0 || Date.now() - confirmClickedAt >= 1_500)) {
+        await clickRectCenter(wc, confirmRect).catch(() => undefined);
+        confirmClickedAt = Date.now();
+        await sleepOrReject(250, signal).catch(() => undefined);
+        continue;
+      }
+
+      if (!confirmRect) {
+        const allowClosed =
+          confirmClickedAt > 0 || (cancelClickedAt > 0 && Date.now() - cancelClickedAt >= 600);
+        const ex = await checkExited(allowClosed);
+        if (ex.exited) {
+          return { ok: true, returnedToList: ex.returnedToList };
+        }
+      }
+
+      if (!retriedCancel && confirmClickedAt === 0 && Date.now() >= retryCancelAt) {
+        retriedCancel = true;
+        const retryCancelRect = await exec<DomRect | null>(SCRIPT_FIND_DETAIL_CANCEL_BTN).catch(
+          () => null
+        );
+        if (retryCancelRect) {
+          await clickRectCenter(wc, retryCancelRect).catch(() => undefined);
+          cancelClickedAt = Date.now();
+        }
+      }
+
+      await sleepOrReject(200, signal).catch(() => undefined);
+    }
+
+    return {
+      ok: false,
+      returnedToList: false,
+      reason: 'Đã bấm "Hủy" nhưng chưa thoát được form chi tiết video.'
     };
   };
 
   const tryExitDetailToList = async (signal?: AbortSignal): Promise<void> => {
-    const cancelRect = await exec<DomRect | null>(SCRIPT_FIND_DETAIL_CANCEL_BTN).catch(
-      () => null
+    await cancelDetailWithTimeout('multi', Math.min(3_000, t.listReturnWaitMs), signal).catch(
+      () => undefined
     );
-    if (!cancelRect || signal?.aborted) return;
-    await clickRectCenter(wc, cancelRect).catch(() => undefined);
-    const exitStep1Deadline = Date.now() + 1_500;
-    let confirmedLeave = false;
-    while (Date.now() < exitStep1Deadline && !signal?.aborted) {
-      const back = await exec<boolean>(SCRIPT_IS_MULTI_LIST_VISIBLE).catch(() => false);
-      if (back) break;
-      const confirmRect = await exec<DomRect | null>(SCRIPT_FIND_LEAVE_MODAL_CONFIRM_BTN).catch(
-        () => null
-      );
-      if (confirmRect) {
-        confirmedLeave = true;
-        await clickRectCenter(wc, confirmRect).catch(() => undefined);
-        break;
-      }
-      await sleepOrReject(200, signal).catch(() => undefined);
-    }
-    if (confirmedLeave && !signal?.aborted) {
-      const exitStep2Deadline = Date.now() + 1_500;
-      while (Date.now() < exitStep2Deadline && !signal?.aborted) {
-        const back = await exec<boolean>(SCRIPT_IS_MULTI_LIST_VISIBLE).catch(() => false);
-        if (back) break;
-        await sleepOrReject(200, signal).catch(() => undefined);
-      }
-    }
   };
 
   return {
@@ -3904,6 +4424,9 @@ export function createWebContentsLiveVideoPageIo(
       if (wc.isDestroyed()) throw new Error('Tab shop đã đóng.');
       await loadUrlSafe(wc, CREATOR_VIDEO_UPLOAD_URL, { timeoutMs: 30_000, signal });
       await tabManager.waitForTabFinishLoad(tabId, 30_000, signal).catch(() => undefined);
+      if (!opts.background) {
+        tabManager.activateTab?.(tabId, { force: true });
+      }
     },
     getUrl: () => (wc.isDestroyed() ? null : wc.getURL()),
     isDestroyed: () => wc.isDestroyed(),
@@ -3912,6 +4435,8 @@ export function createWebContentsLiveVideoPageIo(
       let offRouteSettledTicks = 0;
       let lockedSettledTicks = 0;
       let lastLockReason = '';
+      let lastOnUploadRoute = false;
+      let lastReadyState = '';
       while (Date.now() < deadline) {
         if (signal?.aborted || wc.isDestroyed()) return { found: false };
         const currentUrl = wc.getURL();
@@ -3926,6 +4451,10 @@ export function createWebContentsLiveVideoPageIo(
           pathname: string;
           reason?: string;
         } | null>(SCRIPT_CHECK_DROPZONE).catch(() => null);
+        if (res) {
+          lastOnUploadRoute = Boolean(res.onUploadRoute);
+          lastReadyState = res.readyState || '';
+        }
         if (res?.found) return { found: true };
         if (res?.locked) {
           lastLockReason = res.reason || 'không bấm được nút "Chọn Video"';
@@ -3974,10 +4503,21 @@ export function createWebContentsLiveVideoPageIo(
           reason: lastLockReason
         };
       }
-      return { found: false, redirectedUrl: wc.isDestroyed() ? null : wc.getURL() };
+      return {
+        found: false,
+        redirectedUrl: wc.isDestroyed() ? null : wc.getURL(),
+        timedOutOnUploadRoute: lastOnUploadRoute,
+        reason: lastOnUploadRoute
+          ? `Quá ${Math.round(timeoutMs / 1000)}s chờ khung Chọn Video tải xong (readyState=${lastReadyState || 'unknown'})`
+          : undefined
+      };
     },
-    selectVideoFiles: (filePaths, signal) =>
-      selectCreatorVideoFilesViaCdp(wc, filePaths, t.fileChooserWaitMs, signal),
+    selectVideoFiles: (filePaths, signal) => {
+      if (!opts.background) {
+        tabManager.activateTab?.(tabId, { force: true });
+      }
+      return selectCreatorVideoFilesViaCdp(wc, filePaths, t.fileChooserWaitMs, signal);
+    },
     waitForUploadViewReady: async (fileNames, timeoutMs, signal) => {
       const deadline = Date.now() + Math.max(2_000, timeoutMs);
       const script = buildScriptInspectUploadView(fileNames);
@@ -4037,26 +4577,109 @@ export function createWebContentsLiveVideoPageIo(
           remaining.push(fileName);
           continue;
         }
-        const delRect = await exec<DomRect | null>(
-          buildScriptFindMultiRowDeleteBtn(fileName)
-        ).catch(() => null);
-        if (!delRect) {
-          remaining.push(fileName);
-          continue;
-        }
-        await clickRectCenter(wc, delRect).catch(() => undefined);
-        await sleepOrReject(t.afterActionMs, signal).catch(() => undefined);
+        let wasRemoved = false;
 
-        const confirmRect = await exec<DomRect | null>(SCRIPT_FIND_CONFIRM_DELETE_BTN).catch(
-          () => null
-        );
-        if (confirmRect) {
-          await clickRectCenter(wc, confirmRect).catch(() => undefined);
-          await sleepOrReject(t.afterActionMs, signal).catch(() => undefined);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (signal?.aborted || wc.isDestroyed()) break;
+
+          const findDeadline = Date.now() + Math.min(3_000, t.listReturnWaitMs);
+          let delRect: DomRect | null = null;
+          let goneBeforeClick = false;
+          for (;;) {
+            if (signal?.aborted || wc.isDestroyed()) break;
+            const exists = await exec<boolean>(buildScriptRowExists(fileName)).catch(() => true);
+            if (!exists) {
+              goneBeforeClick = true;
+              break;
+            }
+            delRect = await exec<DomRect | null>(
+              buildScriptFindMultiRowDeleteBtn(fileName)
+            ).catch(() => null);
+            if (delRect || Date.now() >= findDeadline) break;
+            await sleepOrReject(200, signal).catch(() => undefined);
+          }
+
+          if (goneBeforeClick) {
+            wasRemoved = true;
+            break;
+          }
+
+          if (!delRect) {
+            const existsAfter = await exec<boolean>(buildScriptRowExists(fileName)).catch(() => true);
+            if (!existsAfter) {
+              wasRemoved = true;
+              break;
+            }
+            if (attempt === 0) {
+              await sleepOrReject(250, signal).catch(() => undefined);
+              continue;
+            }
+            break;
+          }
+
+          await clickRectCenter(wc, delRect).catch(() => undefined);
+
+          const confirmWaitDeadline = Date.now() + Math.min(4_000, t.modalWaitMs);
+          let confirmClickedAt = 0;
+          let goneWithoutConfirm = false;
+          while (Date.now() < confirmWaitDeadline) {
+            if (signal?.aborted || wc.isDestroyed()) break;
+            const exists = await exec<boolean>(buildScriptRowExists(fileName)).catch(() => true);
+            if (!exists) {
+              goneWithoutConfirm = true;
+              break;
+            }
+            const confirmRect = await exec<DomRect | null>(SCRIPT_FIND_CONFIRM_DELETE_BTN).catch(
+              () => null
+            );
+            if (confirmRect) {
+              await clickRectCenter(wc, confirmRect).catch(() => undefined);
+              confirmClickedAt = Date.now();
+              break;
+            }
+            await sleepOrReject(200, signal).catch(() => undefined);
+          }
+
+          if (goneWithoutConfirm) {
+            wasRemoved = true;
+            break;
+          }
+
+          if (confirmClickedAt > 0) {
+            const closeDeadline = Date.now() + Math.min(5_000, t.modalCloseWaitMs);
+            let retriedConfirm = false;
+            while (Date.now() < closeDeadline) {
+              if (signal?.aborted || wc.isDestroyed()) break;
+              const exists = await exec<boolean>(buildScriptRowExists(fileName)).catch(() => true);
+              if (!exists) {
+                wasRemoved = true;
+                break;
+              }
+              if (!retriedConfirm && Date.now() - confirmClickedAt >= 2_000) {
+                retriedConfirm = true;
+                const retryConfirm = await exec<DomRect | null>(
+                  SCRIPT_FIND_CONFIRM_DELETE_BTN
+                ).catch(() => null);
+                if (retryConfirm) {
+                  await clickRectCenter(wc, retryConfirm).catch(() => undefined);
+                }
+              }
+              await sleepOrReject(200, signal).catch(() => undefined);
+            }
+          }
+
+          if (wasRemoved) break;
+          const stillThere = await exec<boolean>(buildScriptRowExists(fileName)).catch(() => true);
+          if (!stillThere) {
+            wasRemoved = true;
+            break;
+          }
+          if (attempt === 0) {
+            await sleepOrReject(250, signal).catch(() => undefined);
+          }
         }
 
-        const stillThere = await exec<boolean>(buildScriptRowExists(fileName)).catch(() => false);
-        if (!stillThere) removed.push(fileName);
+        if (wasRemoved) removed.push(fileName);
         else remaining.push(fileName);
       }
       return { removed, remaining };
@@ -4164,6 +4787,7 @@ export function createWebContentsLiveVideoPageIo(
 
       // Click ô tìm kiếm, xoá cũ, gõ mã file, bấm Áp dụng (fallback Enter)
       await clickRectCenter(wc, modalInfo.searchRect);
+      await exec<boolean>(SCRIPT_FOCUS_PRODUCT_MODAL_SEARCH).catch(() => false);
       await trustedClearFocusedInput(wc);
       await trustedTypeText(wc, keyword, { minDelayMs: 20, maxDelayMs: 55, signal });
       await sleepOrReject(150, signal).catch(() => undefined);
@@ -4271,6 +4895,22 @@ export function createWebContentsLiveVideoPageIo(
           selectedCount += 1;
           await sleepOrReject(140, signal).catch(() => undefined);
         }
+      }
+
+      if (selectedCount === 0) {
+        const cancelRect = await exec<DomRect | null>(
+          buildScriptFindModalButton(['huy', 'dong', '__close__'])
+        ).catch(() => null);
+        if (cancelRect) {
+          await clickRectCenter(wc, cancelRect).catch(() => undefined);
+        }
+        await waitModalClose();
+        return {
+          ok: true,
+          selectedCount: 0,
+          firstProductName: null,
+          reason: `Không tìm thấy sản phẩm nào khớp "${keyword}".`
+        };
       }
 
       const confirmRect = await exec<DomRect | null>(
@@ -4420,6 +5060,9 @@ export function createWebContentsLiveVideoPageIo(
           : 'Đã bấm "Lưu và quay lại danh sách" nhưng chưa quay về bảng video.'
       };
     },
+    cancelDetailAndReturn: async (mode, signal) => {
+      return cancelDetailWithTimeout(mode, t.listReturnWaitMs, signal);
+    },
     ensureTermsAccepted: async (signal) => {
       const res = await ensureTermsChecked(signal, {
         required: true,
@@ -4514,6 +5157,7 @@ export interface RunLiveVideoUploadMultiShopOptions {
   onStatusChange: (status: PmLiveVideoUploadRunStatusDto) => void;
   onLog: (level: LogLevel, source: string, message: string) => void;
   signal: AbortSignal;
+  background?: boolean;
 }
 
 export async function runLiveVideoUploadMultiShop(
@@ -4576,7 +5220,9 @@ export async function runLiveVideoUploadMultiShop(
       if (!wc || wc.isDestroyed()) return null;
       const releaseLease = await acquireTrustedDebuggerLease(wc);
       return {
-        io: createWebContentsLiveVideoPageIo(wc, tabManager, tabId),
+        io: createWebContentsLiveVideoPageIo(wc, tabManager, tabId, {}, {
+          background: opts.background
+        }),
         dispose: () => {
           releaseLease();
         }

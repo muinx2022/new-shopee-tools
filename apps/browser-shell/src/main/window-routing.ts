@@ -158,3 +158,24 @@ export function shouldAutoRevealBrowserOnAttention(opts: {
   }
   return true;
 }
+
+export function shouldStealBrowserFocusOnAttention(opts: {
+  attention: 'verify' | 'login';
+  isLoginAttentionSuppressed?: boolean;
+  suppressLoginAttentionCount?: number;
+  profileAction: string | null;
+  lane: ProfileLane;
+  isHarvestLaneBusy: boolean;
+  profileId: number;
+  foregroundAutomationBusy: boolean;
+  foregroundAutomationModuleLane?: ProfileLane | null;
+}): boolean {
+  if (!shouldAutoRevealBrowserOnAttention(opts)) {
+    return false;
+  }
+  const activeLane = opts.foregroundAutomationModuleLane ?? 'xem';
+  if (opts.foregroundAutomationBusy && opts.lane !== activeLane) {
+    return false;
+  }
+  return true;
+}

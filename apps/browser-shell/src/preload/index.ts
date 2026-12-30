@@ -54,6 +54,7 @@ import type {
   PmLiveVideoClearHistoryInput,
   PmLiveVideoScanFolderInput,
   PmLiveVideoUploadRunInput,
+  PmPriceAuctionRunInput,
   PmProfileRowKeysJobInput,
   PmSaveShopExportConfigInput,
   PmStartExportInput,
@@ -234,8 +235,15 @@ const api: ShopeeShellApi = {
     getLiveVideoUploadHistory: () => ipcRenderer.invoke('productMan:getLiveVideoUploadHistory'),
     clearLiveVideoUploadHistory: (input?: PmLiveVideoClearHistoryInput) =>
       ipcRenderer.invoke('productMan:clearLiveVideoUploadHistory', input),
+    getLiveVideoFailedHistory: () => ipcRenderer.invoke('productMan:getLiveVideoFailedHistory'),
+    clearLiveVideoFailedHistory: (input?: PmLiveVideoClearHistoryInput) =>
+      ipcRenderer.invoke('productMan:clearLiveVideoFailedHistory', input),
     pickVideoFolder: (defaultPath?: string) =>
       ipcRenderer.invoke('productMan:pickVideoFolder', defaultPath),
+    startPriceAuction: (input: PmPriceAuctionRunInput) =>
+      ipcRenderer.invoke('productMan:startPriceAuction', input),
+    getPriceAuctionStatus: () => ipcRenderer.invoke('productMan:getPriceAuctionStatus'),
+    stopPriceAuction: () => ipcRenderer.invoke('productMan:stopPriceAuction'),
     getAutoDeleteWorkerStatus: () => ipcRenderer.invoke('productMan:getAutoDeleteWorkerStatus'),
     setAutoDeleteWorkerEnabled: (enabled: boolean) =>
       ipcRenderer.invoke('productMan:setAutoDeleteWorkerEnabled', enabled)
@@ -348,6 +356,8 @@ const api: ShopeeShellApi = {
   marketing: {
     getSettings: () => ipcRenderer.invoke('mkt:getSettings'),
     saveSettings: (input: MktGlobalSettingsDto) => ipcRenderer.invoke('mkt:saveSettings', input),
+    setAutoScheduleProfileIds: (profileIds: number[]) =>
+      ipcRenderer.invoke('mkt:setAutoScheduleProfileIds', profileIds),
     listProfiles: () => ipcRenderer.invoke('mkt:listProfiles'),
     importProfiles: () => ipcRenderer.invoke('mkt:importProfiles'),
     readShopList: (profileId: number) => ipcRenderer.invoke('mkt:readShopList', profileId),
@@ -432,6 +442,8 @@ const api: ShopeeShellApi = {
     ) => subscribe('event:sidecarStatus', cb),
     onMktStatusChanged: (cb: (status: MktRunStatusDto) => void) =>
       subscribe('event:mktStatusChanged', cb),
+    onMktSettingsChanged: (cb: (settings: MktGlobalSettingsDto) => void) =>
+      subscribe('event:mktSettingsChanged', cb),
     onMktLog: (cb: (entry: FlowLogEntry) => void) => subscribe('event:mktLog', cb),
     onHarvestStatusChanged: (cb: (status: HarvestRunStatusDto) => void) =>
       subscribe('event:harvestStatusChanged', cb),

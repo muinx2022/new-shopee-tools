@@ -171,7 +171,8 @@ public sealed record MktGlobalSettingsDto(
     int ParallelCount = 1,
     int RestMinSeconds = 180,
     int RestMaxSeconds = 300,
-    bool AutoScheduleEnabled = true);
+    bool AutoScheduleEnabled = false,
+    List<long>? AutoScheduleProfileIds = null);
 
 public sealed record MktProfileSummaryDto(
     long ProfileId,
@@ -387,7 +388,8 @@ public sealed record MktCheckDueSchedulesRequest(
     bool? IncludePlan = null,
     int? MaxItems = null,
     bool OnePerProfile = false,
-    IReadOnlyList<long>? ExcludeProfileIds = null);
+    IReadOnlyList<long>? ExcludeProfileIds = null,
+    IReadOnlyList<long>? IncludeProfileIds = null);
 
 public sealed record MktClaimAutoAttemptRequest(
     long ProfileId,

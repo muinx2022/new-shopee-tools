@@ -246,6 +246,8 @@ export function AccountInfoPanel({
   const [logLevelFilter, setLogLevelFilter] = useState<'all' | LogLevel>('all');
   const [clearedAfterByProfile, setClearedAfterByProfile] = useState<Record<number, string>>({});
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const [copiedField, setCopiedField] = useState<'email' | 'emailPass' | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   const syncedProfileUpdatedAtRef = useRef<{ id: number; updatedAt: string } | null>(null);
@@ -257,6 +259,10 @@ export function AccountInfoPanel({
   useEffect(() => {
     return () => {
       viewEpochRef.current += 1;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -332,6 +338,11 @@ export function AccountInfoPanel({
     setNotice(null);
     setShowEditPassword(false);
     setShowEditVerifyEmailPassword(false);
+    setCopiedField(null);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
     setManualShopOpen(false);
     setManualShopLogin('');
     setManualShopName('');
@@ -685,10 +696,10 @@ export function AccountInfoPanel({
         lane: 'xem',
         loginType: newLoginType,
         subaccountUser: autoSub || null,
-        password: newLoginType === 'subaccount' ? newPassword : '',
+        password: newPassword,
         phone: newPhone.trim(),
-        verifyEmail: newLoginType === 'subaccount' ? newVerifyEmail.trim() : '',
-        verifyEmailPassword: newLoginType === 'subaccount' ? newVerifyEmailPassword : '',
+        verifyEmail: newVerifyEmail.trim(),
+        verifyEmailPassword: newVerifyEmailPassword,
         proxyUrl: newProxyUrl.trim() || null,
         notes: newNotes.trim() || null
       });
@@ -1101,7 +1112,24 @@ export function AccountInfoPanel({
     }
   };
 
-  // --- Handlers: Logs ---
+  // --- Handlers: Logs & Secret copy ---
+  const handleCopySecret = async (field: 'email' | 'emailPass', value: string) => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedField((cur) => (cur === field ? null : cur));
+        copiedTimerRef.current = null;
+      }, 1500);
+    } catch {
+      onError('Không copy được vào clipboard.');
+    }
+  };
+
   const handleCopyLogs = async () => {
     const text = accountLogs
       .map((l) => `${formatLogTime(l.ts)} [${l.level.toUpperCase()}][${l.source}] ${l.message}`)
@@ -1174,17 +1202,23 @@ export function AccountInfoPanel({
             </div>
 
             <div className="mkt-cfg-grid">
-              {newLoginType === 'subaccount' && (
-                <div className="field">
-                  <label>Tài khoản phụ (Subaccount user)</label>
-                  <input
-                    className="input mono"
-                    value={newSubaccountUser}
-                    onChange={(e) => setNewSubaccountUser(e.target.value)}
-                    placeholder="Để trống sẽ tự lấy Tên nếu có dạng owner:staff"
-                  />
-                </div>
-              )}
+              <div className="field">
+                <label>
+                  {newLoginType === 'subaccount'
+                    ? 'Tài khoản phụ (Subaccount user)'
+                    : 'Tên đăng nhập Shopee (tuỳ chọn)'}
+                </label>
+                <input
+                  className="input mono"
+                  value={newSubaccountUser}
+                  onChange={(e) => setNewSubaccountUser(e.target.value)}
+                  placeholder={
+                    newLoginType === 'subaccount'
+                      ? 'Để trống sẽ tự lấy Tên nếu có dạng owner:staff'
+                      : 'Để trống sẽ dùng Tên tài khoản hoặc SĐT'
+                  }
+                />
+              </div>
               <div className="field">
                 <label>Số điện thoại</label>
                 <input
@@ -1196,66 +1230,59 @@ export function AccountInfoPanel({
               </div>
             </div>
 
-            {newLoginType === 'subaccount' && (
+            <div className="field">
+              <label>Mật khẩu Shopee</label>
+              <div className="acc-secret-field">
+                <input
+                  type={showNewPassword ? 'text' : 'password'}
+                  className="input mono"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Để trống sẽ bỏ qua tự động đăng nhập khi cần đăng nhập lại"
+                  autoComplete="off"
+                />
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => setShowNewPassword((v) => !v)}
+                >
+                  {showNewPassword ? 'Ẩn' : 'Hiện'}
+                </button>
+              </div>
+            </div>
+
+            <div className="mkt-cfg-grid">
               <div className="field">
-                <label>Mật khẩu Shopee</label>
+                <label>Email lấy mã xác nhận</label>
+                <input
+                  className="input mono"
+                  value={newVerifyEmail}
+                  onChange={(e) => setNewVerifyEmail(e.target.value)}
+                  placeholder="VD: verify@hotmail.com / outlook.com"
+                />
+              </div>
+              <div className="field">
+                <label>Mật khẩu email lấy mã xác nhận</label>
                 <div className="acc-secret-field">
                   <input
-                    type={showNewPassword ? 'text' : 'password'}
+                    type={showNewVerifyEmailPassword ? 'text' : 'password'}
                     className="input mono"
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Mật khẩu đăng nhập Subaccount (tuỳ chọn)"
+                    value={newVerifyEmailPassword}
+                    onChange={(e) => setNewVerifyEmailPassword(e.target.value)}
+                    placeholder="Mật khẩu hộp thư lấy mã xác nhận"
                     autoComplete="off"
                   />
                   <button
                     type="button"
                     className="btn btn-xs"
-                    onClick={() => setShowNewPassword((v) => !v)}
+                    onClick={() => setShowNewVerifyEmailPassword((v) => !v)}
                   >
-                    {showNewPassword ? 'Ẩn' : 'Hiện'}
+                    {showNewVerifyEmailPassword ? 'Ẩn' : 'Hiện'}
                   </button>
                 </div>
               </div>
-            )}
+            </div>
           </section>
-
-          {newLoginType === 'subaccount' && (
-            <section className="card">
-              <div className="card-title">EMAIL XÁC MINH</div>
-              <div className="mkt-cfg-grid">
-                <div className="field">
-                  <label>Email xác minh</label>
-                  <input
-                    className="input mono"
-                    value={newVerifyEmail}
-                    onChange={(e) => setNewVerifyEmail(e.target.value)}
-                    placeholder="VD: verify@outlook.com"
-                  />
-                </div>
-                <div className="field">
-                  <label>Mật khẩu email xác minh</label>
-                  <div className="acc-secret-field">
-                    <input
-                      type={showNewVerifyEmailPassword ? 'text' : 'password'}
-                      className="input mono"
-                      value={newVerifyEmailPassword}
-                      onChange={(e) => setNewVerifyEmailPassword(e.target.value)}
-                      placeholder="Mật khẩu hộp thư xác minh"
-                      autoComplete="off"
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => setShowNewVerifyEmailPassword((v) => !v)}
-                    >
-                      {showNewVerifyEmailPassword ? 'Ẩn' : 'Hiện'}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </section>
-          )}
 
           <section className="card">
             <div className="card-title">PROXY &amp; GHI CHÚ</div>
@@ -1472,15 +1499,46 @@ export function AccountInfoPanel({
                 ? 'Tài khoản đang cần xác minh thủ công (/verify).'
                 : 'Tài khoản đang cần đăng nhập lại.'}
             </span>
-            {attentionTab && (
-              <button
-                type="button"
-                className="btn btn-xs btn-shopee"
-                onClick={() => void api.browser.activateTab(attentionTab.id)}
-              >
-                Mở tab cần xử lý
-              </button>
-            )}
+            <div className="row" style={{ gap: 6 }}>
+              {accountAttention === 'verify' && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={!sidecarConnected}
+                  onClick={() =>
+                    void api.browser.openUrl(
+                      selectedProfile.id,
+                      'https://hotmail.com',
+                      attentionTab?.lane ?? 'xem'
+                    )
+                  }
+                >
+                  Mở Hotmail
+                </button>
+              )}
+              {accountAttention === 'login' && Boolean(selectedProfile.password?.trim()) && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={
+                    !sidecarConnected ||
+                    Boolean(laneBusyMap ? laneBusyMap[attentionTab?.lane ?? 'xem'] : isLaneBusy)
+                  }
+                  onClick={() => handleOpenBrowser(attentionTab?.lane ?? 'xem')}
+                >
+                  Tự đăng nhập
+                </button>
+              )}
+              {attentionTab && (
+                <button
+                  type="button"
+                  className="btn btn-xs btn-shopee"
+                  onClick={() => void api.browser.activateTab(attentionTab.id)}
+                >
+                  Mở tab cần xử lý
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -1581,7 +1639,11 @@ export function AccountInfoPanel({
 
             <div className="mkt-cfg-grid">
               <div className="field">
-                <label>Tài khoản phụ (Subaccount user)</label>
+                <label>
+                  {editLoginType === 'subaccount'
+                    ? 'Tài khoản phụ (Subaccount user)'
+                    : 'Tên đăng nhập Shopee (tuỳ chọn)'}
+                </label>
                 <input
                   className="input mono"
                   value={editSubaccountUser}
@@ -1589,7 +1651,11 @@ export function AccountInfoPanel({
                     setEditSubaccountUser(e.target.value);
                     setProfileDirty(true);
                   }}
-                  placeholder="VD: main_acc:sub01"
+                  placeholder={
+                    editLoginType === 'subaccount'
+                      ? 'VD: main_acc:sub01'
+                      : 'Để trống sẽ dùng Tên tài khoản hoặc SĐT'
+                  }
                 />
               </div>
               <div className="field">
@@ -1606,31 +1672,96 @@ export function AccountInfoPanel({
               </div>
             </div>
 
-            {editLoginType === 'subaccount' && (
+            <div className="field">
+              <label>Mật khẩu Shopee</label>
+              <div className="acc-secret-field">
+                <input
+                  type={showEditPassword ? 'text' : 'password'}
+                  className="input mono"
+                  value={editPassword}
+                  onChange={(e) => {
+                    setEditPassword(e.target.value);
+                    setProfileDirty(true);
+                  }}
+                  placeholder="Để trống sẽ bỏ qua tự động đăng nhập khi cần đăng nhập lại"
+                  autoComplete="off"
+                />
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => setShowEditPassword((v) => !v)}
+                >
+                  {showEditPassword ? 'Ẩn' : 'Hiện'}
+                </button>
+              </div>
+            </div>
+
+            <div className="mkt-cfg-grid">
               <div className="field">
-                <label>Mật khẩu Shopee</label>
+                <label>Email lấy mã xác nhận</label>
                 <div className="acc-secret-field">
                   <input
-                    type={showEditPassword ? 'text' : 'password'}
                     className="input mono"
-                    value={editPassword}
+                    value={editVerifyEmail}
                     onChange={(e) => {
-                      setEditPassword(e.target.value);
+                      setEditVerifyEmail(e.target.value);
                       setProfileDirty(true);
                     }}
-                    placeholder="Nhập mật khẩu Shopee (tùy chọn)"
+                    placeholder="VD: verify@hotmail.com / outlook.com"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={!editVerifyEmail.trim()}
+                    onClick={() => void handleCopySecret('email', editVerifyEmail.trim())}
+                  >
+                    {copiedField === 'email' ? 'Đã copy' : 'Copy'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={!sidecarConnected}
+                    title="Mở https://hotmail.com trong trình duyệt của tài khoản này"
+                    onClick={() =>
+                      void api.browser.openUrl(selectedProfile.id, 'https://hotmail.com', 'xem')
+                    }
+                  >
+                    Hotmail
+                  </button>
+                </div>
+              </div>
+              <div className="field">
+                <label>Mật khẩu email lấy mã xác nhận</label>
+                <div className="acc-secret-field">
+                  <input
+                    type={showEditVerifyEmailPassword ? 'text' : 'password'}
+                    className="input mono"
+                    value={editVerifyEmailPassword}
+                    onChange={(e) => {
+                      setEditVerifyEmailPassword(e.target.value);
+                      setProfileDirty(true);
+                    }}
+                    placeholder="Mật khẩu hộp thư lấy mã xác nhận"
                     autoComplete="off"
                   />
                   <button
                     type="button"
                     className="btn btn-xs"
-                    onClick={() => setShowEditPassword((v) => !v)}
+                    onClick={() => setShowEditVerifyEmailPassword((v) => !v)}
                   >
-                    {showEditPassword ? 'Ẩn' : 'Hiện'}
+                    {showEditVerifyEmailPassword ? 'Ẩn' : 'Hiện'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={!editVerifyEmailPassword}
+                    onClick={() => void handleCopySecret('emailPass', editVerifyEmailPassword)}
+                  >
+                    {copiedField === 'emailPass' ? 'Đã copy' : 'Copy'}
                   </button>
                 </div>
               </div>
-            )}
+            </div>
           </section>
 
           {/* Card 2: COOKIE ĐĂNG NHẬP & PHIÊN TRÌNH DUYỆT */}
@@ -1729,51 +1860,7 @@ export function AccountInfoPanel({
             </div>
           </section>
 
-          {/* Card 3: EMAIL XÁC MINH (subaccount only) */}
-          {editLoginType === 'subaccount' && (
-            <section className="card">
-              <div className="card-title">EMAIL XÁC MINH</div>
-              <div className="mkt-cfg-grid">
-                <div className="field">
-                  <label>Email xác minh (Hotmail / Outlook)</label>
-                  <input
-                    className="input mono"
-                    value={editVerifyEmail}
-                    onChange={(e) => {
-                      setEditVerifyEmail(e.target.value);
-                      setProfileDirty(true);
-                    }}
-                    placeholder="VD: verify@outlook.com"
-                  />
-                </div>
-                <div className="field">
-                  <label>Mật khẩu email xác minh</label>
-                  <div className="acc-secret-field">
-                    <input
-                      type={showEditVerifyEmailPassword ? 'text' : 'password'}
-                      className="input mono"
-                      value={editVerifyEmailPassword}
-                      onChange={(e) => {
-                        setEditVerifyEmailPassword(e.target.value);
-                        setProfileDirty(true);
-                      }}
-                      placeholder="Mật khẩu hộp thư xác minh"
-                      autoComplete="off"
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => setShowEditVerifyEmailPassword((v) => !v)}
-                    >
-                      {showEditVerifyEmailPassword ? 'Ẩn' : 'Hiện'}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </section>
-          )}
-
-          {/* Card 4: PROXY & GHI CHÚ */}
+          {/* Card 3: PROXY & GHI CHÚ */}
           <section className="card">
             <div className="card-title">PROXY &amp; GHI CHÚ</div>
             <div className="field">

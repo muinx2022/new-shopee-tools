@@ -3,8 +3,12 @@ import { dirname } from 'node:path';
 import {
   buildLiveVideoShopHistoryKeys,
   normalizeLiveVideoCodeKey,
+  type PmLiveVideoClearFailedResultDto,
   type PmLiveVideoClearHistoryInput,
   type PmLiveVideoClearHistoryResultDto,
+  type PmLiveVideoFailedEntryDto,
+  type PmLiveVideoFailedHistorySnapshotDto,
+  type PmLiveVideoFailedShopSummaryDto,
   type PmLiveVideoFileEntryDto,
   type PmLiveVideoHistoryShopKeyInput,
   type PmLiveVideoUploadHistorySnapshotDto
@@ -17,10 +21,20 @@ export interface LiveVideoHistoryEntry {
   uploadedAt: string;
 }
 
+export interface LiveVideoFailedEntry {
+  code: string;
+  fileName: string;
+  sheet?: string | null;
+  reason: string;
+  failedAt: string;
+}
+
 export interface LiveVideoShopHistoryBucket {
   label?: string;
+  profileName?: string;
   updatedAt: string;
   videos: Record<string, LiveVideoHistoryEntry>;
+  failedVideos?: Record<string, LiveVideoFailedEntry>;
 }
 
 export interface LiveVideoHistoryFileData {
@@ -74,10 +88,27 @@ export class LiveVideoUploadHistoryStore {
             };
           }
         }
+        const rawFailed = (bucket as Partial<LiveVideoShopHistoryBucket>).failedVideos;
+        const failedVideos: Record<string, LiveVideoFailedEntry> = {};
+        if (rawFailed && typeof rawFailed === 'object' && !Array.isArray(rawFailed)) {
+          for (const [fKey, entry] of Object.entries(rawFailed)) {
+            const normKey = normalizeLiveVideoCodeKey(fKey);
+            if (!normKey || !entry || typeof entry !== 'object') continue;
+            failedVideos[normKey] = {
+              code: String(entry.code ?? fKey),
+              fileName: String(entry.fileName ?? `${fKey}.mp4`),
+              ...(entry.sheet !== undefined ? { sheet: entry.sheet } : {}),
+              reason: String(entry.reason ?? 'Lỗi không xác định').trim() || 'Lỗi không xác định',
+              failedAt: String(entry.failedAt ?? '')
+            };
+          }
+        }
         shops[key] = {
           ...(typeof bucket.label === 'string' ? { label: bucket.label } : {}),
+          ...(typeof bucket.profileName === 'string' ? { profileName: bucket.profileName } : {}),
           updatedAt: String(bucket.updatedAt ?? ''),
-          videos
+          videos,
+          ...(Object.keys(failedVideos).length > 0 ? { failedVideos } : {})
         };
       }
       this.data = { version: 1, shops };
@@ -148,15 +179,20 @@ export class LiveVideoUploadHistoryStore {
   }
 
   recordPublished(
-    target: PmLiveVideoHistoryShopKeyInput & { label?: string; sheet?: string | null },
+    target: PmLiveVideoHistoryShopKeyInput & {
+      label?: string;
+      profileName?: string;
+      sheet?: string | null;
+    },
     items: Array<{ code: string; fileName: string; sheet?: string | null }>,
     nowIso?: string
   ): number {
     if (!Array.isArray(items) || items.length === 0) return 0;
     const data = this.ensureLoaded();
-    const { primaryKey } = buildLiveVideoShopHistoryKeys(target);
+    const { primaryKey, lookupKeys } = buildLiveVideoShopHistoryKeys(target);
     const ts = nowIso ?? new Date().toISOString();
     const existing = data.shops[primaryKey] ?? { updatedAt: ts, videos: {} };
+    const recordedKeys: string[] = [];
     let recorded = 0;
 
     for (const item of items) {
@@ -169,12 +205,87 @@ export class LiveVideoUploadHistoryStore {
         ...(sheet !== undefined ? { sheet } : {}),
         uploadedAt: ts
       };
+      recordedKeys.push(normKey);
       recorded += 1;
     }
 
     if (recorded === 0) return 0;
     if (target.label) {
       existing.label = target.label;
+    }
+    if (target.profileName) {
+      existing.profileName = target.profileName;
+    }
+    existing.updatedAt = ts;
+    data.shops[primaryKey] = existing;
+
+    for (const key of lookupKeys) {
+      const bucket = data.shops[key];
+      if (!bucket?.failedVideos) continue;
+      for (const normKey of recordedKeys) {
+        if (normKey in bucket.failedVideos) {
+          delete bucket.failedVideos[normKey];
+        }
+      }
+      if (Object.keys(bucket.failedVideos).length === 0) {
+        delete bucket.failedVideos;
+      }
+      if (
+        key !== primaryKey &&
+        Object.keys(bucket.videos ?? {}).length === 0 &&
+        !bucket.failedVideos
+      ) {
+        delete data.shops[key];
+      }
+    }
+
+    this.save();
+    return recorded;
+  }
+
+  recordFailed(
+    target: PmLiveVideoHistoryShopKeyInput & {
+      label?: string;
+      profileName?: string;
+      sheet?: string | null;
+    },
+    items: Array<{
+      code: string;
+      fileName: string;
+      reason: string;
+      sheet?: string | null;
+    }>,
+    nowIso?: string
+  ): number {
+    if (!Array.isArray(items) || items.length === 0) return 0;
+    const data = this.ensureLoaded();
+    const { primaryKey } = buildLiveVideoShopHistoryKeys(target);
+    const ts = nowIso ?? new Date().toISOString();
+    const existing = data.shops[primaryKey] ?? { updatedAt: ts, videos: {} };
+    const failedVideos = existing.failedVideos ?? {};
+    let recorded = 0;
+
+    for (const item of items) {
+      const normKey = normalizeLiveVideoCodeKey(item.code || item.fileName);
+      if (!normKey) continue;
+      const sheet = item.sheet !== undefined ? item.sheet : target.sheet;
+      failedVideos[normKey] = {
+        code: item.code || normKey,
+        fileName: item.fileName || `${normKey}.mp4`,
+        ...(sheet !== undefined ? { sheet } : {}),
+        reason: String(item.reason || 'Lỗi không xác định').trim() || 'Lỗi không xác định',
+        failedAt: ts
+      };
+      recorded += 1;
+    }
+
+    if (recorded === 0) return 0;
+    existing.failedVideos = failedVideos;
+    if (target.label) {
+      existing.label = target.label;
+    }
+    if (target.profileName) {
+      existing.profileName = target.profileName;
     }
     existing.updatedAt = ts;
     data.shops[primaryKey] = existing;
@@ -199,19 +310,77 @@ export class LiveVideoUploadHistoryStore {
     return { totalShops, totalVideos, codesByShopKey };
   }
 
+  getFailedSnapshot(): PmLiveVideoFailedHistorySnapshotDto {
+    const data = this.ensureLoaded();
+    const shops: PmLiveVideoFailedShopSummaryDto[] = [];
+    let totalVideos = 0;
+
+    for (const [shopKey, bucket] of Object.entries(data.shops)) {
+      const failedMap = bucket?.failedVideos;
+      if (!failedMap) continue;
+      const rawEntries = Object.values(failedMap);
+      if (rawEntries.length === 0) continue;
+
+      const shopLabel = bucket.label || shopKey;
+      const profileName = bucket.profileName ?? null;
+      const entries: PmLiveVideoFailedEntryDto[] = rawEntries
+        .map((entry) => ({
+          shopKey,
+          shopLabel,
+          profileName,
+          code: entry.code,
+          fileName: entry.fileName,
+          sheet: entry.sheet ?? null,
+          reason: entry.reason,
+          failedAt: entry.failedAt
+        }))
+        .sort((a, b) => {
+          const timeCmp = b.failedAt.localeCompare(a.failedAt);
+          if (timeCmp !== 0) return timeCmp;
+          return a.code.localeCompare(b.code, 'vi', { numeric: true, sensitivity: 'base' });
+        });
+
+      totalVideos += entries.length;
+      shops.push({
+        shopKey,
+        shopLabel,
+        profileName,
+        sheet: entries[0]?.sheet ?? null,
+        failedCount: entries.length,
+        updatedAt: bucket.updatedAt || entries[0]?.failedAt || '',
+        entries
+      });
+    }
+
+    shops.sort((a, b) => {
+      const timeCmp = b.updatedAt.localeCompare(a.updatedAt);
+      if (timeCmp !== 0) return timeCmp;
+      return a.shopLabel.localeCompare(b.shopLabel, 'vi', { numeric: true, sensitivity: 'base' });
+    });
+
+    return {
+      totalShops: shops.length,
+      totalVideos,
+      shops
+    };
+  }
+
   clear(input?: PmLiveVideoClearHistoryInput): PmLiveVideoClearHistoryResultDto {
     const data = this.ensureLoaded();
     if (!input || input.all === true) {
       let removedShops = 0;
       let removedVideos = 0;
-      for (const bucket of Object.values(data.shops)) {
+      for (const [key, bucket] of Object.entries(data.shops)) {
         const count = Object.keys(bucket?.videos ?? {}).length;
         if (count > 0) {
           removedShops += 1;
           removedVideos += count;
+          bucket.videos = {};
+        }
+        if (Object.keys(bucket?.failedVideos ?? {}).length === 0) {
+          delete data.shops[key];
         }
       }
-      data.shops = {};
       if (removedShops > 0 || removedVideos > 0) {
         this.save();
       }
@@ -239,9 +408,13 @@ export class LiveVideoUploadHistoryStore {
       if (count > 0) {
         removedShops += 1;
         removedVideos += count;
+        bucket.videos = {};
+        changed = true;
       }
-      delete data.shops[key];
-      changed = true;
+      if (Object.keys(bucket.failedVideos ?? {}).length === 0) {
+        delete data.shops[key];
+        changed = true;
+      }
     }
 
     if (changed) {
@@ -252,6 +425,72 @@ export class LiveVideoUploadHistoryStore {
       removedShops,
       removedVideos,
       snapshot: this.getSnapshot()
+    };
+  }
+
+  clearFailed(input?: PmLiveVideoClearHistoryInput): PmLiveVideoClearFailedResultDto {
+    const data = this.ensureLoaded();
+    if (!input || input.all === true) {
+      let removedShops = 0;
+      let removedVideos = 0;
+      let changed = false;
+      for (const [key, bucket] of Object.entries(data.shops)) {
+        const count = Object.keys(bucket?.failedVideos ?? {}).length;
+        if (count > 0) {
+          removedShops += 1;
+          removedVideos += count;
+          delete bucket.failedVideos;
+          changed = true;
+        }
+        if (Object.keys(bucket?.videos ?? {}).length === 0 && !bucket?.failedVideos) {
+          delete data.shops[key];
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.save();
+      }
+      return {
+        removedShops,
+        removedVideos,
+        snapshot: this.getFailedSnapshot()
+      };
+    }
+
+    const keysToDelete = new Set<string>();
+    for (const target of input.targets ?? []) {
+      for (const key of buildLiveVideoShopHistoryKeys(target).lookupKeys) {
+        keysToDelete.add(key);
+      }
+    }
+
+    let removedShops = 0;
+    let removedVideos = 0;
+    let changed = false;
+    for (const key of keysToDelete) {
+      const bucket = data.shops[key];
+      if (!bucket) continue;
+      const count = Object.keys(bucket.failedVideos ?? {}).length;
+      if (count > 0) {
+        removedShops += 1;
+        removedVideos += count;
+        delete bucket.failedVideos;
+        changed = true;
+      }
+      if (Object.keys(bucket.videos ?? {}).length === 0 && !bucket.failedVideos) {
+        delete data.shops[key];
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.save();
+    }
+
+    return {
+      removedShops,
+      removedVideos,
+      snapshot: this.getFailedSnapshot()
     };
   }
 }

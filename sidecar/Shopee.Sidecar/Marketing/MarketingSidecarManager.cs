@@ -591,6 +591,17 @@ public sealed class MarketingSidecarManager : IDisposable
             return new MktCheckDueSchedulesResponseDto(false, machineCode, nowLocal.ToString("o", CultureInfo.InvariantCulture), []);
         }
 
+        var allowedIds = req.IncludeProfileIds ?? settings.AutoScheduleProfileIds ?? [];
+        var includeSet = new HashSet<long>(allowedIds.Where(id => id > 0));
+        if (includeSet.Count == 0)
+        {
+            return new MktCheckDueSchedulesResponseDto(
+                true,
+                machineCode,
+                nowLocal.ToString("o", CultureInfo.InvariantCulture),
+                []);
+        }
+
         var minFlashDate = KmLichTuDong.NgayDichFlash(nowLocal).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         _db.PruneFlashProgressBefore(minFlashDate);
 
@@ -611,6 +622,11 @@ public sealed class MarketingSidecarManager : IDisposable
 
             foreach (var profile in profiles)
             {
+                if (!includeSet.Contains(profile.ProfileId))
+                {
+                    continue;
+                }
+
                 if (excludeSet is not null && excludeSet.Contains(profile.ProfileId))
                 {
                     continue;
@@ -759,6 +775,17 @@ public sealed class MarketingSidecarManager : IDisposable
         }
 
         var nowUtc = _nowUtc();
+        var localMachineCode = (hubCfg.MachineCode ?? string.Empty).Trim();
+
+        bool IsRemoteOwnedByThisMachine(KmProfileItemDto r) =>
+            !string.IsNullOrWhiteSpace(localMachineCode)
+            && !string.IsNullOrWhiteSpace(r.OwnerMachine)
+            && string.Equals(r.OwnerMachine.Trim(), localMachineCode, StringComparison.OrdinalIgnoreCase);
+
+        bool IsForeignOwner(KmProfileItemDto r) =>
+            !string.IsNullOrWhiteSpace(r.OwnerMachine)
+            && !string.Equals(r.OwnerMachine.Trim(), localMachineCode, StringComparison.OrdinalIgnoreCase);
+
         var profilesByLogin = new Dictionary<string, MktProfileSummaryDto>(StringComparer.OrdinalIgnoreCase);
         var profilesWithoutLoginByName = new Dictionary<string, MktProfileSummaryDto>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in _db.ListMarketingProfiles())
@@ -843,6 +870,15 @@ public sealed class MarketingSidecarManager : IDisposable
                         {
                             var freshLocal = _db.GetMarketingConfig(createdDto.Id);
                             mergedNew = KmHoSoGop.Merge(freshLocal, remote, nowUtc);
+                            if (wasCreated && !IsRemoteOwnedByThisMachine(remote))
+                            {
+                                mergedNew = mergedNew with
+                                {
+                                    TuDong = false,
+                                    ComboBat = false,
+                                    FlashBat = false,
+                                };
+                            }
                             didMerge = wasCreated || !ConfigOrMilestonesEqual(freshLocal, mergedNew);
                             if (didMerge)
                             {
@@ -879,6 +915,15 @@ public sealed class MarketingSidecarManager : IDisposable
                 {
                     var local = _db.GetMarketingConfig(profile.ProfileId);
                     var afterMerge = KmHoSoGop.Merge(local, remote, nowUtc);
+                    if (IsForeignOwner(remote))
+                    {
+                        afterMerge = afterMerge with
+                        {
+                            TuDong = local.TuDong,
+                            ComboBat = local.ComboBat,
+                            FlashBat = local.FlashBat,
+                        };
+                    }
                     if (!ConfigOrMilestonesEqual(local, afterMerge))
                     {
                         _db.SaveMarketingConfig(afterMerge);
@@ -932,6 +977,15 @@ public sealed class MarketingSidecarManager : IDisposable
                         {
                             var local = _db.GetMarketingConfig(profile.ProfileId);
                             var afterMerge = KmHoSoGop.Merge(local, remote, nowUtc);
+                            if (IsForeignOwner(remote))
+                            {
+                                afterMerge = afterMerge with
+                                {
+                                    TuDong = local.TuDong,
+                                    ComboBat = local.ComboBat,
+                                    FlashBat = local.FlashBat,
+                                };
+                            }
                             if (!ConfigOrMilestonesEqual(local, afterMerge))
                             {
                                 _db.SaveMarketingConfig(afterMerge);

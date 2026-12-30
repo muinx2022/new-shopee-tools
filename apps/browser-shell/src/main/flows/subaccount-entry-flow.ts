@@ -4,6 +4,7 @@ import type {
   ProfileLane
 } from '@new-shopee-tools/shared-contracts';
 import { classifyShopeeTabAlert, isShopPickerUrl, isSubaccountUrl } from '../shopee-url-classifier';
+import type { SellerAutoLoginResult } from './seller-auto-login';
 
 export const SUBACCOUNT_URL = 'https://subaccount.shopee.com/account';
 export const PORTAL_SHOP_URL = 'https://banhang.shopee.vn/portal/shop';
@@ -36,6 +37,7 @@ export interface EnsurePickerTabResult {
 export interface ShopListEntryIo {
   findValidPickerTab: (profileId: number) => { id: string; url: string } | null;
   findValidBanhangTab: (profileId: number) => { id: string; url: string } | null;
+  findExistingLoginTab?: (profileId: number) => { id: string; url: string } | null;
   activateTab: (tabId: string) => void;
   navigateTab: (tabId: string, url: string) => Promise<void>;
   openTab: (profile: BrowserProfileDto, url: string, role: 'picker' | 'general') => Promise<{ id: string }>;
@@ -48,6 +50,12 @@ export interface ShopListEntryIo {
   withLoginAttentionSuppressed: <T>(fn: () => Promise<T>) => Promise<T>;
   readShopList?: (profile: BrowserProfileDto, pickerTabId: string, signal?: AbortSignal) => Promise<FlowActionResult>;
   readDirectShop?: (profile: BrowserProfileDto, tabId: string, signal?: AbortSignal) => Promise<FlowActionResult>;
+  autoLoginDirect?: (
+    profile: BrowserProfileDto,
+    tabId: string,
+    signal?: AbortSignal
+  ) => Promise<SellerAutoLoginResult>;
+  handleVerifyTab?: (profile: BrowserProfileDto, tabId: string, url: string) => Promise<void>;
   onLog: (level: 'info' | 'warn' | 'error' | 'success', source: string, message: string) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
@@ -90,6 +98,60 @@ export async function ensureShopListTab(
     io.cleanupStaleEntryTabs?.(profile.id, tabId);
     return { ok: true, tabId, message };
   };
+  const shouldSuppressDirectAutoLogin = Boolean(io.autoLoginDirect && profile.password?.trim());
+
+  const tryDirectAutoLogin = async (tabId: string): Promise<EnsurePickerTabResult> => {
+    if (!io.autoLoginDirect) {
+      io.activateTab(tabId);
+      return {
+        ok: false,
+        needsHuman: true,
+        tabId,
+        message: 'Phiên Kênh Người bán yêu cầu đăng nhập — hãy đăng nhập trực tiếp.'
+      };
+    }
+    const loginRes = await io.autoLoginDirect(profile, tabId, signal);
+    if (loginRes.outcome === 'aborted') {
+      throw new Error('Đã dừng bởi người dùng');
+    }
+    if (loginRes.outcome === 'logged_in') {
+      await io.waitForTabFinishLoad(tabId, 20_000, signal);
+      let curUrl = io.getTabUrl(tabId) ?? SELLER_HOME_URL;
+      if (isBanhang404OrPickerUrl(curUrl)) {
+        await io.navigateTab(tabId, SELLER_HOME_URL);
+        await io.waitForTabFinishLoad(tabId, 20_000, signal);
+        curUrl = io.getTabUrl(tabId) ?? SELLER_HOME_URL;
+      }
+      const postAlert = classifyShopeeTabAlert(curUrl);
+      if (postAlert === 'verify') {
+        await io.handleVerifyTab?.(profile, tabId, curUrl);
+        io.activateTab(tabId);
+        return {
+          ok: false,
+          needsHuman: true,
+          tabId,
+          message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
+        };
+      }
+      if (postAlert === 'login') {
+        io.activateTab(tabId);
+        return {
+          ok: false,
+          needsHuman: true,
+          tabId,
+          message: 'Phiên Kênh Người bán yêu cầu đăng nhập — hãy đăng nhập trực tiếp.'
+        };
+      }
+      return finishOk(tabId, 'Đã tự đăng nhập và mở Kênh Người bán (banhang.shopee.vn).');
+    }
+    io.activateTab(tabId);
+    return {
+      ok: false,
+      needsHuman: true,
+      tabId,
+      message: loginRes.message
+    };
+  };
 
   // Bước 1: Ưu tiên tái sử dụng tab /portal/shop hợp lệ đang mở (chỉ áp dụng cho subaccount)
   if (profile.loginType === 'subaccount') {
@@ -105,29 +167,30 @@ export async function ensureShopListTab(
   if (existingBanhang) {
     io.activateTab(existingBanhang.id);
     if (profile.loginType !== 'subaccount') {
-      if (isBanhang404OrPickerUrl(existingBanhang.url)) {
-        await io.navigateTab(existingBanhang.id, SELLER_HOME_URL);
-        await io.waitForTabFinishLoad(existingBanhang.id, 20_000, signal);
-      }
-      const curUrl = io.getTabUrl(existingBanhang.id) ?? existingBanhang.url;
-      const alert = classifyShopeeTabAlert(curUrl);
-      if (alert === 'verify') {
-        return {
-          ok: false,
-          needsHuman: true,
-          tabId: existingBanhang.id,
-          message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
-        };
-      }
-      if (alert === 'login') {
-        return {
-          ok: false,
-          needsHuman: true,
-          tabId: existingBanhang.id,
-          message: 'Phiên Kênh Người bán yêu cầu đăng nhập — hãy đăng nhập trực tiếp.'
-        };
-      }
-      return finishOk(existingBanhang.id, 'Đã mở Kênh Người bán (banhang.shopee.vn).');
+      const checkDirectBanhang = async (): Promise<EnsurePickerTabResult> => {
+        if (isBanhang404OrPickerUrl(existingBanhang.url)) {
+          await io.navigateTab(existingBanhang.id, SELLER_HOME_URL);
+          await io.waitForTabFinishLoad(existingBanhang.id, 20_000, signal);
+        }
+        const curUrl = io.getTabUrl(existingBanhang.id) ?? existingBanhang.url;
+        const alert = classifyShopeeTabAlert(curUrl);
+        if (alert === 'verify') {
+          await io.handleVerifyTab?.(profile, existingBanhang.id, curUrl);
+          return {
+            ok: false,
+            needsHuman: true,
+            tabId: existingBanhang.id,
+            message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
+          };
+        }
+        if (alert === 'login') {
+          return await tryDirectAutoLogin(existingBanhang.id);
+        }
+        return finishOk(existingBanhang.id, 'Đã mở Kênh Người bán (banhang.shopee.vn).');
+      };
+      return shouldSuppressDirectAutoLogin
+        ? await io.withLoginAttentionSuppressed(checkDirectBanhang)
+        : await checkDirectBanhang();
     }
 
     const checkBanhang = async (): Promise<EnsurePickerTabResult | null> => {
@@ -138,6 +201,7 @@ export async function ensureShopListTab(
       const curUrl = io.getTabUrl(existingBanhang.id) ?? existingBanhang.url;
       const alert = classifyShopeeTabAlert(curUrl);
       if (alert === 'verify') {
+        await io.handleVerifyTab?.(profile, existingBanhang.id, curUrl);
         return {
           ok: false,
           needsHuman: true,
@@ -162,34 +226,49 @@ export async function ensureShopListTab(
   } else {
     // Bước 3: Mở thẳng (direct) hoặc kiểm tra phiên cookie Seller Centre (subaccount)
     if (profile.loginType !== 'subaccount') {
-      const opened = await io.openTab(profile, SELLER_HOME_URL, 'general');
-      await io.waitForTabFinishLoad(opened.id, 25_000, signal);
-      let curUrl = io.getTabUrl(opened.id) ?? SELLER_HOME_URL;
-      if (isBanhang404OrPickerUrl(curUrl)) {
-        await io.navigateTab(opened.id, SELLER_HOME_URL);
-        await io.waitForTabFinishLoad(opened.id, 20_000, signal);
-        curUrl = io.getTabUrl(opened.id) ?? SELLER_HOME_URL;
-      }
-      const alert = classifyShopeeTabAlert(curUrl);
-      if (alert === 'verify') {
-        io.activateTab(opened.id);
-        return {
-          ok: false,
-          needsHuman: true,
-          tabId: opened.id,
-          message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
-        };
-      }
-      if (alert === 'login') {
-        io.activateTab(opened.id);
-        return {
-          ok: false,
-          needsHuman: true,
-          tabId: opened.id,
-          message: 'Phiên Kênh Người bán yêu cầu đăng nhập — hãy đăng nhập trực tiếp.'
-        };
-      }
-      return finishOk(opened.id, 'Đã mở Kênh Người bán (banhang.shopee.vn).');
+      const existingLogin = io.findExistingLoginTab?.(profile.id) ?? null;
+      const openDirect = async (): Promise<EnsurePickerTabResult> => {
+        let tabId: string;
+        let curUrl: string;
+        if (existingLogin) {
+          tabId = existingLogin.id;
+          io.activateTab(tabId);
+          curUrl = io.getTabUrl(tabId) ?? existingLogin.url;
+          if (isBanhang404OrPickerUrl(curUrl)) {
+            await io.navigateTab(tabId, SELLER_HOME_URL);
+            await io.waitForTabFinishLoad(tabId, 20_000, signal);
+            curUrl = io.getTabUrl(tabId) ?? SELLER_HOME_URL;
+          }
+        } else {
+          const opened = await io.openTab(profile, SELLER_HOME_URL, 'general');
+          tabId = opened.id;
+          await io.waitForTabFinishLoad(tabId, 25_000, signal);
+          curUrl = io.getTabUrl(tabId) ?? SELLER_HOME_URL;
+          if (isBanhang404OrPickerUrl(curUrl)) {
+            await io.navigateTab(tabId, SELLER_HOME_URL);
+            await io.waitForTabFinishLoad(tabId, 20_000, signal);
+            curUrl = io.getTabUrl(tabId) ?? SELLER_HOME_URL;
+          }
+        }
+        const alert = classifyShopeeTabAlert(curUrl);
+        if (alert === 'verify') {
+          await io.handleVerifyTab?.(profile, tabId, curUrl);
+          io.activateTab(tabId);
+          return {
+            ok: false,
+            needsHuman: true,
+            tabId,
+            message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
+          };
+        }
+        if (alert === 'login') {
+          return await tryDirectAutoLogin(tabId);
+        }
+        return finishOk(tabId, 'Đã mở Kênh Người bán (banhang.shopee.vn).');
+      };
+      return shouldSuppressDirectAutoLogin
+        ? await io.withLoginAttentionSuppressed(openDirect)
+        : await openDirect();
     }
 
     const cds = await io.readShopeeCookie(profile.partitionKey, 'SPC_CDS');
@@ -202,6 +281,7 @@ export async function ensureShopListTab(
         const curUrl = io.getTabUrl(opened.id) ?? '';
         const alert = classifyShopeeTabAlert(curUrl);
         if (alert === 'verify') {
+          await io.handleVerifyTab?.(profile, opened.id, curUrl);
           io.activateTab(opened.id);
           return {
             ok: false,

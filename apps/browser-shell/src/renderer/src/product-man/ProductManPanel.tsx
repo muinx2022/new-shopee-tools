@@ -11,6 +11,7 @@ import { areExportSettingsEqual } from './export-utils';
 import { ExportExcelSubTab } from './ExportExcelSubTab';
 import { LiveVideoUploadSubTab } from './LiveVideoUploadSubTab';
 import { MultiUploadSubTab } from './MultiUploadSubTab';
+import { PriceAuctionSubTab } from './PriceAuctionSubTab';
 import { SettingsSubTab } from './SettingsSubTab';
 import { SyncDeleteSubTab } from './SyncDeleteSubTab';
 import type { PmProfileShopPool } from '../components/acc-shop-selection';
@@ -52,6 +53,9 @@ interface ProductManPanelProps {
   liveVideoCheckedShopIds?: Set<number>;
   onLiveVideoCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
   onLiveVideoPoolByProfileChange?: (map: Map<number, PmProfileShopPool>) => void;
+  priceAuctionCheckedShopIds?: Set<number>;
+  onPriceAuctionCheckedShopIdsChange?: React.Dispatch<React.SetStateAction<Set<number>>>;
+  onPriceAuctionPoolByProfileChange?: (map: Map<number, PmProfileShopPool>) => void;
 }
 
 const SUB_TABS: Array<{ id: ProductManSubTab; label: string }> = [
@@ -60,6 +64,7 @@ const SUB_TABS: Array<{ id: ProductManSubTab; label: string }> = [
   { id: 'multiUpload', label: 'Upload nhiều shop' },
   { id: 'attachVideo', label: 'Gắn video' },
   { id: 'liveVideoUpload', label: 'Upload Video (Live & Video)' },
+  { id: 'priceAuction', label: 'Tham gia Đấu Giá Rẻ Vô Địch' },
   { id: 'settings', label: 'Cấu hình' }
 ];
 
@@ -220,6 +225,21 @@ export function ProductManPanel(props: ProductManPanelProps): React.ReactElement
             checkedShopIds={props.liveVideoCheckedShopIds}
             onCheckedShopIdsChange={props.onLiveVideoCheckedShopIdsChange}
             onPoolByProfileChange={props.onLiveVideoPoolByProfileChange}
+            onError={props.onError}
+          />
+        </div>
+      )}
+
+      {visitedSubTabs.has('priceAuction') && (
+        <div className={activeSubTab === 'priceAuction' ? 'pm-tab-pane' : 'pm-tab-pane is-hidden'}>
+          <PriceAuctionSubTab
+            profiles={props.profiles}
+            allShops={props.allShops}
+            selectedProfile={props.selectedProfile}
+            profilesVersion={props.profilesVersion}
+            checkedShopIds={props.priceAuctionCheckedShopIds}
+            onCheckedShopIdsChange={props.onPriceAuctionCheckedShopIdsChange}
+            onPoolByProfileChange={props.onPriceAuctionPoolByProfileChange}
             onError={props.onError}
           />
         </div>

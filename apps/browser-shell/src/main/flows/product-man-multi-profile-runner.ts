@@ -15,9 +15,17 @@ import type {
   PmAutoUploadRunStatusDto,
   PmAutoUploadShopProgressDto,
   PmLiveVideoProfileJobInput,
+  PmLiveVideoProfileProgressDto,
+  PmLiveVideoProfileRunState,
   PmLiveVideoShopProgressDto,
   PmLiveVideoUploadRunInput,
   PmLiveVideoUploadRunStatusDto,
+  PmPriceAuctionProfileJobInput,
+  PmPriceAuctionProfileProgressDto,
+  PmPriceAuctionProfileRunState,
+  PmPriceAuctionRunInput,
+  PmPriceAuctionRunStatusDto,
+  PmPriceAuctionShopProgressDto,
   PmProfileRowKeysJobInput,
   ProductManDraftAction
 } from '@new-shopee-tools/shared-contracts';
@@ -158,13 +166,24 @@ export function normalizeRowKeysJobs(
   return out;
 }
 
+export const MAX_LIVE_VIDEO_PARALLEL_PROFILES = 4;
+
+export function normalizeLiveVideoParallelCount(raw?: number | null): number {
+  if (raw == null || !Number.isFinite(raw)) return 1;
+  return Math.max(1, Math.min(MAX_LIVE_VIDEO_PARALLEL_PROFILES, Math.floor(raw)));
+}
+
 export type EnsurePickerResult =
   | { ok: true; tabId: string }
   | { ok: false; needsHuman?: boolean; message: string };
 
 interface BaseMultiProfileDeps {
   getProfile: (profileId: number) => Promise<BrowserProfileDto>;
-  ensurePicker: (profile: BrowserProfileDto, signal: AbortSignal) => Promise<EnsurePickerResult>;
+  ensurePicker: (
+    profile: BrowserProfileDto,
+    signal: AbortSignal,
+    opts?: { background?: boolean }
+  ) => Promise<EnsurePickerResult>;
   getProfileSignal: (profileId: number) => AbortSignal;
   getProfileAbortReason: (profileId: number) => 'verify' | 'login' | null;
   signal: AbortSignal;
@@ -188,6 +207,7 @@ export interface RunSequentialLiveVideoProfilesDeps extends BaseMultiProfileDeps
     pickerTabId: string;
     input: PmLiveVideoUploadRunInput;
     signal: AbortSignal;
+    background?: boolean;
     onStatusChange: (status: PmLiveVideoUploadRunStatusDto) => void;
   }) => Promise<PmLiveVideoUploadRunStatusDto>;
   onStatusChange: (status: PmLiveVideoUploadRunStatusDto) => void;
@@ -203,7 +223,9 @@ function cloneLiveVideoStatus(s: PmLiveVideoUploadRunStatusDto): PmLiveVideoUplo
   return {
     ...s,
     shops: s.shops.map(cloneLiveVideoShop),
-    errorLines: [...s.errorLines]
+    errorLines: [...s.errorLines],
+    activeProfileNames: s.activeProfileNames ? [...s.activeProfileNames] : undefined,
+    profileProgress: s.profileProgress ? s.profileProgress.map((p) => ({ ...p })) : undefined
   };
 }
 
@@ -213,6 +235,7 @@ export async function runSequentialLiveVideoProfiles(
   const jobs = normalizeLiveVideoJobs(deps.input);
   const runId = deps.runId ?? randomUUID();
   const fmtAbort = deps.formatHumanAbortMessage ?? defaultHumanAbortMsg;
+  const requestedParallel = normalizeLiveVideoParallelCount(deps.input.parallelCount);
 
   if (jobs.length === 0) {
     const empty: PmLiveVideoUploadRunStatusDto = {
@@ -220,6 +243,10 @@ export async function runSequentialLiveVideoProfiles(
       ok: false,
       running: false,
       runId,
+      parallelCount: 1,
+      completedAccounts: 0,
+      activeProfileNames: [],
+      profileProgress: [],
       phaseText: 'Chưa chọn shop nào để Upload Video (Live & Video).',
       message: 'Chưa chọn shop nào để Upload Video (Live & Video).'
     };
@@ -259,12 +286,51 @@ export async function runSequentialLiveVideoProfiles(
     }));
 
     const emitSingle = (sub: PmLiveVideoUploadRunStatusDto) => {
+      const pAbort = deps.getProfileAbortReason(job.profileId);
+      let singleState: PmLiveVideoProfileRunState;
+      if (sub.running) {
+        singleState = 'running';
+      } else if (deps.signal.aborted) {
+        singleState = 'stopped';
+      } else if (sub.needsHuman || pAbort) {
+        singleState = 'needs_human';
+      } else if (
+        !sub.ok ||
+        sub.failedShops > 0 ||
+        sub.restrictedShops > 0 ||
+        sub.totalFailed > 0
+      ) {
+        singleState = 'failed';
+      } else {
+        singleState = 'done';
+      }
+      const singleProgress: PmLiveVideoProfileProgressDto = {
+        profileId: job.profileId,
+        profileName: pName,
+        status: singleState,
+        currentShopIndex: sub.currentShopIndex,
+        totalShops: sub.totalShops || bootShops.length,
+        completedShops: sub.completedShops,
+        restrictedShops: sub.restrictedShops,
+        skippedShops: sub.skippedShops ?? 0,
+        failedShops: sub.failedShops,
+        publishedVideos: sub.totalPublished,
+        failedVideos: sub.totalFailed,
+        skippedVideos: sub.totalSkipped ?? 0,
+        currentFileName: sub.currentFileName,
+        phaseText: sub.phaseText,
+        error: singleState === 'failed' || singleState === 'needs_human' ? sub.message : null
+      };
       const wrapped: PmLiveVideoUploadRunStatusDto = {
         ...sub,
         profileId: sub.profileId ?? job.profileId,
         currentAccountIndex: 1,
         totalAccounts: 1,
         currentProfileName: pName,
+        parallelCount: 1,
+        completedAccounts: sub.running ? 0 : 1,
+        activeProfileNames: sub.running ? [pName] : [],
+        profileProgress: [singleProgress],
         shops: sub.shops.map((s) => ({
           ...s,
           profileId: s.profileId ?? job.profileId,
@@ -275,7 +341,7 @@ export async function runSequentialLiveVideoProfiles(
       return wrapped;
     };
 
-    const ens = await deps.ensurePicker(profile, deps.signal);
+    const ens = await deps.ensurePicker(profile, deps.signal, { background: false });
     if (!ens.ok) {
       return emitSingle({
         ...deps.createIdleStatus(),
@@ -298,6 +364,7 @@ export async function runSequentialLiveVideoProfiles(
         pickerTabId: ens.tabId,
         input: singleInput,
         signal: deps.signal,
+        background: false,
         onStatusChange: (next) => {
           emitSingle(next);
         }
@@ -308,15 +375,36 @@ export async function runSequentialLiveVideoProfiles(
     }
   }
 
-  // Multi-profile sequential orchestration
+  // Multi-profile orchestration (sequential when effectiveParallel === 1, parallel pool otherwise)
+  const effectiveParallel = Math.min(requestedParallel, jobs.length);
+  const isParallel = effectiveParallel > 1;
   const allShops: PmLiveVideoShopProgressDto[] = [];
   const offsets: number[] = [];
+  const profileProgress: PmLiveVideoProfileProgressDto[] = [];
   for (const job of jobs) {
     offsets.push(allShops.length);
+    const initialName = job.profileName ?? `#${job.profileId}`;
+    profileProgress.push({
+      profileId: job.profileId,
+      profileName: initialName,
+      status: 'pending',
+      currentShopIndex: 0,
+      totalShops: job.targets.length,
+      completedShops: 0,
+      restrictedShops: 0,
+      skippedShops: 0,
+      failedShops: 0,
+      publishedVideos: 0,
+      failedVideos: 0,
+      skippedVideos: 0,
+      currentFileName: '',
+      phaseText: 'Chờ đến lượt...',
+      error: null
+    });
     for (const t of job.targets) {
       allShops.push({
         profileId: job.profileId,
-        profileName: job.profileName ?? `#${job.profileId}`,
+        profileName: initialName,
         discoveredShopId: t.discoveredShopId,
         rowKey: t.rowKey,
         shopId: t.shopId ?? null,
@@ -336,8 +424,38 @@ export async function runSequentialLiveVideoProfiles(
     }
   }
 
+  interface SubJobStats {
+    completedShops: number;
+    restrictedShops: number;
+    skippedShops: number;
+    failedShops: number;
+    publishedVideos: number;
+    failedVideos: number;
+    skippedVideos: number;
+    currentShopIndex: number;
+  }
+
+  const subStats: SubJobStats[] = jobs.map(() => ({
+    completedShops: 0,
+    restrictedShops: 0,
+    skippedShops: 0,
+    failedShops: 0,
+    publishedVideos: 0,
+    failedVideos: 0,
+    skippedVideos: 0,
+    currentShopIndex: 0
+  }));
+  const errorLinesByJob: string[][] = jobs.map(() => []);
+  const sectionSummaries: Array<string | null> = jobs.map(() => null);
+  const profileCache: Array<BrowserProfileDto | null> = jobs.map(() => null);
+  const subaccountKeyByJob: Array<string | null> = jobs.map(() => null);
+
   const totalShops = allShops.length;
   const totalAccounts = jobs.length;
+  const initialPhase = isParallel
+    ? `Đang khởi chạy song song tối đa ${effectiveParallel}/${totalAccounts} tài khoản (${totalShops} shop)...`
+    : `Đang khởi chạy tuần tự ${totalAccounts} tài khoản (${totalShops} shop)...`;
+
   const agg: PmLiveVideoUploadRunStatusDto = {
     ...deps.createIdleStatus(),
     ok: true,
@@ -347,39 +465,46 @@ export async function runSequentialLiveVideoProfiles(
     currentAccountIndex: 0,
     totalAccounts,
     currentProfileName: jobs[0].profileName ?? null,
+    parallelCount: effectiveParallel,
+    completedAccounts: 0,
+    activeProfileNames: [],
+    profileProgress,
     currentShopIndex: 0,
     totalShops,
-    phaseText: `Đang khởi chạy tuần tự ${totalAccounts} tài khoản (${totalShops} shop)...`,
-    message: `Đang khởi chạy tuần tự ${totalAccounts} tài khoản (${totalShops} shop)...`,
+    phaseText: initialPhase,
+    message: initialPhase,
     shops: allShops,
     errorLines: [],
     summaryText: ''
   };
 
-  let accCompleted = 0;
-  let accRestricted = 0;
-  let accSkippedShops = 0;
-  let accFailed = 0;
-  let accPublished = 0;
-  let accFailedVideos = 0;
-  let accSkippedVideos = 0;
   let anyNeedsHuman = false;
-  const allErrorLines: string[] = [];
-  const sectionSummaries: string[] = [];
 
-  const recalcAndEmit = (
-    overrides: Partial<PmLiveVideoUploadRunStatusDto>,
-    activeSub?: PmLiveVideoUploadRunStatusDto
-  ) => {
-    const completedShops = accCompleted + (activeSub?.completedShops ?? 0);
-    const restrictedShops = accRestricted + (activeSub?.restrictedShops ?? 0);
-    const skippedShops = accSkippedShops + (activeSub?.skippedShops ?? 0);
-    const failedShops = accFailed + (activeSub?.failedShops ?? 0);
-    const totalPublished = accPublished + (activeSub?.totalPublished ?? 0);
-    const totalFailed = accFailedVideos + (activeSub?.totalFailed ?? 0);
-    const totalSkipped = accSkippedVideos + (activeSub?.totalSkipped ?? 0);
-
-    Object.assign(agg, overrides, {
+  const computeTotals = () => {
+    let completedShops = 0;
+    let restrictedShops = 0;
+    let skippedShops = 0;
+    let failedShops = 0;
+    let totalPublished = 0;
+    let totalFailed = 0;
+    let totalSkipped = 0;
+    let shopIndexSum = 0;
+    for (let i = 0; i < jobs.length; i++) {
+      const st = subStats[i];
+      completedShops += st.completedShops;
+      restrictedShops += st.restrictedShops;
+      skippedShops += st.skippedShops;
+      failedShops += st.failedShops;
+      totalPublished += st.publishedVideos;
+      totalFailed += st.failedVideos;
+      totalSkipped += st.skippedVideos;
+      const settled = st.completedShops + st.restrictedShops + st.skippedShops + st.failedShops;
+      shopIndexSum +=
+        profileProgress[i].status === 'running'
+          ? Math.max(settled, profileProgress[i].currentShopIndex)
+          : settled;
+    }
+    return {
       completedShops,
       restrictedShops,
       skippedShops,
@@ -387,244 +512,644 @@ export async function runSequentialLiveVideoProfiles(
       totalPublished,
       totalFailed,
       totalSkipped,
-      totalShops
+      shopIndexSum: Math.min(totalShops, shopIndexSum)
+    };
+  };
+
+  const recomputeAndEmit = (overrides: Partial<PmLiveVideoUploadRunStatusDto> = {}) => {
+    const totals = computeTotals();
+    const completedAccounts = profileProgress.filter(
+      (p) => p.status !== 'pending' && p.status !== 'running'
+    ).length;
+    const activeProfiles = profileProgress.filter((p) => p.status === 'running');
+    const activeProfileNames = activeProfiles.map((p) => p.profileName);
+    const mergedErrorLines = errorLinesByJob.flat();
+
+    Object.assign(agg, overrides, {
+      completedShops: totals.completedShops,
+      restrictedShops: totals.restrictedShops,
+      skippedShops: totals.skippedShops,
+      failedShops: totals.failedShops,
+      totalPublished: totals.totalPublished,
+      totalFailed: totals.totalFailed,
+      totalSkipped: totals.totalSkipped,
+      totalShops,
+      parallelCount: effectiveParallel,
+      completedAccounts,
+      activeProfileNames,
+      profileProgress,
+      errorLines: mergedErrorLines,
+      currentShopIndex:
+        !isParallel && overrides.currentShopIndex !== undefined
+          ? overrides.currentShopIndex
+          : totals.shopIndexSum
     });
+
+    if (agg.running && isParallel) {
+      if (activeProfiles.length > 0) {
+        const detail = activeProfiles
+          .map(
+            (p) =>
+              `${p.profileName}: ${p.currentShopIndex}/${p.totalShops} shop${
+                p.currentFileName ? ` (${p.currentFileName})` : ''
+              }`
+          )
+          .join(' · ');
+        const text = `Đang chạy song song ${activeProfiles.length}/${totalAccounts} tài khoản (${detail})`;
+        agg.phaseText = text;
+        agg.message = text;
+      }
+      agg.currentAccountIndex = Math.min(totalAccounts, completedAccounts + activeProfiles.length);
+      agg.currentProfileName = activeProfileNames.join(', ') || null;
+    }
+
     deps.onStatusChange(cloneLiveVideoStatus(agg));
   };
 
-  recalcAndEmit({});
-
-  for (let accIdx = 0; accIdx < jobs.length; accIdx++) {
-    if (deps.signal.aborted) break;
-
+  const markJobLoadError = (accIdx: number, err: unknown) => {
     const job = jobs[accIdx];
     const startOffset = offsets[accIdx];
-    const profileSignal = deps.getProfileSignal(job.profileId);
-
-    let profile: BrowserProfileDto;
-    try {
-      profile = await deps.getProfile(job.profileId);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const pName = job.profileName ?? `#${job.profileId}`;
-      for (let j = 0; j < job.targets.length; j++) {
-        agg.shops[startOffset + j] = {
-          ...agg.shops[startOffset + j],
-          profileId: job.profileId,
-          profileName: pName,
-          status: 'failed',
-          stepLabel: 'Lỗi tải acc',
-          summary: msg,
-          errorLines: [msg]
-        };
-      }
-      accFailed += job.targets.length;
-      allErrorLines.push(`[${pName}] ${msg}`);
-      sectionSummaries.push(`=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n✗ ${msg}`);
-      deps.onLog('error', 'live-video', `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] ${msg}`);
-      agg.errorLines = [...allErrorLines];
-      recalcAndEmit({
-        currentAccountIndex: accIdx + 1,
-        currentProfileName: pName,
-        currentShopIndex: startOffset + job.targets.length
-      });
-      continue;
-    }
-
-    const pName = job.profileName || profile.name;
+    const msg = err instanceof Error ? err.message : String(err);
+    const pName = job.profileName ?? `#${job.profileId}`;
     for (let j = 0; j < job.targets.length; j++) {
-      agg.shops[startOffset + j].profileName = pName;
+      agg.shops[startOffset + j] = {
+        ...agg.shops[startOffset + j],
+        profileId: job.profileId,
+        profileName: pName,
+        status: 'failed',
+        stepLabel: 'Lỗi tải acc',
+        summary: msg,
+        errorLines: [msg]
+      };
     }
-
-    recalcAndEmit({
-      profileId: job.profileId,
+    subStats[accIdx] = {
+      completedShops: 0,
+      restrictedShops: 0,
+      skippedShops: 0,
+      failedShops: job.targets.length,
+      publishedVideos: 0,
+      failedVideos: 0,
+      skippedVideos: 0,
+      currentShopIndex: job.targets.length
+    };
+    profileProgress[accIdx] = {
+      ...profileProgress[accIdx],
+      profileName: pName,
+      status: 'failed',
+      currentShopIndex: job.targets.length,
+      failedShops: job.targets.length,
+      phaseText: msg,
+      error: msg
+    };
+    errorLinesByJob[accIdx] = [`[${pName}] ${msg}`];
+    sectionSummaries[accIdx] = `=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n✗ ${msg}`;
+    deps.onLog('error', 'live-video', `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] ${msg}`);
+    recomputeAndEmit({
       currentAccountIndex: accIdx + 1,
       currentProfileName: pName,
-      currentShopIndex: startOffset,
-      phaseText: prefixPhase(accIdx, totalAccounts, pName, 'Đang mở danh sách shop (/portal/shop)...')
+      currentShopIndex: startOffset + job.targets.length
     });
+  };
 
-    const ens = await deps.ensurePicker(profile, profileSignal);
-    if (deps.signal.aborted) break;
-
-    if (!ens.ok) {
-      const abortReason = deps.getProfileAbortReason(job.profileId);
-      const errMsg = abortReason ? fmtAbort(abortReason) : ens.message;
-      const isHuman = Boolean(ens.needsHuman || abortReason);
-      if (isHuman) anyNeedsHuman = true;
-      for (let j = 0; j < job.targets.length; j++) {
-        agg.shops[startOffset + j] = {
-          ...agg.shops[startOffset + j],
-          profileId: job.profileId,
-          profileName: pName,
-          status: 'failed',
-          stepLabel: isHuman ? 'Cần thao tác' : 'Lỗi mở acc',
-          summary: errMsg,
-          errorLines: [errMsg]
+  const markPendingStopped = () => {
+    let changed = false;
+    for (let i = 0; i < profileProgress.length; i++) {
+      if (profileProgress[i].status === 'pending') {
+        profileProgress[i] = {
+          ...profileProgress[i],
+          status: 'stopped',
+          phaseText: 'Đã dừng trước khi bắt đầu.'
         };
+        changed = true;
       }
-      accFailed += job.targets.length;
-      allErrorLines.push(`[${pName}] ${errMsg}`);
-      sectionSummaries.push(`=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n✗ ${errMsg}`);
-      deps.onLog(
-        isHuman ? 'warn' : 'error',
-        'live-video',
-        `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] ${errMsg} — chuyển sang tài khoản tiếp theo.`
-      );
-      agg.errorLines = [...allErrorLines];
-      recalcAndEmit({
-        currentShopIndex: startOffset + job.targets.length,
-        needsHuman: anyNeedsHuman
-      });
-      continue;
     }
+    if (changed) {
+      recomputeAndEmit();
+    }
+  };
 
-    let lastSub: PmLiveVideoUploadRunStatusDto | null = null;
-    try {
-      const singleInput: PmLiveVideoUploadRunInput = {
-        ...deps.input,
-        profileId: job.profileId,
-        targets: job.targets,
-        profileJobs: undefined
-      };
-      const subResult = await deps.runSingleProfile({
-        profile,
-        pickerTabId: ens.tabId,
-        input: singleInput,
-        signal: profileSignal,
-        onStatusChange: (sub) => {
-          lastSub = sub;
-          for (let j = 0; j < sub.shops.length && startOffset + j < agg.shops.length; j++) {
+  recomputeAndEmit();
+
+  const pendingIndices: number[] = [];
+  if (isParallel) {
+    // Pre-resolve profiles sequentially in parallel mode so we can avoid duplicate subaccountUser concurrency
+    for (let accIdx = 0; accIdx < jobs.length; accIdx++) {
+      if (deps.signal.aborted) {
+        markPendingStopped();
+        break;
+      }
+      const job = jobs[accIdx];
+      try {
+        const profile = await deps.getProfile(job.profileId);
+        const pName = job.profileName || profile.name;
+        profileCache[accIdx] = profile;
+        profileProgress[accIdx].profileName = pName;
+        const startOffset = offsets[accIdx];
+        for (let j = 0; j < job.targets.length; j++) {
+          agg.shops[startOffset + j].profileName = pName;
+        }
+        subaccountKeyByJob[accIdx] =
+          profile.loginType === 'subaccount' && profile.subaccountUser?.trim()
+            ? profile.subaccountUser.trim().toLowerCase()
+            : null;
+        pendingIndices.push(accIdx);
+      } catch (err) {
+        markJobLoadError(accIdx, err);
+      }
+    }
+  } else {
+    for (let accIdx = 0; accIdx < jobs.length; accIdx++) {
+      pendingIndices.push(accIdx);
+    }
+  }
+
+  const activeSubaccounts = new Set<string>();
+  const waiters: Array<() => void> = [];
+  const wakeWaiters = () => {
+    while (waiters.length > 0) {
+      const resolveWaiter = waiters.shift()!;
+      resolveWaiter();
+    }
+  };
+  const onGlobalAbort = () => {
+    wakeWaiters();
+  };
+  deps.signal.addEventListener('abort', onGlobalAbort, { once: true });
+
+  const waitForSlotOrAbort = (): Promise<void> => {
+    if (deps.signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolveWaiter) => {
+      waiters.push(resolveWaiter);
+    });
+  };
+
+  const worker = async () => {
+    while (true) {
+      if (deps.signal.aborted) {
+        markPendingStopped();
+        break;
+      }
+      if (pendingIndices.length === 0) break;
+
+      const pos = pendingIndices.findIndex((idx) => {
+        const subKey = subaccountKeyByJob[idx];
+        return !subKey || !activeSubaccounts.has(subKey);
+      });
+      if (pos === -1) {
+        await waitForSlotOrAbort();
+        continue;
+      }
+
+      const accIdx = pendingIndices.splice(pos, 1)[0];
+      const subKey = subaccountKeyByJob[accIdx];
+      if (subKey) activeSubaccounts.add(subKey);
+
+      try {
+        const job = jobs[accIdx];
+        const startOffset = offsets[accIdx];
+        const profileSignal = deps.getProfileSignal(job.profileId);
+
+        let profile = profileCache[accIdx];
+        if (!profile) {
+          try {
+            profile = await deps.getProfile(job.profileId);
+            profileCache[accIdx] = profile;
+          } catch (err) {
+            markJobLoadError(accIdx, err);
+            continue;
+          }
+        }
+
+        if (deps.signal.aborted) {
+          profileProgress[accIdx] = {
+            ...profileProgress[accIdx],
+            status: 'stopped',
+            phaseText: 'Đã dừng trước khi bắt đầu.'
+          };
+          markPendingStopped();
+          break;
+        }
+
+        const pName = job.profileName || profile.name;
+        for (let j = 0; j < job.targets.length; j++) {
+          agg.shops[startOffset + j].profileName = pName;
+        }
+        profileProgress[accIdx] = {
+          ...profileProgress[accIdx],
+          profileName: pName,
+          status: 'running',
+          phaseText: 'Đang mở danh sách shop (/portal/shop)...',
+          error: null
+        };
+
+        recomputeAndEmit(
+          isParallel
+            ? {}
+            : {
+                profileId: job.profileId,
+                currentAccountIndex: accIdx + 1,
+                currentProfileName: pName,
+                currentShopIndex: startOffset,
+                phaseText: prefixPhase(
+                  accIdx,
+                  totalAccounts,
+                  pName,
+                  'Đang mở danh sách shop (/portal/shop)...'
+                )
+              }
+        );
+
+        const ens = await deps.ensurePicker(profile, profileSignal, { background: isParallel });
+        if (deps.signal.aborted) {
+          profileProgress[accIdx] = {
+            ...profileProgress[accIdx],
+            status: 'stopped',
+            phaseText: 'Đã dừng.'
+          };
+          markPendingStopped();
+          break;
+        }
+
+        if (!ens.ok) {
+          const abortReason = deps.getProfileAbortReason(job.profileId);
+          const errMsg = abortReason ? fmtAbort(abortReason) : ens.message;
+          const isHuman = Boolean(ens.needsHuman || abortReason);
+          if (isHuman) anyNeedsHuman = true;
+          for (let j = 0; j < job.targets.length; j++) {
             agg.shops[startOffset + j] = {
-              ...sub.shops[j],
+              ...agg.shops[startOffset + j],
               profileId: job.profileId,
-              profileName: pName
+              profileName: pName,
+              status: 'failed',
+              stepLabel: isHuman ? 'Cần thao tác' : 'Lỗi mở acc',
+              summary: errMsg,
+              errorLines: [errMsg]
             };
           }
-          agg.errorLines = [
-            ...allErrorLines,
-            ...sub.errorLines.map((line) => `[${pName}] ${line}`)
-          ];
-          recalcAndEmit(
-            {
-              profileId: job.profileId,
-              currentAccountIndex: accIdx + 1,
-              currentProfileName: pName,
-              currentShopIndex: startOffset + sub.currentShopIndex,
-              currentBatchIndex: sub.currentBatchIndex,
-              totalBatches: sub.totalBatches,
-              currentVideoIndex: sub.currentVideoIndex,
-              totalVideosInBatch: sub.totalVideosInBatch,
-              currentFileName: sub.currentFileName,
-              phaseText: prefixPhase(accIdx, totalAccounts, pName, sub.phaseText),
-              message: prefixPhase(accIdx, totalAccounts, pName, sub.message),
-              needsHuman: anyNeedsHuman || Boolean(sub.needsHuman)
-            },
-            sub
+          subStats[accIdx] = {
+            completedShops: 0,
+            restrictedShops: 0,
+            skippedShops: 0,
+            failedShops: job.targets.length,
+            publishedVideos: 0,
+            failedVideos: 0,
+            skippedVideos: 0,
+            currentShopIndex: job.targets.length
+          };
+          profileProgress[accIdx] = {
+            ...profileProgress[accIdx],
+            status: isHuman ? 'needs_human' : 'failed',
+            currentShopIndex: job.targets.length,
+            failedShops: job.targets.length,
+            currentFileName: '',
+            phaseText: errMsg,
+            error: errMsg
+          };
+          errorLinesByJob[accIdx] = [`[${pName}] ${errMsg}`];
+          sectionSummaries[accIdx] = `=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n✗ ${errMsg}`;
+          deps.onLog(
+            isHuman ? 'warn' : 'error',
+            'live-video',
+            `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] ${errMsg} — chuyển sang tài khoản tiếp theo.`
           );
+          recomputeAndEmit(
+            isParallel
+              ? { needsHuman: anyNeedsHuman }
+              : {
+                  currentShopIndex: startOffset + job.targets.length,
+                  needsHuman: anyNeedsHuman
+                }
+          );
+          continue;
         }
-      });
-      lastSub = subResult;
-    } finally {
-      deps.onShopsChanged?.(job.profileId);
-    }
 
-    if (lastSub) {
-      const finalSub = lastSub as PmLiveVideoUploadRunStatusDto;
-      const pAbortReason = deps.getProfileAbortReason(job.profileId);
-      const accHuman = Boolean(finalSub.needsHuman || pAbortReason);
-      const humanMsg = pAbortReason ? fmtAbort(pAbortReason) : finalSub.message;
-
-      for (let j = 0; j < job.targets.length; j++) {
-        const subRow = finalSub.shops[j];
-        if (subRow) {
-          agg.shops[startOffset + j] = {
-            ...subRow,
+        let lastSub: PmLiveVideoUploadRunStatusDto | null = null;
+        try {
+          const singleInput: PmLiveVideoUploadRunInput = {
+            ...deps.input,
             profileId: job.profileId,
-            profileName: pName
+            targets: job.targets,
+            profileJobs: undefined
           };
-        }
-        if (accHuman && agg.shops[startOffset + j].status === 'pending') {
-          agg.shops[startOffset + j] = {
-            ...agg.shops[startOffset + j],
-            status: 'failed',
-            stepLabel: 'Cần thao tác',
-            summary: humanMsg
+          const subResult = await deps.runSingleProfile({
+            profile,
+            pickerTabId: ens.tabId,
+            input: singleInput,
+            signal: profileSignal,
+            background: isParallel,
+            onStatusChange: (sub) => {
+              lastSub = sub;
+              for (let j = 0; j < sub.shops.length && startOffset + j < agg.shops.length; j++) {
+                agg.shops[startOffset + j] = {
+                  ...sub.shops[j],
+                  profileId: job.profileId,
+                  profileName: pName
+                };
+              }
+              subStats[accIdx] = {
+                completedShops: sub.completedShops,
+                restrictedShops: sub.restrictedShops,
+                skippedShops: sub.skippedShops ?? 0,
+                failedShops: sub.failedShops,
+                publishedVideos: sub.totalPublished,
+                failedVideos: sub.totalFailed,
+                skippedVideos: sub.totalSkipped ?? 0,
+                currentShopIndex: sub.currentShopIndex
+              };
+              errorLinesByJob[accIdx] = sub.errorLines.map((line) => `[${pName}] ${line}`);
+              profileProgress[accIdx] = {
+                ...profileProgress[accIdx],
+                currentShopIndex: sub.currentShopIndex,
+                completedShops: sub.completedShops,
+                restrictedShops: sub.restrictedShops,
+                skippedShops: sub.skippedShops ?? 0,
+                failedShops: sub.failedShops,
+                publishedVideos: sub.totalPublished,
+                failedVideos: sub.totalFailed,
+                skippedVideos: sub.totalSkipped ?? 0,
+                currentFileName: sub.currentFileName,
+                phaseText: sub.phaseText
+              };
+              recomputeAndEmit(
+                isParallel
+                  ? { needsHuman: anyNeedsHuman || Boolean(sub.needsHuman) }
+                  : {
+                      profileId: job.profileId,
+                      currentAccountIndex: accIdx + 1,
+                      currentProfileName: pName,
+                      currentShopIndex: startOffset + sub.currentShopIndex,
+                      currentBatchIndex: sub.currentBatchIndex,
+                      totalBatches: sub.totalBatches,
+                      currentVideoIndex: sub.currentVideoIndex,
+                      totalVideosInBatch: sub.totalVideosInBatch,
+                      currentFileName: sub.currentFileName,
+                      phaseText: prefixPhase(accIdx, totalAccounts, pName, sub.phaseText),
+                      message: prefixPhase(accIdx, totalAccounts, pName, sub.message),
+                      needsHuman: anyNeedsHuman || Boolean(sub.needsHuman)
+                    }
+              );
+            }
+          });
+          lastSub = subResult;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const pAbortReason = deps.getProfileAbortReason(job.profileId);
+          const isStopped = deps.signal.aborted;
+          const isHuman = Boolean(pAbortReason) && !isStopped;
+          const finalMsg = pAbortReason ? fmtAbort(pAbortReason) : errMsg;
+
+          for (let j = 0; j < job.targets.length; j++) {
+            const row = agg.shops[startOffset + j];
+            if (row.status === 'pending' || row.status === 'running') {
+              agg.shops[startOffset + j] = {
+                ...row,
+                profileId: job.profileId,
+                profileName: pName,
+                status: 'failed',
+                stepLabel: isStopped ? 'Đã dừng' : isHuman ? 'Cần thao tác' : 'Lỗi',
+                summary: finalMsg,
+                errorLines: row.errorLines.includes(finalMsg)
+                  ? row.errorLines
+                  : [...row.errorLines, finalMsg]
+              };
+            }
+          }
+
+          let sliceDone = 0;
+          let sliceRestricted = 0;
+          let sliceSkipped = 0;
+          let sliceFailed = 0;
+          let slicePub = 0;
+          let sliceFailVid = 0;
+          let sliceSkipVid = 0;
+          for (let j = 0; j < job.targets.length; j++) {
+            const row = agg.shops[startOffset + j];
+            if (row.status === 'done') sliceDone += 1;
+            else if (row.status === 'restricted') sliceRestricted += 1;
+            else if (row.status === 'skipped') sliceSkipped += 1;
+            else if (row.status === 'failed') sliceFailed += 1;
+            slicePub += row.publishedVideos;
+            sliceFailVid += row.failedVideos;
+            sliceSkipVid += row.skippedVideos ?? 0;
+          }
+          subStats[accIdx] = {
+            completedShops: sliceDone,
+            restrictedShops: sliceRestricted,
+            skippedShops: sliceSkipped,
+            failedShops: sliceFailed,
+            publishedVideos: Math.max(subStats[accIdx].publishedVideos, slicePub),
+            failedVideos: Math.max(subStats[accIdx].failedVideos, sliceFailVid),
+            skippedVideos: Math.max(subStats[accIdx].skippedVideos, sliceSkipVid),
+            currentShopIndex: sliceDone + sliceRestricted + sliceSkipped + sliceFailed
           };
+          errorLinesByJob[accIdx] = [...errorLinesByJob[accIdx], `[${pName}] ${finalMsg}`];
+          sectionSummaries[accIdx] = `=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n✗ ${finalMsg}`;
+          profileProgress[accIdx] = {
+            ...profileProgress[accIdx],
+            status: isStopped ? 'stopped' : isHuman ? 'needs_human' : 'failed',
+            currentShopIndex: subStats[accIdx].currentShopIndex,
+            completedShops: sliceDone,
+            restrictedShops: sliceRestricted,
+            skippedShops: sliceSkipped,
+            failedShops: sliceFailed,
+            publishedVideos: subStats[accIdx].publishedVideos,
+            failedVideos: subStats[accIdx].failedVideos,
+            skippedVideos: subStats[accIdx].skippedVideos,
+            currentFileName: '',
+            phaseText: finalMsg,
+            error: isStopped ? null : finalMsg
+          };
+          if (isHuman) anyNeedsHuman = true;
+          deps.onLog(
+            isStopped || isHuman ? 'warn' : 'error',
+            'live-video',
+            `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] ${finalMsg}`
+          );
+          recomputeAndEmit({ needsHuman: anyNeedsHuman });
+          continue;
+        } finally {
+          deps.onShopsChanged?.(job.profileId);
         }
-      }
 
-      // Recompute this account's settled counts from agg.shops slice so pending->failed is accurate
-      let sliceDone = 0;
-      let sliceRestricted = 0;
-      let sliceSkipped = 0;
-      let sliceFailed = 0;
-      for (let j = 0; j < job.targets.length; j++) {
-        const st = agg.shops[startOffset + j].status;
-        if (st === 'done') sliceDone += 1;
-        else if (st === 'restricted') sliceRestricted += 1;
-        else if (st === 'skipped') sliceSkipped += 1;
-        else if (st === 'failed') sliceFailed += 1;
-      }
-      accCompleted += sliceDone;
-      accRestricted += sliceRestricted;
-      accSkippedShops += sliceSkipped;
-      accFailed += sliceFailed;
-      accPublished += finalSub.totalPublished;
-      accFailedVideos += finalSub.totalFailed;
-      accSkippedVideos += finalSub.totalSkipped ?? 0;
-      for (const line of finalSub.errorLines) {
-        allErrorLines.push(`[${pName}] ${line}`);
-      }
-      agg.errorLines = [...allErrorLines];
-      sectionSummaries.push(
-        `=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n${finalSub.summaryText || finalSub.message}`
-      );
+        if (lastSub) {
+          const finalSub = lastSub as PmLiveVideoUploadRunStatusDto;
+          const pAbortReason = deps.getProfileAbortReason(job.profileId);
+          const accHuman = Boolean(finalSub.needsHuman || pAbortReason);
+          const humanMsg = pAbortReason ? fmtAbort(pAbortReason) : finalSub.message;
 
-      if (deps.signal.aborted) break;
-      if (accHuman) {
-        anyNeedsHuman = true;
-        deps.onLog(
-          'warn',
-          'live-video',
-          `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] Cần thao tác (${humanMsg}) — tiếp tục sang tài khoản sau.`
-        );
+          for (let j = 0; j < job.targets.length; j++) {
+            const subRow = finalSub.shops[j];
+            if (subRow) {
+              agg.shops[startOffset + j] = {
+                ...subRow,
+                profileId: job.profileId,
+                profileName: pName
+              };
+            }
+            if (accHuman && agg.shops[startOffset + j].status === 'pending') {
+              agg.shops[startOffset + j] = {
+                ...agg.shops[startOffset + j],
+                status: 'failed',
+                stepLabel: 'Cần thao tác',
+                summary: humanMsg
+              };
+            }
+          }
+
+          // Recompute this account's settled counts from agg.shops slice so pending->failed is accurate
+          let sliceDone = 0;
+          let sliceRestricted = 0;
+          let sliceSkipped = 0;
+          let sliceFailed = 0;
+          for (let j = 0; j < job.targets.length; j++) {
+            const st = agg.shops[startOffset + j].status;
+            if (st === 'done') sliceDone += 1;
+            else if (st === 'restricted') sliceRestricted += 1;
+            else if (st === 'skipped') sliceSkipped += 1;
+            else if (st === 'failed') sliceFailed += 1;
+          }
+          subStats[accIdx] = {
+            completedShops: sliceDone,
+            restrictedShops: sliceRestricted,
+            skippedShops: sliceSkipped,
+            failedShops: sliceFailed,
+            publishedVideos: finalSub.totalPublished,
+            failedVideos: finalSub.totalFailed,
+            skippedVideos: finalSub.totalSkipped ?? 0,
+            currentShopIndex: finalSub.currentShopIndex
+          };
+          errorLinesByJob[accIdx] = finalSub.errorLines.map((line) => `[${pName}] ${line}`);
+          sectionSummaries[accIdx] = `=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n${finalSub.summaryText || finalSub.message}`;
+
+          let finalState: PmLiveVideoProfileRunState;
+          let finalError: string | null = null;
+          let finalPhase: string;
+          if (deps.signal.aborted) {
+            finalState = 'stopped';
+            finalPhase = finalSub.phaseText || finalSub.message || 'Đã dừng';
+          } else if (accHuman) {
+            finalState = 'needs_human';
+            finalError = humanMsg;
+            finalPhase = humanMsg;
+          } else if (
+            sliceFailed > 0 ||
+            sliceRestricted > 0 ||
+            finalSub.totalFailed > 0 ||
+            !finalSub.ok
+          ) {
+            finalState = 'failed';
+            finalError = finalSub.message;
+            finalPhase = finalSub.phaseText || finalSub.message;
+          } else {
+            finalState = 'done';
+            finalPhase = finalSub.phaseText || finalSub.message || 'Hoàn tất';
+          }
+
+          profileProgress[accIdx] = {
+            ...profileProgress[accIdx],
+            status: finalState,
+            currentShopIndex: finalSub.currentShopIndex || job.targets.length,
+            completedShops: sliceDone,
+            restrictedShops: sliceRestricted,
+            skippedShops: sliceSkipped,
+            failedShops: sliceFailed,
+            publishedVideos: finalSub.totalPublished,
+            failedVideos: finalSub.totalFailed,
+            skippedVideos: finalSub.totalSkipped ?? 0,
+            currentFileName: '',
+            phaseText: finalPhase,
+            error: finalError
+          };
+
+          if (accHuman && !deps.signal.aborted) {
+            anyNeedsHuman = true;
+            deps.onLog(
+              'warn',
+              'live-video',
+              `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] Cần thao tác (${humanMsg}) — tiếp tục sang tài khoản sau.`
+            );
+          }
+
+          recomputeAndEmit({ needsHuman: anyNeedsHuman });
+          if (deps.signal.aborted) {
+            markPendingStopped();
+            break;
+          }
+        }
+      } finally {
+        if (subKey) activeSubaccounts.delete(subKey);
+        wakeWaiters();
+      }
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: effectiveParallel }, () => worker()));
+  } finally {
+    deps.signal.removeEventListener('abort', onGlobalAbort);
+  }
+
+  if (deps.signal.aborted) {
+    for (let i = 0; i < profileProgress.length; i++) {
+      if (profileProgress[i].status === 'pending') {
+        profileProgress[i] = {
+          ...profileProgress[i],
+          status: 'stopped',
+          phaseText: 'Đã dừng trước khi bắt đầu.'
+        };
       }
     }
   }
 
-  const restrictedPart = accRestricted > 0 ? `, ${accRestricted} không upload được` : '';
-  const skippedShopsPart = accSkippedShops > 0 ? `, ${accSkippedShops} đã đăng hết` : '';
-  const failedPart = accFailed > 0 ? `, ${accFailed} lỗi` : '';
-  const skippedVideosPart = accSkippedVideos > 0 ? `, bỏ qua ${accSkippedVideos}` : '';
+  const finalTotals = computeTotals();
+  const completedAccounts = profileProgress.filter(
+    (p) => p.status !== 'pending' && p.status !== 'running'
+  ).length;
+  const restrictedPart =
+    finalTotals.restrictedShops > 0 ? `, ${finalTotals.restrictedShops} không upload được` : '';
+  const skippedShopsPart =
+    finalTotals.skippedShops > 0 ? `, ${finalTotals.skippedShops} đã đăng hết` : '';
+  const failedPart = finalTotals.failedShops > 0 ? `, ${finalTotals.failedShops} lỗi` : '';
+  const skippedVideosPart =
+    finalTotals.totalSkipped > 0 ? `, bỏ qua ${finalTotals.totalSkipped}` : '';
+  const parallelTag = isParallel ? `, tối đa ${effectiveParallel} luồng` : '';
+  const parallelDoneTag = isParallel ? ` (tối đa ${effectiveParallel} luồng)` : '';
   const headline = deps.signal.aborted
-    ? `Đã dừng Upload Video (${totalAccounts} acc): ${accCompleted}/${totalShops} shop xong${restrictedPart}${skippedShopsPart}${failedPart} (đã đăng ${accPublished}${skippedVideosPart}, lỗi video ${accFailedVideos}).`
-    : `Hoàn tất Upload Video ${totalAccounts} tài khoản: ${accCompleted}/${totalShops} shop xong${restrictedPart}${skippedShopsPart}${failedPart} (đã đăng ${accPublished}${skippedVideosPart}, lỗi video ${accFailedVideos}).`;
+    ? `Đã dừng Upload Video (${totalAccounts} acc${parallelTag}): ${finalTotals.completedShops}/${totalShops} shop xong${restrictedPart}${skippedShopsPart}${failedPart} (đã đăng ${finalTotals.totalPublished}${skippedVideosPart}, lỗi video ${finalTotals.totalFailed}).`
+    : `Hoàn tất Upload Video ${totalAccounts} tài khoản${parallelDoneTag}: ${finalTotals.completedShops}/${totalShops} shop xong${restrictedPart}${skippedShopsPart}${failedPart} (đã đăng ${finalTotals.totalPublished}${skippedVideosPart}, lỗi video ${finalTotals.totalFailed}).`;
 
   const allOk =
     !deps.signal.aborted &&
     !anyNeedsHuman &&
-    accFailed === 0 &&
-    accRestricted === 0 &&
-    accFailedVideos === 0;
+    finalTotals.failedShops === 0 &&
+    finalTotals.restrictedShops === 0 &&
+    finalTotals.totalFailed === 0;
 
   agg.ok = allOk;
   agg.running = false;
   agg.needsHuman = anyNeedsHuman;
+  agg.parallelCount = effectiveParallel;
+  agg.completedAccounts = completedAccounts;
+  agg.activeProfileNames = [];
+  agg.profileProgress = profileProgress;
   agg.phaseText = headline;
   agg.message = headline;
-  agg.completedShops = accCompleted;
-  agg.restrictedShops = accRestricted;
-  agg.skippedShops = accSkippedShops;
-  agg.failedShops = accFailed;
-  agg.totalPublished = accPublished;
-  agg.totalFailed = accFailedVideos;
-  agg.totalSkipped = accSkippedVideos;
-  agg.errorLines = [...allErrorLines];
-  agg.summaryText = [headline, ...sectionSummaries].join('\n\n');
+  agg.completedShops = finalTotals.completedShops;
+  agg.restrictedShops = finalTotals.restrictedShops;
+  agg.skippedShops = finalTotals.skippedShops;
+  agg.failedShops = finalTotals.failedShops;
+  agg.totalPublished = finalTotals.totalPublished;
+  agg.totalFailed = finalTotals.totalFailed;
+  agg.totalSkipped = finalTotals.totalSkipped;
+  agg.errorLines = errorLinesByJob.flat();
+  agg.summaryText = [headline, ...sectionSummaries.filter((s): s is string => Boolean(s))].join(
+    '\n\n'
+  );
   deps.onStatusChange(cloneLiveVideoStatus(agg));
   return cloneLiveVideoStatus(agg);
 }
+
+export const runLiveVideoProfiles = runSequentialLiveVideoProfiles;
 
 // ═════════════ 2. Auto Upload Multi-Profile ═════════════
 
@@ -1743,4 +2268,897 @@ export async function runSequentialDraftActionProfiles(
     summaryText,
     message: summaryText
   };
+}
+
+// ═════════════ 6. Price Auction (Rẻ Vô Địch) Multi-Profile ═════════════
+
+export const MAX_PRICE_AUCTION_PARALLEL_PROFILES = 10;
+
+export function normalizePriceAuctionParallelCount(raw?: number | null): number {
+  if (raw == null || !Number.isFinite(raw)) return 1;
+  return Math.max(1, Math.min(MAX_PRICE_AUCTION_PARALLEL_PROFILES, Math.floor(raw)));
+}
+
+export function normalizePriceAuctionJobs(
+  input: PmPriceAuctionRunInput
+): PmPriceAuctionProfileJobInput[] {
+  const rawJobs: PmPriceAuctionProfileJobInput[] =
+    Array.isArray(input.profileJobs) && input.profileJobs.length > 0
+      ? input.profileJobs
+      : [{ profileId: input.profileId, targets: input.targets ?? [] }];
+
+  const seen = new Set<number>();
+  const out: PmPriceAuctionProfileJobInput[] = [];
+  for (const job of rawJobs) {
+    if (!Number.isFinite(job.profileId) || seen.has(job.profileId)) continue;
+    const targets = Array.isArray(job.targets) ? job.targets : [];
+    if (targets.length === 0) continue;
+    seen.add(job.profileId);
+    out.push({
+      profileId: job.profileId,
+      profileName: job.profileName,
+      targets: targets.map((t) => ({
+        ...t,
+        profileId: t.profileId ?? job.profileId,
+        profileName: t.profileName ?? job.profileName
+      }))
+    });
+  }
+  return out;
+}
+
+export interface RunSequentialPriceAuctionProfilesDeps extends BaseMultiProfileDeps {
+  input: PmPriceAuctionRunInput;
+  runSingleProfile: (ctx: {
+    profile: BrowserProfileDto;
+    pickerTabId: string;
+    input: PmPriceAuctionRunInput;
+    signal: AbortSignal;
+    background?: boolean;
+    onStatusChange: (status: PmPriceAuctionRunStatusDto) => void;
+  }) => Promise<PmPriceAuctionRunStatusDto>;
+  onStatusChange: (status: PmPriceAuctionRunStatusDto) => void;
+  createIdleStatus: () => PmPriceAuctionRunStatusDto;
+  runId?: string;
+}
+
+function clonePriceAuctionShop(s: PmPriceAuctionShopProgressDto): PmPriceAuctionShopProgressDto {
+  return { ...s, errorLines: [...s.errorLines] };
+}
+
+function clonePriceAuctionStatus(s: PmPriceAuctionRunStatusDto): PmPriceAuctionRunStatusDto {
+  return {
+    ...s,
+    shops: s.shops.map(clonePriceAuctionShop),
+    errorLines: [...s.errorLines],
+    activeProfileNames: s.activeProfileNames ? [...s.activeProfileNames] : undefined,
+    profileProgress: s.profileProgress ? s.profileProgress.map((p) => ({ ...p })) : undefined
+  };
+}
+
+export async function runSequentialPriceAuctionProfiles(
+  deps: RunSequentialPriceAuctionProfilesDeps
+): Promise<PmPriceAuctionRunStatusDto> {
+  const jobs = normalizePriceAuctionJobs(deps.input);
+  const runId = deps.runId ?? randomUUID();
+  const fmtAbort = deps.formatHumanAbortMessage ?? defaultHumanAbortMsg;
+  const requestedParallel = normalizePriceAuctionParallelCount(deps.input.parallelCount);
+
+  if (jobs.length === 0) {
+    const empty: PmPriceAuctionRunStatusDto = {
+      ...deps.createIdleStatus(),
+      ok: false,
+      running: false,
+      runId,
+      parallelCount: 1,
+      completedAccounts: 0,
+      activeProfileNames: [],
+      profileProgress: [],
+      phaseText: 'Chưa chọn shop nào để tham gia Đấu Giá Rẻ Vô Địch.',
+      message: 'Chưa chọn shop nào để tham gia Đấu Giá Rẻ Vô Địch.'
+    };
+    deps.onStatusChange(clonePriceAuctionStatus(empty));
+    return empty;
+  }
+
+  if (jobs.length === 1) {
+    const job = jobs[0];
+    const singleInput: PmPriceAuctionRunInput = {
+      ...deps.input,
+      profileId: job.profileId,
+      targets: job.targets,
+      profileJobs: undefined
+    };
+    const profile = await deps.getProfile(job.profileId);
+    const pName = job.profileName || profile.name;
+    const bootShops: PmPriceAuctionShopProgressDto[] = job.targets.map((t) => ({
+      profileId: job.profileId,
+      profileName: pName,
+      discoveredShopId: t.discoveredShopId,
+      rowKey: t.rowKey,
+      shopId: t.shopId ?? null,
+      label: t.label,
+      status: 'pending',
+      stepLabel: 'Chờ',
+      homeAuctionCount: null,
+      nominatedProducts: 0,
+      failedProducts: 0,
+      skippedProducts: 0,
+      pagesVisited: 0,
+      summary: '',
+      errorLines: []
+    }));
+
+    const emitSingle = (sub: PmPriceAuctionRunStatusDto) => {
+      const pAbort = deps.getProfileAbortReason(job.profileId);
+      let singleState: PmPriceAuctionProfileRunState;
+      if (sub.running) {
+        singleState = 'running';
+      } else if (deps.signal.aborted) {
+        singleState = 'stopped';
+      } else if (sub.needsHuman || pAbort) {
+        singleState = 'needs_human';
+      } else if (!sub.ok || sub.failedShops > 0) {
+        singleState = 'failed';
+      } else {
+        singleState = 'done';
+      }
+      const singleProgress: PmPriceAuctionProfileProgressDto = {
+        profileId: job.profileId,
+        profileName: pName,
+        status: singleState,
+        currentShopIndex: sub.currentShopIndex,
+        totalShops: sub.totalShops || bootShops.length,
+        completedShops: sub.completedShops,
+        skippedShops: sub.skippedShops,
+        failedShops: sub.failedShops,
+        nominatedProducts: sub.totalNominated,
+        failedProducts: sub.totalFailed,
+        currentProductName: sub.currentProductName,
+        phaseText: sub.phaseText,
+        error: singleState === 'failed' || singleState === 'needs_human' ? sub.message : null
+      };
+      const wrapped: PmPriceAuctionRunStatusDto = {
+        ...sub,
+        profileId: sub.profileId ?? job.profileId,
+        currentAccountIndex: 1,
+        totalAccounts: 1,
+        currentProfileName: pName,
+        parallelCount: 1,
+        completedAccounts: sub.running ? 0 : 1,
+        activeProfileNames: sub.running ? [pName] : [],
+        profileProgress: [singleProgress],
+        shops: sub.shops.map((s) => ({
+          ...s,
+          profileId: s.profileId ?? job.profileId,
+          profileName: s.profileName ?? pName
+        }))
+      };
+      deps.onStatusChange(clonePriceAuctionStatus(wrapped));
+      return wrapped;
+    };
+
+    const ens = await deps.ensurePicker(profile, deps.signal, { background: false });
+    if (!ens.ok) {
+      return emitSingle({
+        ...deps.createIdleStatus(),
+        ok: false,
+        running: false,
+        runId,
+        profileId: job.profileId,
+        totalShops: bootShops.length,
+        needsHuman: Boolean(ens.needsHuman),
+        phaseText: ens.message,
+        message: ens.message,
+        shops: bootShops,
+        summaryText: ens.message
+      });
+    }
+
+    try {
+      const finalSub = await deps.runSingleProfile({
+        profile,
+        pickerTabId: ens.tabId,
+        input: singleInput,
+        signal: deps.signal,
+        background: false,
+        onStatusChange: (next) => {
+          emitSingle(next);
+        }
+      });
+      return emitSingle(finalSub);
+    } finally {
+      deps.onShopsChanged?.(job.profileId);
+    }
+  }
+
+  const effectiveParallel = Math.min(requestedParallel, jobs.length);
+  const isParallel = effectiveParallel > 1;
+  const allShops: PmPriceAuctionShopProgressDto[] = [];
+  const offsets: number[] = [];
+  const profileProgress: PmPriceAuctionProfileProgressDto[] = [];
+
+  for (const job of jobs) {
+    offsets.push(allShops.length);
+    const initialName = job.profileName ?? `#${job.profileId}`;
+    profileProgress.push({
+      profileId: job.profileId,
+      profileName: initialName,
+      status: 'pending',
+      currentShopIndex: 0,
+      totalShops: job.targets.length,
+      completedShops: 0,
+      skippedShops: 0,
+      failedShops: 0,
+      nominatedProducts: 0,
+      failedProducts: 0,
+      currentProductName: '',
+      phaseText: 'Chờ đến lượt...',
+      error: null
+    });
+    for (const t of job.targets) {
+      allShops.push({
+        profileId: job.profileId,
+        profileName: initialName,
+        discoveredShopId: t.discoveredShopId,
+        rowKey: t.rowKey,
+        shopId: t.shopId ?? null,
+        label: t.label,
+        status: 'pending',
+        stepLabel: 'Chờ',
+        homeAuctionCount: null,
+        nominatedProducts: 0,
+        failedProducts: 0,
+        skippedProducts: 0,
+        pagesVisited: 0,
+        summary: '',
+        errorLines: []
+      });
+    }
+  }
+
+  const subStats = jobs.map(() => ({
+    completedShops: 0,
+    skippedShops: 0,
+    failedShops: 0,
+    nominatedProducts: 0,
+    failedProducts: 0,
+    currentShopIndex: 0
+  }));
+  const errorLinesByJob: string[][] = jobs.map(() => []);
+  const sectionSummaries: Array<string | null> = jobs.map(() => null);
+  const profileCache: Array<BrowserProfileDto | null> = jobs.map(() => null);
+  const subaccountKeyByJob: Array<string | null> = jobs.map(() => null);
+
+  const totalShops = allShops.length;
+  const totalAccounts = jobs.length;
+  const initialPhase = isParallel
+    ? `Đang khởi chạy song song tối đa ${effectiveParallel}/${totalAccounts} tài khoản (${totalShops} shop)...`
+    : `Đang khởi chạy tuần tự ${totalAccounts} tài khoản (${totalShops} shop)...`;
+
+  const agg: PmPriceAuctionRunStatusDto = {
+    ...deps.createIdleStatus(),
+    ok: true,
+    running: true,
+    runId,
+    profileId: jobs[0].profileId,
+    currentAccountIndex: 0,
+    totalAccounts,
+    currentProfileName: jobs[0].profileName ?? null,
+    parallelCount: effectiveParallel,
+    completedAccounts: 0,
+    activeProfileNames: [],
+    profileProgress,
+    currentShopIndex: 0,
+    totalShops,
+    phaseText: initialPhase,
+    message: initialPhase,
+    shops: allShops,
+    errorLines: [],
+    summaryText: ''
+  };
+
+  let anyNeedsHuman = false;
+
+  const computeTotals = () => {
+    let completedShops = 0;
+    let skippedShops = 0;
+    let failedShops = 0;
+    let totalNominated = 0;
+    let totalFailed = 0;
+    let shopIndexSum = 0;
+    for (let i = 0; i < jobs.length; i++) {
+      const st = subStats[i];
+      completedShops += st.completedShops;
+      skippedShops += st.skippedShops;
+      failedShops += st.failedShops;
+      totalNominated += st.nominatedProducts;
+      totalFailed += st.failedProducts;
+      const settled = st.completedShops + st.skippedShops + st.failedShops;
+      shopIndexSum +=
+        profileProgress[i].status === 'running'
+          ? Math.max(settled, profileProgress[i].currentShopIndex)
+          : settled;
+    }
+    return {
+      completedShops,
+      skippedShops,
+      failedShops,
+      totalNominated,
+      totalFailed,
+      shopIndexSum: Math.min(totalShops, shopIndexSum)
+    };
+  };
+
+  const recomputeAndEmit = (overrides: Partial<PmPriceAuctionRunStatusDto> = {}) => {
+    const totals = computeTotals();
+    const completedAccounts = profileProgress.filter(
+      (p) => p.status !== 'pending' && p.status !== 'running'
+    ).length;
+    const activeProfiles = profileProgress.filter((p) => p.status === 'running');
+    const activeProfileNames = activeProfiles.map((p) => p.profileName);
+
+    Object.assign(agg, overrides, {
+      completedShops: totals.completedShops,
+      skippedShops: totals.skippedShops,
+      failedShops: totals.failedShops,
+      totalNominated: totals.totalNominated,
+      totalFailed: totals.totalFailed,
+      totalShops,
+      parallelCount: effectiveParallel,
+      completedAccounts,
+      activeProfileNames,
+      profileProgress,
+      errorLines: errorLinesByJob.flat(),
+      currentShopIndex:
+        !isParallel && overrides.currentShopIndex !== undefined
+          ? overrides.currentShopIndex
+          : totals.shopIndexSum
+    });
+
+    if (agg.running && isParallel) {
+      if (activeProfiles.length > 0) {
+        const detail = activeProfiles
+          .map(
+            (p) =>
+              `${p.profileName}: ${p.currentShopIndex}/${p.totalShops} shop (${p.nominatedProducts} đề cử)`
+          )
+          .join(' · ');
+        const text = `Đang chạy song song ${activeProfiles.length}/${totalAccounts} tài khoản (${detail})`;
+        agg.phaseText = text;
+        agg.message = text;
+      }
+      agg.currentAccountIndex = Math.min(totalAccounts, completedAccounts + activeProfiles.length);
+      agg.currentProfileName = activeProfileNames.join(', ') || null;
+    }
+
+    deps.onStatusChange(clonePriceAuctionStatus(agg));
+  };
+
+  const markJobLoadError = (accIdx: number, err: unknown) => {
+    const job = jobs[accIdx];
+    const startOffset = offsets[accIdx];
+    const msg = err instanceof Error ? err.message : String(err);
+    const pName = job.profileName ?? `#${job.profileId}`;
+    for (let j = 0; j < job.targets.length; j++) {
+      agg.shops[startOffset + j] = {
+        ...agg.shops[startOffset + j],
+        profileId: job.profileId,
+        profileName: pName,
+        status: 'failed',
+        stepLabel: 'Lỗi tải acc',
+        summary: msg,
+        errorLines: [msg]
+      };
+    }
+    subStats[accIdx] = {
+      completedShops: 0,
+      skippedShops: 0,
+      failedShops: job.targets.length,
+      nominatedProducts: 0,
+      failedProducts: 0,
+      currentShopIndex: job.targets.length
+    };
+    profileProgress[accIdx] = {
+      ...profileProgress[accIdx],
+      profileName: pName,
+      status: 'failed',
+      currentShopIndex: job.targets.length,
+      failedShops: job.targets.length,
+      phaseText: msg,
+      error: msg
+    };
+    errorLinesByJob[accIdx] = [`[${pName}] ${msg}`];
+    sectionSummaries[accIdx] = `=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n✗ ${msg}`;
+    deps.onLog('error', 'price-auction', `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] ${msg}`);
+    recomputeAndEmit({
+      currentAccountIndex: accIdx + 1,
+      currentProfileName: pName,
+      currentShopIndex: startOffset + job.targets.length
+    });
+  };
+
+  const markPendingStopped = () => {
+    let changed = false;
+    for (let i = 0; i < profileProgress.length; i++) {
+      if (profileProgress[i].status === 'pending') {
+        profileProgress[i] = {
+          ...profileProgress[i],
+          status: 'stopped',
+          phaseText: 'Đã dừng trước khi bắt đầu.'
+        };
+        changed = true;
+      }
+    }
+    if (changed) recomputeAndEmit();
+  };
+
+  recomputeAndEmit();
+
+  const pendingIndices: number[] = [];
+  if (isParallel) {
+    for (let accIdx = 0; accIdx < jobs.length; accIdx++) {
+      if (deps.signal.aborted) {
+        markPendingStopped();
+        break;
+      }
+      const job = jobs[accIdx];
+      try {
+        const profile = await deps.getProfile(job.profileId);
+        const pName = job.profileName || profile.name;
+        profileCache[accIdx] = profile;
+        profileProgress[accIdx].profileName = pName;
+        const startOffset = offsets[accIdx];
+        for (let j = 0; j < job.targets.length; j++) {
+          agg.shops[startOffset + j].profileName = pName;
+        }
+        subaccountKeyByJob[accIdx] =
+          profile.loginType === 'subaccount' && profile.subaccountUser?.trim()
+            ? profile.subaccountUser.trim().toLowerCase()
+            : null;
+        pendingIndices.push(accIdx);
+      } catch (err) {
+        markJobLoadError(accIdx, err);
+      }
+    }
+  } else {
+    for (let accIdx = 0; accIdx < jobs.length; accIdx++) {
+      pendingIndices.push(accIdx);
+    }
+  }
+
+  const activeSubaccounts = new Set<string>();
+  const waiters: Array<() => void> = [];
+  const wakeWaiters = () => {
+    while (waiters.length > 0) {
+      waiters.shift()!();
+    }
+  };
+  const onGlobalAbort = () => wakeWaiters();
+  deps.signal.addEventListener('abort', onGlobalAbort, { once: true });
+
+  const waitForSlotOrAbort = (): Promise<void> => {
+    if (deps.signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolveWaiter) => {
+      waiters.push(resolveWaiter);
+    });
+  };
+
+  const worker = async () => {
+    while (true) {
+      if (deps.signal.aborted) {
+        markPendingStopped();
+        break;
+      }
+      if (pendingIndices.length === 0) break;
+
+      const pos = pendingIndices.findIndex((idx) => {
+        const subKey = subaccountKeyByJob[idx];
+        return !subKey || !activeSubaccounts.has(subKey);
+      });
+      if (pos === -1) {
+        await waitForSlotOrAbort();
+        continue;
+      }
+
+      const accIdx = pendingIndices.splice(pos, 1)[0];
+      const subKey = subaccountKeyByJob[accIdx];
+      if (subKey) activeSubaccounts.add(subKey);
+
+      try {
+        const job = jobs[accIdx];
+        const startOffset = offsets[accIdx];
+        const profileSignal = deps.getProfileSignal(job.profileId);
+
+        let profile = profileCache[accIdx];
+        if (!profile) {
+          try {
+            profile = await deps.getProfile(job.profileId);
+            profileCache[accIdx] = profile;
+          } catch (err) {
+            markJobLoadError(accIdx, err);
+            continue;
+          }
+        }
+
+        if (deps.signal.aborted) {
+          profileProgress[accIdx] = {
+            ...profileProgress[accIdx],
+            status: 'stopped',
+            phaseText: 'Đã dừng trước khi bắt đầu.'
+          };
+          markPendingStopped();
+          break;
+        }
+
+        const pName = job.profileName || profile.name;
+        for (let j = 0; j < job.targets.length; j++) {
+          agg.shops[startOffset + j].profileName = pName;
+        }
+        profileProgress[accIdx] = {
+          ...profileProgress[accIdx],
+          profileName: pName,
+          status: 'running',
+          phaseText: 'Đang mở danh sách shop (/portal/shop)...',
+          error: null
+        };
+
+        recomputeAndEmit(
+          isParallel
+            ? {}
+            : {
+                profileId: job.profileId,
+                currentAccountIndex: accIdx + 1,
+                currentProfileName: pName,
+                currentShopIndex: startOffset,
+                phaseText: prefixPhase(
+                  accIdx,
+                  totalAccounts,
+                  pName,
+                  'Đang mở danh sách shop (/portal/shop)...'
+                )
+              }
+        );
+
+        const ens = await deps.ensurePicker(profile, profileSignal, { background: isParallel });
+        if (deps.signal.aborted) {
+          profileProgress[accIdx] = {
+            ...profileProgress[accIdx],
+            status: 'stopped',
+            phaseText: 'Đã dừng.'
+          };
+          markPendingStopped();
+          break;
+        }
+
+        if (!ens.ok) {
+          const abortReason = deps.getProfileAbortReason(job.profileId);
+          const errMsg = abortReason ? fmtAbort(abortReason) : ens.message;
+          const isHuman = Boolean(ens.needsHuman || abortReason);
+          if (isHuman) anyNeedsHuman = true;
+          for (let j = 0; j < job.targets.length; j++) {
+            agg.shops[startOffset + j] = {
+              ...agg.shops[startOffset + j],
+              profileId: job.profileId,
+              profileName: pName,
+              status: 'failed',
+              stepLabel: isHuman ? 'Cần thao tác' : 'Lỗi mở acc',
+              summary: errMsg,
+              errorLines: [errMsg]
+            };
+          }
+          subStats[accIdx] = {
+            completedShops: 0,
+            skippedShops: 0,
+            failedShops: job.targets.length,
+            nominatedProducts: 0,
+            failedProducts: 0,
+            currentShopIndex: job.targets.length
+          };
+          profileProgress[accIdx] = {
+            ...profileProgress[accIdx],
+            status: isHuman ? 'needs_human' : 'failed',
+            currentShopIndex: job.targets.length,
+            failedShops: job.targets.length,
+            currentProductName: '',
+            phaseText: errMsg,
+            error: errMsg
+          };
+          errorLinesByJob[accIdx] = [`[${pName}] ${errMsg}`];
+          sectionSummaries[accIdx] = `=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n✗ ${errMsg}`;
+          deps.onLog(
+            isHuman ? 'warn' : 'error',
+            'price-auction',
+            `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] ${errMsg} — chuyển sang tài khoản tiếp theo.`
+          );
+          recomputeAndEmit(
+            isParallel
+              ? { needsHuman: anyNeedsHuman }
+              : {
+                  currentShopIndex: startOffset + job.targets.length,
+                  needsHuman: anyNeedsHuman
+                }
+          );
+          continue;
+        }
+
+        let lastSub: PmPriceAuctionRunStatusDto | null = null;
+        try {
+          const singleInput: PmPriceAuctionRunInput = {
+            ...deps.input,
+            profileId: job.profileId,
+            targets: job.targets,
+            profileJobs: undefined
+          };
+          const subResult = await deps.runSingleProfile({
+            profile,
+            pickerTabId: ens.tabId,
+            input: singleInput,
+            signal: profileSignal,
+            background: isParallel,
+            onStatusChange: (sub) => {
+              lastSub = sub;
+              for (let j = 0; j < sub.shops.length && startOffset + j < agg.shops.length; j++) {
+                agg.shops[startOffset + j] = {
+                  ...sub.shops[j],
+                  profileId: job.profileId,
+                  profileName: pName
+                };
+              }
+              subStats[accIdx] = {
+                completedShops: sub.completedShops,
+                skippedShops: sub.skippedShops,
+                failedShops: sub.failedShops,
+                nominatedProducts: sub.totalNominated,
+                failedProducts: sub.totalFailed,
+                currentShopIndex: sub.currentShopIndex
+              };
+              errorLinesByJob[accIdx] = sub.errorLines.map((line) => `[${pName}] ${line}`);
+              profileProgress[accIdx] = {
+                ...profileProgress[accIdx],
+                currentShopIndex: sub.currentShopIndex,
+                completedShops: sub.completedShops,
+                skippedShops: sub.skippedShops,
+                failedShops: sub.failedShops,
+                nominatedProducts: sub.totalNominated,
+                failedProducts: sub.totalFailed,
+                currentProductName: sub.currentProductName,
+                phaseText: sub.phaseText
+              };
+              recomputeAndEmit(
+                isParallel
+                  ? { needsHuman: anyNeedsHuman || Boolean(sub.needsHuman) }
+                  : {
+                      profileId: job.profileId,
+                      currentAccountIndex: accIdx + 1,
+                      currentProfileName: pName,
+                      currentShopIndex: startOffset + sub.currentShopIndex,
+                      currentProductName: sub.currentProductName,
+                      phaseText: prefixPhase(accIdx, totalAccounts, pName, sub.phaseText),
+                      message: prefixPhase(accIdx, totalAccounts, pName, sub.message),
+                      needsHuman: anyNeedsHuman || Boolean(sub.needsHuman)
+                    }
+              );
+            }
+          });
+          lastSub = subResult;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const pAbortReason = deps.getProfileAbortReason(job.profileId);
+          const isStopped = deps.signal.aborted;
+          const isHuman = Boolean(pAbortReason) && !isStopped;
+          const finalMsg = pAbortReason ? fmtAbort(pAbortReason) : errMsg;
+
+          for (let j = 0; j < job.targets.length; j++) {
+            const row = agg.shops[startOffset + j];
+            if (row.status === 'pending' || row.status === 'running') {
+              agg.shops[startOffset + j] = {
+                ...row,
+                profileId: job.profileId,
+                profileName: pName,
+                status: 'failed',
+                stepLabel: isStopped ? 'Đã dừng' : isHuman ? 'Cần thao tác' : 'Lỗi',
+                summary: finalMsg,
+                errorLines: row.errorLines.includes(finalMsg)
+                  ? row.errorLines
+                  : [...row.errorLines, finalMsg]
+              };
+            }
+          }
+
+          let sliceDone = 0;
+          let sliceSkipped = 0;
+          let sliceFailed = 0;
+          let sliceNom = 0;
+          let sliceFailProd = 0;
+          for (let j = 0; j < job.targets.length; j++) {
+            const row = agg.shops[startOffset + j];
+            if (row.status === 'done') sliceDone += 1;
+            else if (row.status === 'skipped') sliceSkipped += 1;
+            else if (row.status === 'failed') sliceFailed += 1;
+            sliceNom += row.nominatedProducts;
+            sliceFailProd += row.failedProducts;
+          }
+          subStats[accIdx] = {
+            completedShops: sliceDone,
+            skippedShops: sliceSkipped,
+            failedShops: sliceFailed,
+            nominatedProducts: Math.max(subStats[accIdx].nominatedProducts, sliceNom),
+            failedProducts: Math.max(subStats[accIdx].failedProducts, sliceFailProd),
+            currentShopIndex: sliceDone + sliceSkipped + sliceFailed
+          };
+          errorLinesByJob[accIdx] = [...errorLinesByJob[accIdx], `[${pName}] ${finalMsg}`];
+          sectionSummaries[accIdx] = `=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n✗ ${finalMsg}`;
+          profileProgress[accIdx] = {
+            ...profileProgress[accIdx],
+            status: isStopped ? 'stopped' : isHuman ? 'needs_human' : 'failed',
+            currentShopIndex: subStats[accIdx].currentShopIndex,
+            completedShops: sliceDone,
+            skippedShops: sliceSkipped,
+            failedShops: sliceFailed,
+            nominatedProducts: subStats[accIdx].nominatedProducts,
+            failedProducts: subStats[accIdx].failedProducts,
+            currentProductName: '',
+            phaseText: finalMsg,
+            error: isStopped ? null : finalMsg
+          };
+          if (isHuman) anyNeedsHuman = true;
+          deps.onLog(
+            isStopped || isHuman ? 'warn' : 'error',
+            'price-auction',
+            `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] ${finalMsg}`
+          );
+          recomputeAndEmit({ needsHuman: anyNeedsHuman });
+          continue;
+        } finally {
+          deps.onShopsChanged?.(job.profileId);
+        }
+
+        if (lastSub) {
+          const finalSub = lastSub as PmPriceAuctionRunStatusDto;
+          const pAbortReason = deps.getProfileAbortReason(job.profileId);
+          const accHuman = Boolean(finalSub.needsHuman || pAbortReason);
+          const humanMsg = pAbortReason ? fmtAbort(pAbortReason) : finalSub.message;
+
+          for (let j = 0; j < job.targets.length; j++) {
+            const subRow = finalSub.shops[j];
+            if (subRow) {
+              agg.shops[startOffset + j] = {
+                ...subRow,
+                profileId: job.profileId,
+                profileName: pName
+              };
+            }
+            if (accHuman && agg.shops[startOffset + j].status === 'pending') {
+              agg.shops[startOffset + j] = {
+                ...agg.shops[startOffset + j],
+                status: 'failed',
+                stepLabel: 'Cần thao tác',
+                summary: humanMsg
+              };
+            }
+          }
+
+          let sliceDone = 0;
+          let sliceSkipped = 0;
+          let sliceFailed = 0;
+          for (let j = 0; j < job.targets.length; j++) {
+            const st = agg.shops[startOffset + j].status;
+            if (st === 'done') sliceDone += 1;
+            else if (st === 'skipped') sliceSkipped += 1;
+            else if (st === 'failed') sliceFailed += 1;
+          }
+          subStats[accIdx] = {
+            completedShops: sliceDone,
+            skippedShops: sliceSkipped,
+            failedShops: sliceFailed,
+            nominatedProducts: finalSub.totalNominated,
+            failedProducts: finalSub.totalFailed,
+            currentShopIndex: finalSub.currentShopIndex
+          };
+          errorLinesByJob[accIdx] = finalSub.errorLines.map((line) => `[${pName}] ${line}`);
+          sectionSummaries[accIdx] = `=== [Acc ${accIdx + 1}/${totalAccounts}] ${pName} ===\n${finalSub.summaryText || finalSub.message}`;
+
+          let finalState: PmPriceAuctionProfileRunState;
+          let finalError: string | null = null;
+          let finalPhase: string;
+          if (deps.signal.aborted) {
+            finalState = 'stopped';
+            finalPhase = finalSub.phaseText || finalSub.message || 'Đã dừng';
+          } else if (accHuman) {
+            finalState = 'needs_human';
+            finalError = humanMsg;
+            finalPhase = humanMsg;
+          } else if (sliceFailed > 0 || !finalSub.ok) {
+            finalState = 'failed';
+            finalError = finalSub.message;
+            finalPhase = finalSub.phaseText || finalSub.message;
+          } else {
+            finalState = 'done';
+            finalPhase = finalSub.phaseText || finalSub.message || 'Hoàn tất';
+          }
+
+          profileProgress[accIdx] = {
+            ...profileProgress[accIdx],
+            status: finalState,
+            currentShopIndex: finalSub.currentShopIndex || job.targets.length,
+            completedShops: sliceDone,
+            skippedShops: sliceSkipped,
+            failedShops: sliceFailed,
+            nominatedProducts: finalSub.totalNominated,
+            failedProducts: finalSub.totalFailed,
+            currentProductName: '',
+            phaseText: finalPhase,
+            error: finalError
+          };
+
+          if (accHuman && !deps.signal.aborted) {
+            anyNeedsHuman = true;
+            deps.onLog(
+              'warn',
+              'price-auction',
+              `[Acc ${accIdx + 1}/${totalAccounts}: ${pName}] Cần thao tác (${humanMsg}) — tiếp tục sang tài khoản sau.`
+            );
+          }
+
+          recomputeAndEmit({ needsHuman: anyNeedsHuman });
+          if (deps.signal.aborted) {
+            markPendingStopped();
+            break;
+          }
+        }
+      } finally {
+        if (subKey) activeSubaccounts.delete(subKey);
+        wakeWaiters();
+      }
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: effectiveParallel }, () => worker()));
+  } finally {
+    deps.signal.removeEventListener('abort', onGlobalAbort);
+  }
+
+  if (deps.signal.aborted) {
+    for (let i = 0; i < profileProgress.length; i++) {
+      if (profileProgress[i].status === 'pending') {
+        profileProgress[i] = {
+          ...profileProgress[i],
+          status: 'stopped',
+          phaseText: 'Đã dừng trước khi bắt đầu.'
+        };
+      }
+    }
+  }
+
+  const finalTotals = computeTotals();
+  const completedAccounts = profileProgress.filter(
+    (p) => p.status !== 'pending' && p.status !== 'running'
+  ).length;
+  const parallelTag = isParallel ? `, tối đa ${effectiveParallel} luồng` : '';
+  const headline = deps.signal.aborted
+    ? `Đã dừng Đấu Giá Rẻ Vô Địch (${totalAccounts} acc${parallelTag}): ${finalTotals.completedShops} xong / ${finalTotals.skippedShops} bỏ qua / ${finalTotals.failedShops} lỗi · ${finalTotals.totalNominated} SP đã đề cử.`
+    : `Hoàn tất Đấu Giá Rẻ Vô Địch ${totalAccounts} tài khoản${parallelTag ? ` (tối đa ${effectiveParallel} luồng)` : ''}: ${finalTotals.completedShops} xong / ${finalTotals.skippedShops} bỏ qua / ${finalTotals.failedShops} lỗi · ${finalTotals.totalNominated} SP đã đề cử.`;
+
+  agg.ok = !deps.signal.aborted && !anyNeedsHuman && finalTotals.failedShops === 0;
+  agg.running = false;
+  agg.needsHuman = anyNeedsHuman;
+  agg.parallelCount = effectiveParallel;
+  agg.completedAccounts = completedAccounts;
+  agg.activeProfileNames = [];
+  agg.profileProgress = profileProgress;
+  agg.phaseText = headline;
+  agg.message = headline;
+  agg.completedShops = finalTotals.completedShops;
+  agg.skippedShops = finalTotals.skippedShops;
+  agg.failedShops = finalTotals.failedShops;
+  agg.totalNominated = finalTotals.totalNominated;
+  agg.totalFailed = finalTotals.totalFailed;
+  agg.errorLines = errorLinesByJob.flat();
+  agg.summaryText = [headline, ...sectionSummaries.filter((s): s is string => Boolean(s))].join(
+    '\n\n'
+  );
+  deps.onStatusChange(clonePriceAuctionStatus(agg));
+  return clonePriceAuctionStatus(agg);
 }

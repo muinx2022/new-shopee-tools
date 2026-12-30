@@ -93,16 +93,18 @@ export function MarketingPanel({
     try {
       const list = await api.marketing.listProfiles();
       setProfiles(list);
-      onCheckedProfileIdsChange((prev) => {
-        const validIds = new Set(list.map((p) => p.profileId));
-        let changed = false;
-        const next = new Set<number>();
-        for (const id of prev) {
-          if (validIds.has(id)) next.add(id);
-          else changed = true;
-        }
-        return changed ? next : prev;
-      });
+      if (list.length > 0) {
+        onCheckedProfileIdsChange((prev) => {
+          const validIds = new Set(list.map((p) => p.profileId));
+          let changed = false;
+          const next = new Set<number>();
+          for (const id of prev) {
+            if (validIds.has(id)) next.add(id);
+            else changed = true;
+          }
+          return changed ? next : prev;
+        });
+      }
     } catch (err) {
       onError(`Không tải được hồ sơ Marketing: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -206,6 +208,10 @@ export function MarketingPanel({
       }
     });
 
+    const offSettings = api.events.onMktSettingsChanged((st) => {
+      setGlobalSettings(st);
+    });
+
     const offLog = api.events.onMktLog((entry) => {
       setLogs((prev) => [...prev.slice(-499), entry]);
     });
@@ -213,6 +219,7 @@ export function MarketingPanel({
     return () => {
       offShops();
       offStatus();
+      offSettings();
       offLog();
     };
   }, [api, loadProfiles, loadDayRows]);
@@ -257,14 +264,17 @@ export function MarketingPanel({
       onError(null);
       setNotice(null);
       try {
-        const saved = await api.marketing.saveSettings(next);
+        const saved = await api.marketing.saveSettings({
+          ...next,
+          autoScheduleProfileIds: next.autoScheduleProfileIds ?? Array.from(checkedProfileIds)
+        });
         setGlobalSettings(saved);
         setNotice({ level: 'ok', text: 'Đã lưu cài đặt chung Marketing.' });
       } catch (err) {
         onError(`Lưu cài đặt chung thất bại: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [api, onError]
+    [api, checkedProfileIds, onError]
   );
 
   const handleChangeFlashCheDo = useCallback(
@@ -293,8 +303,36 @@ export function MarketingPanel({
     [api, onError, onProfilesMutated, profiles]
   );
 
+  const handleToggleProgram = useCallback(
+    async (profileId: number, kind: MktProgramKind, checked: boolean) => {
+      onError(null);
+      const patch =
+        kind === 'flash'
+          ? { chonFlash: checked }
+          : kind === 'km'
+            ? { chonKm: checked }
+            : { chonCombo: checked };
+      try {
+        const savedCfg = await api.marketing.saveConfig({ profileId, ...patch });
+        setProfiles((prev) =>
+          prev.map((p) => (p.profileId === profileId ? { ...p, config: savedCfg } : p))
+        );
+        onProfilesMutated?.();
+      } catch (err) {
+        onError(
+          `Lưu lựa chọn chương trình thất bại: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    },
+    [api, onError, onProfilesMutated]
+  );
+
   const handleStartRun = useCallback(
-    async (profileIds: number[], programs: MktProgramKind[]) => {
+    async (
+      profileIds: number[],
+      programs: MktProgramKind[],
+      programsByProfile?: Record<number, MktProgramKind[]>
+    ) => {
       onError(null);
       setNotice(null);
       const ordered = sortProgramsByPriority(programs);
@@ -302,6 +340,7 @@ export function MarketingPanel({
         const status = await api.marketing.startRun({
           profileIds,
           programs: ordered,
+          ...(programsByProfile !== undefined ? { programsByProfile } : {}),
           manual: true
         });
         setRunStatus(status);
@@ -417,6 +456,7 @@ export function MarketingPanel({
         onSyncHub={handleSyncHub}
         onSaveSettings={handleSaveSettings}
         onChangeFlashCheDo={handleChangeFlashCheDo}
+        onToggleProgram={handleToggleProgram}
         onStartRun={handleStartRun}
         onStopRun={handleStopRun}
         onOpenSubaccount={handleOpenSubaccount}

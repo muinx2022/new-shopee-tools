@@ -10,6 +10,7 @@ import type {
   HubConfigDto,
   HubTestResultDto,
   LogLevel,
+  MktGlobalSettingsDto,
   MktProgramKind,
   ProfileLane,
   SaveAppUpdateConfigInput,
@@ -146,6 +147,17 @@ export function App(): React.ReactElement {
     createInitialOrdersSelectionState
   );
   const [mktCheckedIds, setMktCheckedIds] = useState<Set<number>>(() => new Set());
+  const mktCheckedIdsRef = useRef<Set<number>>(mktCheckedIds);
+  mktCheckedIdsRef.current = mktCheckedIds;
+  const [mktGlobalSettings, setMktGlobalSettings] = useState<MktGlobalSettingsDto>({
+    parallelCount: 1,
+    restMinSeconds: 180,
+    restMaxSeconds: 300,
+    autoScheduleEnabled: false,
+    autoScheduleProfileIds: []
+  });
+  const profilesLoadedRef = useRef(false);
+  const mktSettingsHydratedRef = useRef(false);
   const [exportCheckedShopIds, setExportCheckedShopIds] = useState<Set<number>>(() => new Set());
   const [exportShopsByProfile, setExportShopsByProfile] = useState<Map<number, number[]>>(
     () => new Map()
@@ -171,6 +183,12 @@ export function App(): React.ReactElement {
     () => new Set()
   );
   const [liveVideoPoolByProfile, setLiveVideoPoolByProfile] = useState<
+    Map<number, PmProfileShopPool>
+  >(() => new Map());
+  const [priceAuctionCheckedShopIds, setPriceAuctionCheckedShopIds] = useState<Set<number>>(
+    () => new Set()
+  );
+  const [priceAuctionPoolByProfile, setPriceAuctionPoolByProfile] = useState<
     Map<number, PmProfileShopPool>
   >(() => new Map());
 
@@ -408,6 +426,7 @@ export function App(): React.ReactElement {
       const list = await api.profiles.list();
       if (loadProfilesReqRef.current !== reqId) return false;
       setProfiles(list);
+      profilesLoadedRef.current = true;
       setSelectedProfileId((prev) => {
         if (prev !== null && list.some((p) => p.id === prev)) return prev;
         if (list.length === 0) return null;
@@ -421,6 +440,13 @@ export function App(): React.ReactElement {
     }
   }, [api]);
 
+  const persistMktCheckedIds = useCallback(
+    (nextSet: Set<number>) => {
+      void api.marketing.setAutoScheduleProfileIds(Array.from(nextSet)).catch(() => undefined);
+    },
+    [api]
+  );
+
   // Sync per-module tick sets when profiles list changes
   useEffect(() => {
     const profileIds = profiles.map((p) => p.id);
@@ -428,15 +454,21 @@ export function App(): React.ReactElement {
 
     setOrdersSelection((prev) => syncOrdersSelectionProfiles(prev, profileIds));
 
-    setMktCheckedIds((prev) => {
-      let changed = false;
-      const next = new Set<number>();
-      for (const id of prev) {
-        if (validSet.has(id)) next.add(id);
-        else changed = true;
+    if (profilesLoadedRef.current) {
+      const prevMkt = mktCheckedIdsRef.current;
+      let mktChanged = false;
+      const nextMkt = new Set<number>();
+      for (const id of prevMkt) {
+        if (validSet.has(id)) nextMkt.add(id);
+        else mktChanged = true;
       }
-      return changed ? next : prev;
-    });
+      if (mktChanged) {
+        setMktCheckedIds(nextMkt);
+        if (mktSettingsHydratedRef.current) {
+          persistMktCheckedIds(nextMkt);
+        }
+      }
+    }
 
     // Prune deleted profiles and their shop IDs from Export Excel lifted state
     const removedShopIds = new Set<number>();
@@ -482,6 +514,7 @@ export function App(): React.ReactElement {
     setMultiUploadPoolByProfile(prunePoolMap);
     setAttachVideoPoolByProfile(prunePoolMap);
     setLiveVideoPoolByProfile(prunePoolMap);
+    setPriceAuctionPoolByProfile(prunePoolMap);
   }, [profiles]);
 
   // Prune deleted shops from multi-account Product Man selection sets
@@ -501,6 +534,7 @@ export function App(): React.ReactElement {
     setMultiUploadCheckedShopIds(pruneChecked);
     setAttachVideoCheckedShopIds(pruneChecked);
     setLiveVideoCheckedShopIds(pruneChecked);
+    setPriceAuctionCheckedShopIds(pruneChecked);
   }, [shops]);
 
   const fallbackPmPoolByProfile = useMemo(() => {
@@ -540,6 +574,14 @@ export function App(): React.ReactElement {
     return map;
   }, [fallbackPmPoolByProfile, liveVideoPoolByProfile]);
 
+  const effectivePriceAuctionPool = useMemo(() => {
+    const map = new Map<number, PmProfileShopPool>(fallbackPmPoolByProfile);
+    for (const [pid, pool] of priceAuctionPoolByProfile.entries()) {
+      map.set(pid, pool);
+    }
+    return map;
+  }, [fallbackPmPoolByProfile, priceAuctionPoolByProfile]);
+
   const loadShops = useCallback(
     async (_profileId?: number) => {
       const reqId = ++loadShopsReqRef.current;
@@ -576,6 +618,17 @@ export function App(): React.ReactElement {
     }
   }, [api]);
 
+  const loadMktGlobalSettings = useCallback(async () => {
+    try {
+      const st = await api.marketing.getSettings();
+      setMktGlobalSettings(st);
+      setMktCheckedIds(new Set(st.autoScheduleProfileIds ?? []));
+      mktSettingsHydratedRef.current = true;
+    } catch {
+      // ignore if sidecar disconnected
+    }
+  }, [api]);
+
   // Initial load & subscriptions
   useEffect(() => {
     void api.sidecar
@@ -586,6 +639,7 @@ export function App(): React.ReactElement {
           void loadProfiles();
           void loadShops();
           void loadHubConfig();
+          void loadMktGlobalSettings();
         }
       })
       .catch(() => undefined);
@@ -618,7 +672,13 @@ export function App(): React.ReactElement {
         void loadProfiles();
         void loadShops();
         void loadHubConfig();
+        void loadMktGlobalSettings();
       }
+    });
+    const offMktSettings = api.events.onMktSettingsChanged((st) => {
+      setMktGlobalSettings(st);
+      setMktCheckedIds(new Set(st.autoScheduleProfileIds ?? []));
+      mktSettingsHydratedRef.current = true;
     });
     const offUpdater = api.events.onUpdaterStatus((st) => {
       setUpdaterStatus(st);
@@ -636,9 +696,10 @@ export function App(): React.ReactElement {
       offProgress();
       offShops();
       offSidecar();
+      offMktSettings();
       offUpdater();
     };
-  }, [api, loadProfiles, loadShops, loadHubConfig]);
+  }, [api, loadProfiles, loadShops, loadHubConfig, loadMktGlobalSettings]);
 
   useEffect(() => {
     setSelectedRowKeys(new Set());
@@ -1053,22 +1114,22 @@ export function App(): React.ReactElement {
           checked: mktCheckedIds.has(p.id),
           badgeText: `${p.shopCount} shop`
         }),
-        onToggle: (pid) =>
-          setMktCheckedIds((prev) => {
-            const next = new Set(prev);
-            if (next.has(pid)) next.delete(pid);
-            else next.add(pid);
-            return next;
-          }),
-        onBulkSet: (visibleIds, checked) =>
-          setMktCheckedIds((prev) => {
-            const next = new Set(prev);
-            for (const id of visibleIds) {
-              if (checked) next.add(id);
-              else next.delete(id);
-            }
-            return next;
-          })
+        onToggle: (pid) => {
+          const next = new Set(mktCheckedIds);
+          if (next.has(pid)) next.delete(pid);
+          else next.add(pid);
+          setMktCheckedIds(next);
+          persistMktCheckedIds(next);
+        },
+        onBulkSet: (visibleIds, checked) => {
+          const next = new Set(mktCheckedIds);
+          for (const id of visibleIds) {
+            if (checked) next.add(id);
+            else next.delete(id);
+          }
+          setMktCheckedIds(next);
+          persistMktCheckedIds(next);
+        }
       };
     }
 
@@ -1137,12 +1198,19 @@ export function App(): React.ReactElement {
                   checked: attachVideoCheckedShopIds,
                   setChecked: setAttachVideoCheckedShopIds
                 }
-              : {
-                  label: 'Upload Video',
-                  pool: effectiveLiveVideoPool,
-                  checked: liveVideoCheckedShopIds,
-                  setChecked: setLiveVideoCheckedShopIds
-                };
+              : pmActiveSubTab === 'priceAuction'
+                ? {
+                    label: 'Đấu Giá Rẻ Vô Địch',
+                    pool: effectivePriceAuctionPool,
+                    checked: priceAuctionCheckedShopIds,
+                    setChecked: setPriceAuctionCheckedShopIds
+                  }
+                : {
+                    label: 'Upload Video',
+                    pool: effectiveLiveVideoPool,
+                    checked: liveVideoCheckedShopIds,
+                    setChecked: setLiveVideoCheckedShopIds
+                  };
 
       return {
         enabled: true,
@@ -1173,6 +1241,7 @@ export function App(): React.ReactElement {
     pmActiveSubTab,
     ordersSelection,
     mktCheckedIds,
+    persistMktCheckedIds,
     exportShopsByProfile,
     exportCheckedShopIds,
     fallbackPmPoolByProfile,
@@ -1182,7 +1251,9 @@ export function App(): React.ReactElement {
     effectiveAttachVideoPool,
     attachVideoCheckedShopIds,
     effectiveLiveVideoPool,
-    liveVideoCheckedShopIds
+    liveVideoCheckedShopIds,
+    effectivePriceAuctionPool,
+    priceAuctionCheckedShopIds
   ]);
 
   const sidebarBusyIds = useMemo<ReadonlySet<number>>(() => {
@@ -1206,13 +1277,21 @@ export function App(): React.ReactElement {
         (pmActiveSubTab === 'multiUpload' && Boolean(progress.activeSlots?.includes('xem_upload'))) ||
         (pmActiveSubTab === 'attachVideo' && Boolean(progress.activeSlots?.includes('xem_video'))) ||
         (pmActiveSubTab === 'liveVideoUpload' &&
-          Boolean(progress.activeSlots?.includes('xem_live_video')))));
+          Boolean(progress.activeSlots?.includes('xem_live_video'))) ||
+        (pmActiveSubTab === 'priceAuction' &&
+          Boolean(progress.activeSlots?.includes('xem_price_auction')))));
   const activeConfigProfileId =
     activeControlTab === 'settings' &&
     settingsViewState.mode === 'edit' &&
     settingsViewState.section !== 'hub'
       ? (activeConfigProfile?.id ?? null)
       : null;
+
+  const mktAutoActiveCount = useMemo(
+    () => profiles.filter((p) => mktCheckedIds.has(p.id)).length,
+    [profiles, mktCheckedIds]
+  );
+  const mktAutoScheduleActive = mktGlobalSettings.autoScheduleEnabled && mktAutoActiveCount > 0;
 
   return (
     <div className="app-shell">
@@ -1446,6 +1525,11 @@ export function App(): React.ReactElement {
                   <path d="M11.6 16.8a3 3 0 1 1-5.8-1.6" />
                 </svg>
                 <span>Marketing</span>
+                {mktAutoScheduleActive && (
+                  <span className="panel-tab-auto-pill" title="Lịch tự động Marketing đang bật">
+                    Auto · {mktAutoActiveCount}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1501,6 +1585,39 @@ export function App(): React.ReactElement {
                     }
                   >
                     ✕ Đóng tiến trình
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {mktAutoScheduleActive && (
+              <div className="mkt-autosched-bar" role="status" aria-live="polite">
+                <span className="global-flow-bar-msg">
+                  🕒 Lịch tự động Marketing đang bật ({mktAutoActiveCount} TK đã tick)
+                </span>
+                <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                  {activeControlTab !== 'marketing' && (
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => switchToModuleTab('marketing')}
+                    >
+                      Mở Marketing
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-stop-now"
+                    onClick={() =>
+                      void runUiAction('Tắt lịch tự động Marketing', () =>
+                        api.marketing.saveSettings({
+                          ...mktGlobalSettings,
+                          autoScheduleEnabled: false
+                        })
+                      )
+                    }
+                  >
+                    Tắt lịch MKT
                   </button>
                 </div>
               </div>
@@ -1605,6 +1722,9 @@ export function App(): React.ReactElement {
                       liveVideoCheckedShopIds={liveVideoCheckedShopIds}
                       onLiveVideoCheckedShopIdsChange={setLiveVideoCheckedShopIds}
                       onLiveVideoPoolByProfileChange={setLiveVideoPoolByProfile}
+                      priceAuctionCheckedShopIds={priceAuctionCheckedShopIds}
+                      onPriceAuctionCheckedShopIdsChange={setPriceAuctionCheckedShopIds}
+                      onPriceAuctionPoolByProfileChange={setPriceAuctionPoolByProfile}
                     />
                   </React.Suspense>
                 </div>

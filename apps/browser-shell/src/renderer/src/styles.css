@@ -425,6 +425,26 @@ textarea {
   color: #ffffff;
 }
 
+.panel-tab-auto-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: var(--fg-warn);
+}
+
+.panel-tab.active .panel-tab-auto-pill {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.55);
+  color: #ffffff;
+}
+
 .panel-body {
   flex: 1;
   overflow-y: auto;
@@ -637,6 +657,20 @@ textarea {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mkt-autosched-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  background: rgba(245, 158, 11, 0.14);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.45);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-warn);
+  flex-shrink: 0;
 }
 
 .btn-success {
@@ -898,6 +932,14 @@ textarea {
 
 .browser-window-shell .tab-title {
   max-width: 160px;
+}
+
+.tab-profile-badge {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Right Browser Pane */

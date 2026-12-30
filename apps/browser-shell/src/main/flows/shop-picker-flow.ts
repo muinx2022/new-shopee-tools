@@ -27,6 +27,12 @@ import {
   SELLER_HOME_URL,
   isBanhang404OrPickerUrl
 } from './subaccount-entry-flow';
+import {
+  classifySellerLoginState,
+  createEmptySellerLoginProbe,
+  pageProbeSellerLoginState,
+  type SellerAutoLoginResult
+} from './seller-auto-login';
 
 export interface ShopPickerFlowDeps {
   sidecar: SidecarClient;
@@ -34,6 +40,14 @@ export interface ShopPickerFlowDeps {
   tabManager: TabManager;
   onLog: (level: 'info' | 'warn' | 'error' | 'success', source: string, message: string) => void;
   onShopsChanged: (profileId: number) => void;
+  autoLoginOnTab?: (
+    profile: BrowserProfileDto,
+    tabId: string,
+    signal?: AbortSignal
+  ) => Promise<SellerAutoLoginResult>;
+  openHotmailForProfile?: (profile: BrowserProfileDto) => Promise<boolean>;
+  watchTabForVerifyCode?: (profile: BrowserProfileDto, tabId: string) => void;
+  onNeedsHumanAttention?: (tabId: string, attention: 'verify' | 'login') => void;
 }
 
 const MAX_PICKER_PAGES = 50;
@@ -415,10 +429,127 @@ export async function gotoSellerCentreFromSubaccount(
   const wc = deps.tabManager.getWebContents(tabId);
   if (!wc) return { ok: false, message: 'Không tìm thấy tab Subaccount đang mở.' };
 
+  let attemptedAutoLogin = false;
+
+  const handleVerifyGate = async (curUrl: string): Promise<FlowActionResult> => {
+    detachTrustedDebugger(wc);
+    deps.tabManager.setTabAttention?.(tabId, 'verify');
+    deps.tabManager.activateTab(tabId, { force: true });
+    deps.onNeedsHumanAttention?.(tabId, 'verify');
+    const probe = await execPageFn(wc, pageProbeSellerLoginState).catch(() =>
+      createEmptySellerLoginProbe()
+    );
+    const state = classifySellerLoginState(curUrl, probe, profile.loginType);
+    if (state === 'needs_verify_code') {
+      await deps.openHotmailForProfile?.(profile);
+      return {
+        ok: false,
+        needsHuman: true,
+        tabId,
+        message: 'Phát hiện trang nhập mã xác minh — đã mở sẵn hotmail.com để bạn lấy mã.'
+      };
+    }
+    deps.watchTabForVerifyCode?.(profile, tabId);
+    return {
+      ok: false,
+      needsHuman: true,
+      tabId,
+      message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
+    };
+  };
+
+  const handleLoginGate = async (): Promise<FlowActionResult | null> => {
+    if (!deps.autoLoginOnTab) {
+      detachTrustedDebugger(wc);
+      deps.tabManager.activateTab(tabId);
+      return {
+        ok: false,
+        needsHuman: true,
+        tabId,
+        message:
+          'Tab Subaccount đang ở màn đăng nhập — hãy đăng nhập tài khoản phụ, app sẽ tự động vào danh sách shop (/portal/shop).'
+      };
+    }
+    if (attemptedAutoLogin) {
+      detachTrustedDebugger(wc);
+      deps.tabManager.setTabAttention?.(tabId, 'login');
+      deps.tabManager.activateTab(tabId, { force: true });
+      deps.onNeedsHumanAttention?.(tabId, 'login');
+      deps.watchTabForVerifyCode?.(profile, tabId);
+      return {
+        ok: false,
+        needsHuman: true,
+        tabId,
+        message: 'Tab Subaccount vẫn đang ở màn đăng nhập — hãy đăng nhập thủ công.'
+      };
+    }
+
+    attemptedAutoLogin = true;
+    detachTrustedDebugger(wc);
+    const res = await deps.autoLoginOnTab(profile, tabId, signal);
+    if (res.outcome === 'aborted') {
+      throw new Error('Đã dừng bởi người dùng');
+    }
+    if (res.outcome === 'logged_in') {
+      await deps.tabManager.waitForTabFinishLoad(tabId, 15_000, signal);
+      return null;
+    }
+    if (res.outcome === 'needs_verify_code') {
+      deps.tabManager.setTabAttention?.(tabId, 'verify');
+      deps.tabManager.activateTab(tabId, { force: true });
+      deps.onNeedsHumanAttention?.(tabId, 'verify');
+      return { ok: false, needsHuman: true, tabId, message: res.message };
+    }
+    if (res.outcome === 'needs_captcha') {
+      deps.tabManager.setTabAttention?.(tabId, 'verify');
+      deps.tabManager.activateTab(tabId, { force: true });
+      deps.onNeedsHumanAttention?.(tabId, 'verify');
+      deps.watchTabForVerifyCode?.(profile, tabId);
+      return { ok: false, needsHuman: true, tabId, message: res.message };
+    }
+    deps.tabManager.setTabAttention?.(tabId, 'login');
+    deps.tabManager.activateTab(tabId, { force: true });
+    deps.onNeedsHumanAttention?.(tabId, 'login');
+    deps.watchTabForVerifyCode?.(profile, tabId);
+    return { ok: false, needsHuman: true, tabId, message: res.message };
+  };
+
   if (profile.loginType !== 'subaccount') {
     if (!isBanhangUrl(wc.getURL()) || isBanhang404OrPickerUrl(wc.getURL())) {
       await wc.loadURL(SELLER_HOME_URL).catch(() => undefined);
       await deps.tabManager.waitForTabFinishLoad(tabId, 25_000, signal);
+    }
+    const curDirectUrl = wc.getURL();
+    const directAlert = classifyShopeeTabAlert(curDirectUrl);
+    if (directAlert === 'verify') {
+      return await handleVerifyGate(curDirectUrl);
+    }
+    if (directAlert === 'login' && deps.autoLoginOnTab) {
+      const res = await deps.autoLoginOnTab(profile, tabId, signal);
+      if (res.outcome === 'aborted') {
+        throw new Error('Đã dừng bởi người dùng');
+      }
+      if (res.outcome === 'logged_in') {
+        let postUrl = wc.getURL();
+        if (!isBanhangUrl(postUrl) || isBanhang404OrPickerUrl(postUrl)) {
+          await wc.loadURL(SELLER_HOME_URL).catch(() => undefined);
+          await deps.tabManager.waitForTabFinishLoad(tabId, 25_000, signal);
+          postUrl = wc.getURL();
+        }
+        const postAlert = classifyShopeeTabAlert(postUrl);
+        if (postAlert === 'verify') {
+          return await handleVerifyGate(postUrl);
+        }
+        if (postAlert === 'login') {
+          const attn = checkAttention(deps, tabId);
+          if (attn) return attn;
+        }
+        if (!opts?.background) {
+          deps.tabManager.activateTab(tabId);
+        }
+        return { ok: true, tabId, message: 'Đã mở Kênh Người bán (banhang.shopee.vn).' };
+      }
+      return { ok: false, needsHuman: true, tabId, message: res.message };
     }
     const attn = checkAttention(deps, tabId);
     if (attn) return attn;
@@ -433,7 +564,12 @@ export async function gotoSellerCentreFromSubaccount(
     return ensureShopPickerAfterSso(deps, profile, tabId, signal, opts);
   }
 
-  if (classifyShopeeTabAlert(wc.getURL()) === 'verify') {
+  const entryUrl = wc.getURL();
+  const entryAlert = classifyShopeeTabAlert(entryUrl);
+  if (entryAlert === 'verify') {
+    if (deps.autoLoginOnTab || deps.openHotmailForProfile || deps.watchTabForVerifyCode) {
+      return await handleVerifyGate(entryUrl);
+    }
     deps.tabManager.activateTab(tabId);
     detachTrustedDebugger(wc);
     return {
@@ -444,16 +580,28 @@ export async function gotoSellerCentreFromSubaccount(
     };
   }
 
-  const hasLoginForm = await execPageFn(wc, pageIsLoginForm).catch(() => false);
-  if (hasLoginForm) {
-    deps.tabManager.activateTab(tabId);
-    detachTrustedDebugger(wc);
-    return {
-      ok: false,
-      needsHuman: true,
-      tabId,
-      message: 'Tab Subaccount đang ở màn đăng nhập — hãy đăng nhập tài khoản phụ, app sẽ tự động vào danh sách shop (/portal/shop).'
-    };
+  if (deps.autoLoginOnTab) {
+    const entryProbe = await execPageFn(wc, pageProbeSellerLoginState).catch(() =>
+      createEmptySellerLoginProbe()
+    );
+    const entryState = classifySellerLoginState(entryUrl, entryProbe, profile.loginType);
+    if (entryState === 'needs_verify_code') {
+      return await handleVerifyGate(entryUrl);
+    }
+    if (entryAlert === 'login' || entryProbe.hasForm) {
+      const loginRes = await handleLoginGate();
+      if (loginRes) return loginRes;
+    }
+  } else {
+    const hasLoginForm = await execPageFn(wc, pageIsLoginForm).catch(() => false);
+    if (entryAlert === 'login' || hasLoginForm) {
+      const loginRes = await handleLoginGate();
+      if (loginRes) return loginRes;
+    }
+  }
+
+  if (isBanhangUrl(wc.getURL())) {
+    return ensureShopPickerAfterSso(deps, profile, tabId, signal, opts);
   }
 
   let jumpedTabId: string | null = null;
@@ -484,55 +632,59 @@ export async function gotoSellerCentreFromSubaccount(
     if (!curPath.includes('/account')) {
       deps.onLog('info', 'sso', `[${profile.name}] Bước A: Tìm mục "Tài khoản của tôi"...`);
       let myAccount: Point | null = null;
+      let loggedInDuringStepA = false;
       const acctDeadline = Date.now() + 6_000;
       while (Date.now() < acctDeadline) {
         if (signal?.aborted) throw new Error('Đã dừng bởi người dùng');
         if (wc.isDestroyed() || !deps.tabManager.getTab(tabId)) {
           return { ok: false, tabId, message: 'Tab trình duyệt đã đóng.' };
         }
-        const alert = classifyShopeeTabAlert(wc.getURL());
+        const curStepAUrl = wc.getURL();
+        const alert = classifyShopeeTabAlert(curStepAUrl);
         if (alert === 'verify') {
-          deps.tabManager.activateTab(tabId);
-          return {
-            ok: false,
-            needsHuman: true,
-            tabId,
-            message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
-          };
+          return await handleVerifyGate(curStepAUrl);
         }
         if (alert === 'login' || (await execPageFn(wc, pageIsLoginForm).catch(() => false))) {
-          deps.tabManager.activateTab(tabId);
-          return {
-            ok: false,
-            needsHuman: true,
-            tabId,
-            message: 'Tab Subaccount đang ở màn đăng nhập — hãy đăng nhập tài khoản phụ, app sẽ tự động vào danh sách shop (/portal/shop).'
-          };
+          const loginRes = await handleLoginGate();
+          if (loginRes) return loginRes;
+          loggedInDuringStepA = true;
+          if (isBanhangUrl(wc.getURL())) {
+            return ensureShopPickerAfterSso(deps, profile, tabId, signal, opts);
+          }
+          await ensureTrustedDebugger(wc);
+          if (wc.getURL().toLowerCase().includes('/account')) break;
+          continue;
         }
         myAccount = await execPageFn(wc, pageLocateByText, [accountSelectors, 'tai khoan cua toi|my account'], true);
         if (myAccount) break;
         await sleep(400, signal);
       }
 
-      if (myAccount) {
-        deps.onLog('info', 'sso', `[${profile.name}] Bấm trustedClick "Tài khoản của tôi" (${myAccount.x}, ${myAccount.y})...`);
-        await trustedClick(wc, myAccount.x, myAccount.y);
-        await sleep(1200, signal);
-      } else {
-        deps.onLog('info', 'sso', `[${profile.name}] Chưa thấy mục menu, điều hướng tới ${SUBACCOUNT_ACCOUNT_URL}...`);
-        await wc.loadURL(SUBACCOUNT_ACCOUNT_URL).catch(() => undefined);
-        await deps.tabManager.waitForTabFinishLoad(tabId, 20_000, signal);
-      }
+      if (!loggedInDuringStepA || !wc.getURL().toLowerCase().includes('/account')) {
+        if (myAccount) {
+          deps.onLog('info', 'sso', `[${profile.name}] Bấm trustedClick "Tài khoản của tôi" (${myAccount.x}, ${myAccount.y})...`);
+          await trustedClick(wc, myAccount.x, myAccount.y);
+          await sleep(1200, signal);
+        } else {
+          deps.onLog('info', 'sso', `[${profile.name}] Chưa thấy mục menu, điều hướng tới ${SUBACCOUNT_ACCOUNT_URL}...`);
+          await wc.loadURL(SUBACCOUNT_ACCOUNT_URL).catch(() => undefined);
+          await deps.tabManager.waitForTabFinishLoad(tabId, 20_000, signal);
+        }
 
-      const loginAfterAcct = await execPageFn(wc, pageIsLoginForm).catch(() => false);
-      if (loginAfterAcct) {
-        deps.tabManager.activateTab(tabId);
-        return {
-          ok: false,
-          needsHuman: true,
-          tabId,
-          message: 'Tab Subaccount đang ở màn đăng nhập — hãy đăng nhập tài khoản phụ, app sẽ tự động vào danh sách shop (/portal/shop).'
-        };
+        const afterAcctUrl = wc.getURL();
+        const afterAcctAlert = classifyShopeeTabAlert(afterAcctUrl);
+        if (afterAcctAlert === 'verify') {
+          return await handleVerifyGate(afterAcctUrl);
+        }
+        const loginAfterAcct = await execPageFn(wc, pageIsLoginForm).catch(() => false);
+        if (afterAcctAlert === 'login' || loginAfterAcct) {
+          const loginRes = await handleLoginGate();
+          if (loginRes) return loginRes;
+          if (isBanhangUrl(wc.getURL())) {
+            return ensureShopPickerAfterSso(deps, profile, tabId, signal, opts);
+          }
+          await ensureTrustedDebugger(wc);
+        }
       }
     }
 
@@ -547,24 +699,19 @@ export async function gotoSellerCentreFromSubaccount(
       if (wc.isDestroyed() || !deps.tabManager.getTab(tabId)) {
         return { ok: false, tabId, message: 'Tab trình duyệt đã đóng.' };
       }
-      const alert = classifyShopeeTabAlert(wc.getURL());
+      const curStepBUrl = wc.getURL();
+      const alert = classifyShopeeTabAlert(curStepBUrl);
       if (alert === 'verify') {
-        deps.tabManager.activateTab(tabId);
-        return {
-          ok: false,
-          needsHuman: true,
-          tabId,
-          message: 'Phát hiện trang xác minh (/verify) — đã chuyển tab để bạn hoàn tất trực tiếp.'
-        };
+        return await handleVerifyGate(curStepBUrl);
       }
       if (alert === 'login' || (await execPageFn(wc, pageIsLoginForm).catch(() => false))) {
-        deps.tabManager.activateTab(tabId);
-        return {
-          ok: false,
-          needsHuman: true,
-          tabId,
-          message: 'Tab Subaccount đang ở màn đăng nhập — hãy đăng nhập tài khoản phụ, app sẽ tự động vào danh sách shop (/portal/shop).'
-        };
+        const loginRes = await handleLoginGate();
+        if (loginRes) return loginRes;
+        if (isBanhangUrl(wc.getURL())) {
+          return ensureShopPickerAfterSso(deps, profile, tabId, signal, opts);
+        }
+        await ensureTrustedDebugger(wc);
+        continue;
       }
 
       target = await execPageFn(wc, pageLocateByText, [ssoSelectors, ssoRegex], true);

@@ -11,6 +11,7 @@ export type ProductManSubTab =
   | 'multiUpload'
   | 'attachVideo'
   | 'liveVideoUpload'
+  | 'priceAuction'
   | 'settings';
 
 export type PmDataSource = 'local' | 'hub';

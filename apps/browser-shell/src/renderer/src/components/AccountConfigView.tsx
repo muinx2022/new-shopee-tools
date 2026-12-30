@@ -1304,28 +1304,26 @@ export function AccountConfigView({
             </div>
 
             <div className="mkt-cfg-grid">
-              {loginType === 'subaccount' && (
-                <div className="field">
-                  <label>Mật khẩu Shopee</label>
-                  <div className="acc-secret-field">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      className="input mono"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Nhập mật khẩu (tùy chọn)"
-                      autoComplete="off"
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => setShowPassword((v) => !v)}
-                    >
-                      {showPassword ? 'Ẩn' : 'Hiện'}
-                    </button>
-                  </div>
+              <div className="field">
+                <label>Mật khẩu Shopee</label>
+                <div className="acc-secret-field">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    className="input mono"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Để trống sẽ bỏ qua tự động đăng nhập khi cần đăng nhập lại"
+                    autoComplete="off"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => setShowPassword((v) => !v)}
+                  >
+                    {showPassword ? 'Ẩn' : 'Hiện'}
+                  </button>
                 </div>
-              )}
+              </div>
               <div className="field">
                 <label>Số điện thoại</label>
                 <input
@@ -1337,39 +1335,37 @@ export function AccountConfigView({
               </div>
             </div>
 
-            {loginType === 'subaccount' && (
-              <div className="mkt-cfg-grid">
-                <div className="field">
-                  <label>Email xác minh</label>
+            <div className="mkt-cfg-grid">
+              <div className="field">
+                <label>Email lấy mã xác nhận</label>
+                <input
+                  className="input mono"
+                  value={verifyEmail}
+                  onChange={(e) => setVerifyEmail(e.target.value)}
+                  placeholder="VD: verify@hotmail.com / outlook.com"
+                />
+              </div>
+              <div className="field">
+                <label>Mật khẩu email lấy mã xác nhận</label>
+                <div className="acc-secret-field">
                   <input
+                    type={showVerifyEmailPassword ? 'text' : 'password'}
                     className="input mono"
-                    value={verifyEmail}
-                    onChange={(e) => setVerifyEmail(e.target.value)}
-                    placeholder="VD: verify@outlook.com"
+                    value={verifyEmailPassword}
+                    onChange={(e) => setVerifyEmailPassword(e.target.value)}
+                    placeholder="Mật khẩu hộp thư lấy mã xác nhận"
+                    autoComplete="off"
                   />
-                </div>
-                <div className="field">
-                  <label>Mật khẩu email xác minh</label>
-                  <div className="acc-secret-field">
-                    <input
-                      type={showVerifyEmailPassword ? 'text' : 'password'}
-                      className="input mono"
-                      value={verifyEmailPassword}
-                      onChange={(e) => setVerifyEmailPassword(e.target.value)}
-                      placeholder="Mật khẩu hộp thư xác minh"
-                      autoComplete="off"
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => setShowVerifyEmailPassword((v) => !v)}
-                    >
-                      {showVerifyEmailPassword ? 'Ẩn' : 'Hiện'}
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => setShowVerifyEmailPassword((v) => !v)}
+                  >
+                    {showVerifyEmailPassword ? 'Ẩn' : 'Hiện'}
+                  </button>
                 </div>
               </div>
-            )}
+            </div>
 
             <div className="field">
               <label>Proxy URL (tuỳ chọn, vd: http://user:pass@ip:port)</label>

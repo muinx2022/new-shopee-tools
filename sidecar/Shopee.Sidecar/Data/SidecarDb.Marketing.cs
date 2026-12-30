@@ -11,6 +11,7 @@ public sealed partial class SidecarDb
     public const string SettingKeyMktRestMinSeconds = "mkt.restMinSeconds";
     public const string SettingKeyMktRestMaxSeconds = "mkt.restMaxSeconds";
     public const string SettingKeyMktAutoScheduleEnabled = "mkt.autoScheduleEnabled";
+    public const string SettingKeyMktAutoScheduleProfileIds = "mkt.autoScheduleProfileIds";
 
     private static void InitMarketingSchema(SqliteConnection conn)
     {
@@ -171,6 +172,33 @@ public sealed partial class SidecarDb
         cmd.ExecuteNonQuery();
     }
 
+    private static List<long> ParseProfileIdsJson(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return [];
+        }
+
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<List<long>>(raw);
+            if (parsed is null || parsed.Count == 0)
+            {
+                return [];
+            }
+
+            return parsed
+                .Where(id => id > 0)
+                .Distinct()
+                .OrderBy(id => id)
+                .ToList();
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
     public MktGlobalSettingsDto GetMarketingSettings()
     {
         using var conn = OpenConnection();
@@ -178,6 +206,7 @@ public sealed partial class SidecarDb
         var restMinRaw = GetAppSettingCore(conn, null, SettingKeyMktRestMinSeconds);
         var restMaxRaw = GetAppSettingCore(conn, null, SettingKeyMktRestMaxSeconds);
         var autoRaw = GetAppSettingCore(conn, null, SettingKeyMktAutoScheduleEnabled);
+        var autoProfileIds = ParseProfileIdsJson(GetAppSettingCore(conn, null, SettingKeyMktAutoScheduleProfileIds));
 
         var parallel = int.TryParse(parallelRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var p)
             ? Math.Clamp(p, 1, 4)
@@ -188,14 +217,15 @@ public sealed partial class SidecarDb
         var restMax = int.TryParse(restMaxRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var maxS)
             ? Math.Max(restMin, maxS)
             : Math.Max(restMin, 300);
-        var autoEnabled = !string.Equals(autoRaw, "0", StringComparison.Ordinal)
-                          && !string.Equals(autoRaw, "false", StringComparison.OrdinalIgnoreCase);
+        var autoEnabled = string.Equals(autoRaw, "1", StringComparison.Ordinal)
+                          || string.Equals(autoRaw, "true", StringComparison.OrdinalIgnoreCase);
 
         return new MktGlobalSettingsDto(
             ParallelCount: parallel,
             RestMinSeconds: restMin,
             RestMaxSeconds: restMax,
-            AutoScheduleEnabled: autoEnabled);
+            AutoScheduleEnabled: autoEnabled,
+            AutoScheduleProfileIds: autoProfileIds);
     }
 
     public MktGlobalSettingsDto SaveMarketingSettings(MktGlobalSettingsDto input)
@@ -214,9 +244,31 @@ public sealed partial class SidecarDb
         SetAppSettingCore(conn, tx, SettingKeyMktRestMinSeconds, restMin.ToString(CultureInfo.InvariantCulture), now);
         SetAppSettingCore(conn, tx, SettingKeyMktRestMaxSeconds, restMax.ToString(CultureInfo.InvariantCulture), now);
         SetAppSettingCore(conn, tx, SettingKeyMktAutoScheduleEnabled, autoEnabled ? "1" : "0", now);
+
+        List<long> effectiveProfileIds;
+        if (input.AutoScheduleProfileIds is not null)
+        {
+            effectiveProfileIds = input.AutoScheduleProfileIds
+                .Where(id => id > 0)
+                .Distinct()
+                .OrderBy(id => id)
+                .ToList();
+            SetAppSettingCore(
+                conn,
+                tx,
+                SettingKeyMktAutoScheduleProfileIds,
+                JsonSerializer.Serialize(effectiveProfileIds),
+                now);
+        }
+        else
+        {
+            effectiveProfileIds = ParseProfileIdsJson(
+                GetAppSettingCore(conn, tx, SettingKeyMktAutoScheduleProfileIds));
+        }
+
         tx.Commit();
 
-        return new MktGlobalSettingsDto(parallel, restMin, restMax, autoEnabled);
+        return new MktGlobalSettingsDto(parallel, restMin, restMax, autoEnabled, effectiveProfileIds);
     }
 
     // ── Marketing profiles & import ───────────────────────────────────────────

@@ -14,6 +14,7 @@ import type {
 } from '@new-shopee-tools/shared-contracts';
 import {
   loadMarketingVendorModules,
+  resolveProgramsForProfile,
   runMarketingFlow,
   sortProgramsByPriority,
   type MarketingFlowDeps,
@@ -710,5 +711,218 @@ describe('runMarketingFlow', () => {
     expect(finalized.every((f) => f.isAutoRun === true)).toBe(true);
     expect(finalized.every((f) => f.loi === null)).toBe(true);
     expect(status.completedShops).toBe(1);
+  });
+
+  it('calls onProfileNeedsHuman with login when ensurePickerAndReadShops returns needsHuman', async () => {
+    const onProfileNeedsHuman = vi.fn();
+    const vendor = makeMockVendor({});
+    const { deps } = createBaseDeps({
+      vendorModules: vendor,
+      onProfileNeedsHuman,
+      ensurePickerAndReadShops: vi.fn(async () => ({
+        ok: false,
+        needsHuman: true,
+        message: 'Cần đăng nhập'
+      }))
+    });
+
+    await runMarketingFlow({ profileIds: [10], programs: ['km'], manual: false }, deps);
+
+    expect(onProfileNeedsHuman).toHaveBeenCalledTimes(1);
+    expect(onProfileNeedsHuman).toHaveBeenCalledWith(10, 'login');
+  });
+
+  it('calls onProfileNeedsHuman with verify when openShopTab returns needsHuman', async () => {
+    const onProfileNeedsHuman = vi.fn();
+    const vendor = makeMockVendor({});
+    const { deps } = createBaseDeps({
+      vendorModules: vendor,
+      onProfileNeedsHuman,
+      openShopTab: vi.fn(async () => ({
+        ok: false,
+        needsHuman: true,
+        message: 'Phát hiện CAPTCHA'
+      }))
+    });
+
+    await runMarketingFlow({ profileIds: [10], programs: ['km'], manual: false }, deps);
+
+    expect(onProfileNeedsHuman).toHaveBeenCalledTimes(1);
+    expect(onProfileNeedsHuman).toHaveBeenCalledWith(10, 'verify');
+  });
+
+  it('calls onProfileNeedsHuman with verify when vendor emits action captcha', async () => {
+    const onProfileNeedsHuman = vi.fn();
+    const vendor = makeMockVendor({
+      onKm: async ({ send }, _ts, token) => {
+        send({ action: 'captcha', message: 'https://banhang.shopee.vn/verify/traffic/error' });
+        send({
+          action: 'pageData',
+          kind: 'kmKetQua',
+          token,
+          data: JSON.stringify({ daTao: false, captcha: true })
+        });
+      }
+    });
+    const { deps } = createBaseDeps({
+      vendorModules: vendor,
+      onProfileNeedsHuman
+    });
+
+    await runMarketingFlow({ profileIds: [10], programs: ['km'], manual: false }, deps);
+
+    expect(onProfileNeedsHuman).toHaveBeenCalledTimes(1);
+    expect(onProfileNeedsHuman).toHaveBeenCalledWith(10, 'verify');
+  });
+
+  it('calls onProfileNeedsHuman with abort reason when profile is aborted for login or verify', async () => {
+    // Case 1: login abort after ensurePickerAndReadShops
+    const onLogin = vi.fn();
+    const abortLogin = new AbortController();
+    const vendor1 = makeMockVendor({});
+    const { deps: deps1 } = createBaseDeps({
+      vendorModules: vendor1,
+      onProfileNeedsHuman: onLogin,
+      getProfileSignal: () => abortLogin.signal,
+      getProfileAbortReason: () => 'login',
+      ensurePickerAndReadShops: vi.fn(async () => {
+        abortLogin.abort();
+        return { ok: false, message: 'Aborted' };
+      })
+    });
+    await runMarketingFlow({ profileIds: [10], programs: ['km'], manual: false }, deps1);
+    expect(onLogin).toHaveBeenCalledTimes(1);
+    expect(onLogin).toHaveBeenCalledWith(10, 'login');
+
+    // Case 2: verify abort after openShopTab
+    const onVerify = vi.fn();
+    const abortVerify = new AbortController();
+    const vendor2 = makeMockVendor({});
+    const { deps: deps2 } = createBaseDeps({
+      vendorModules: vendor2,
+      onProfileNeedsHuman: onVerify,
+      getProfileSignal: () => abortVerify.signal,
+      getProfileAbortReason: () => 'verify',
+      openShopTab: vi.fn(async () => {
+        abortVerify.abort();
+        return { ok: false, message: 'Aborted' };
+      })
+    });
+    await runMarketingFlow({ profileIds: [10], programs: ['km'], manual: false }, deps2);
+    expect(onVerify).toHaveBeenCalledTimes(1);
+    expect(onVerify).toHaveBeenCalledWith(10, 'verify');
+  });
+
+  it('supports programsByProfile per account, skips empty profiles, and falls back to input.programs', async () => {
+    const profileA = makeProfile({ profileId: 10, name: 'Acc A', subaccountUser: 'sub_a' });
+    const profileB = makeProfile({ profileId: 20, name: 'Acc B', subaccountUser: 'sub_b' });
+    const profileC = makeProfile({ profileId: 30, name: 'Acc C', subaccountUser: 'sub_c' });
+    const profileD = makeProfile({ profileId: 40, name: 'Acc D', subaccountUser: 'sub_d' });
+
+    expect(
+      resolveProgramsForProfile(
+        {
+          profileIds: [10, 20, 30, 40],
+          programs: ['combo'],
+          programsByProfile: {
+            10: ['combo', 'km'],
+            20: ['flash'],
+            30: []
+          },
+          manual: true
+        },
+        40
+      )
+    ).toEqual(['combo']);
+
+    const executed: string[] = [];
+    const openedPickers: number[] = [];
+    const vendor = makeMockVendor({
+      onFlash: async ({ send }, _ts, token) => {
+        executed.push('flash');
+        send({
+          action: 'pageData',
+          kind: 'flashKetQua',
+          token,
+          data: JSON.stringify({ daTao: true, soSanPham: 1, soKhungDaTao: 1 })
+        });
+      },
+      onKm: async ({ send }, _ts, token) => {
+        executed.push('km');
+        send({
+          action: 'pageData',
+          kind: 'kmKetQua',
+          token,
+          data: JSON.stringify({ daTao: true, soSanPham: 1 })
+        });
+      },
+      onCombo: async ({ send }, _ts, token) => {
+        executed.push('combo');
+        send({
+          action: 'pageData',
+          kind: 'kmKetQua',
+          token,
+          data: JSON.stringify({ daTao: true, soSanPham: 1 })
+        });
+      }
+    });
+
+    const { deps, finalized } = createBaseDeps({
+      vendorModules: vendor,
+      ensurePickerAndReadShops: vi.fn(async (profile) => {
+        openedPickers.push(profile.profileId);
+        return {
+          ok: true,
+          message: 'OK',
+          shops: [{ rowKey: `${profile.profileId}1`, shopId: profile.profileId * 100 + 1, shopName: `Shop ${profile.profileId}`, shopLogin: `shop${profile.profileId}` }]
+        };
+      })
+    });
+    (deps.sidecar.mktListProfiles as ReturnType<typeof vi.fn>).mockResolvedValue([
+      profileA,
+      profileB,
+      profileC,
+      profileD
+    ]);
+    (deps.sidecar.mktBuildProgramPlan as ReturnType<typeof vi.fn>).mockImplementation(async (req) => ({
+      ok: true,
+      error: null,
+      profileId: req.profileId,
+      loai: req.loai,
+      loaiName: req.loai === 2 ? 'Flash Sale' : req.loai === 0 ? 'KM' : 'Combo',
+      dayKey: '2026-12-24',
+      ngayDichFlash: '2026-12-25',
+      hanChotIso: null,
+      moTa: 'Test plan',
+      totalShops: 1,
+      skippedDoneCount: 0,
+      skippedDoneShopKeys: [],
+      flashSoShopTungThay: req.loai === 2 ? 1 : 0,
+      shops: [{ shopKey: `s-${req.profileId}`, shopName: `Shop ${req.profileId}`, shopLogin: `shop${req.profileId}`, shopId: req.profileId * 100 + 1, rowKey: `${req.profileId}1`, thamSo: {} }]
+    }));
+
+    const status = await runMarketingFlow(
+      {
+        profileIds: [10, 20, 30, 40],
+        programs: ['combo'],
+        programsByProfile: {
+          10: ['combo', 'km'],
+          20: ['flash'],
+          30: []
+        },
+        manual: true
+      },
+      deps
+    );
+
+    expect(status.ok).toBe(true);
+    expect(openedPickers).toEqual([10, 20, 40]);
+    expect(finalized.map((f) => [f.profileId, f.loai])).toEqual([
+      [10, 0],
+      [10, 1],
+      [20, 2],
+      [40, 1]
+    ]);
+    expect(executed).toEqual(['km', 'combo', 'flash', 'combo']);
   });
 });

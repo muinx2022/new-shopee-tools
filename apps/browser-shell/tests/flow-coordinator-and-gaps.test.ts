@@ -399,6 +399,42 @@ describe('FlowCoordinator (Stage 6 multi-lane)', () => {
     expect(v.handle.signal.aborted).toBe(false);
   });
 
+  it('supports xem_price_auction slot isolation, profile/subaccount conflicts, and targeted abortLane', () => {
+    const fc = new FlowCoordinator();
+    const lv = fc.tryStart({
+      lane: 'xem_live_video',
+      action: 'productMan:startLiveVideoUpload',
+      profileIds: [7],
+      subaccountUsers: ['livevid@shop.vn']
+    });
+    const pa = fc.tryStart({
+      lane: 'xem_price_auction',
+      action: 'productMan:startPriceAuction',
+      profileIds: [8],
+      subaccountUsers: ['  Auction@Shop.VN ']
+    });
+
+    expect(lv.ok && pa.ok).toBe(true);
+    if (!lv.ok || !pa.ok) return;
+
+    expect(fc.getBusyProfileIdsByModule().xem).toEqual([7, 8]);
+    expect(
+      fc.isSubaccountBusyInSlots(
+        ['xem', 'xem_upload', 'xem_video', 'xem_live_video', 'xem_price_auction'],
+        'auction@shop.vn'
+      )
+    ).toBe(true);
+
+    // Same profileId or subaccount blocked in sibling seller slots
+    expect(fc.tryStart({ lane: 'xem', action: 'dup', profileIds: [8] }).ok).toBe(false);
+    expect(fc.tryStart({ lane: 'marketing', action: 'dupSub', profileIds: [99], subaccountUsers: ['AUCTION@SHOP.VN'] }).ok).toBe(false);
+
+    // abortLane('xem_price_auction') only aborts xem_price_auction
+    expect(fc.abortLane('xem_price_auction')).toBe(true);
+    expect(pa.handle.signal.aborted).toBe(true);
+    expect(lv.handle.signal.aborted).toBe(false);
+  });
+
   it('supports per-profile abort in multi-profile orders lane without aborting siblings until last profile aborts', () => {
     const fc = new FlowCoordinator();
     const started = fc.tryStart({

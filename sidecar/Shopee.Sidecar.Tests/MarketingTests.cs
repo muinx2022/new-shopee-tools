@@ -367,17 +367,23 @@ public sealed class MarketingTests : IDisposable
             new PickerShopInput("rk2", "Beta Shop", "beta_shop"),
         ], complete: true);
 
-        // 1 & 2. Settings (clamping check)
+        // 1 & 2. Settings (defaults off + empty profile allowlist, then clamping check)
+        var sDefault = await CallRpcAsync(dispatcher, "mkt.getSettings");
+        Assert.False(sDefault.GetProperty("autoScheduleEnabled").GetBoolean());
+        Assert.Equal(0, sDefault.GetProperty("autoScheduleProfileIds").GetArrayLength());
+
         var sSaved = await CallRpcAsync(dispatcher, "mkt.saveSettings", new
         {
             parallelCount = 9,
             restMinSeconds = 200,
             restMaxSeconds = 100,
             autoScheduleEnabled = true,
+            autoScheduleProfileIds = Array.Empty<long>(),
         });
         Assert.Equal(4, sSaved.GetProperty("parallelCount").GetInt32());
         Assert.Equal(200, sSaved.GetProperty("restMinSeconds").GetInt32());
         Assert.Equal(200, sSaved.GetProperty("restMaxSeconds").GetInt32());
+        Assert.Equal(0, sSaved.GetProperty("autoScheduleProfileIds").GetArrayLength());
         var sGet = await CallRpcAsync(dispatcher, "mkt.getSettings");
         Assert.Equal(4, sGet.GetProperty("parallelCount").GetInt32());
 
@@ -499,8 +505,19 @@ public sealed class MarketingTests : IDisposable
         Assert.True(finKm.GetProperty("milestoneRecorded").GetBoolean());
         Assert.True(finKm.GetProperty("progressCleared").GetBoolean());
 
-        // 13. Check due schedules even when MachineCode is empty
+        // 13. Empty allowlist yields 0 items; ticking profileId enables due schedules even when MachineCode is empty
         _db.SaveHubConfig(new HubConfigSaveInput("https://hub.example.test", "tok", false, "", false));
+        var dueUnticked = await CallRpcAsync(dispatcher, "mkt.checkDueSchedules", new { claimAttempt = false, includePlan = false });
+        Assert.Equal(0, dueUnticked.GetProperty("items").GetArrayLength());
+
+        await CallRpcAsync(dispatcher, "mkt.saveSettings", new
+        {
+            parallelCount = 4,
+            restMinSeconds = 200,
+            restMaxSeconds = 200,
+            autoScheduleEnabled = true,
+            autoScheduleProfileIds = new[] { profileId },
+        });
         var dueNoMachine = await CallRpcAsync(dispatcher, "mkt.checkDueSchedules", new { claimAttempt = false, includePlan = false });
         Assert.Equal(string.Empty, dueNoMachine.GetProperty("machineCode").GetString());
         Assert.Equal(2, dueNoMachine.GetProperty("items").GetArrayLength());
@@ -851,7 +868,12 @@ public sealed class MarketingTests : IDisposable
         var p2 = _db.SaveProfile(new ProfileSaveInput(null, "P2", "xem", "subaccount", "p2@sub"));
         _db.UpsertShopsFromPicker(p1.Id, [new PickerShopInput("s1", "Shop 1", "shop_1")], complete: true);
         _db.UpsertShopsFromPicker(p2.Id, [new PickerShopInput("s2", "Shop 2", "shop_2")], complete: true);
-        _db.SaveMarketingSettings(new MktGlobalSettingsDto(ParallelCount: 1, RestMinSeconds: 0, RestMaxSeconds: 0, AutoScheduleEnabled: true));
+        _db.SaveMarketingSettings(new MktGlobalSettingsDto(
+            ParallelCount: 1,
+            RestMinSeconds: 0,
+            RestMaxSeconds: 0,
+            AutoScheduleEnabled: true,
+            AutoScheduleProfileIds: [p1.Id, p2.Id]));
 
         // P1 has invalid Flash (0% discount) + valid KM + valid Combo.
         _db.SaveMarketingConfig(KmConfig.MacDinh(p1.Id) with
@@ -943,5 +965,156 @@ public sealed class MarketingTests : IDisposable
         });
         Assert.True(finalize.GetProperty("ok").GetBoolean());
         Assert.Equal(finish.AddMinutes(35), _db.GetMarketingConfig(prof.Id).LanThuTuDong);
+    }
+
+    [Fact]
+    public void CheckDueSchedules_RequiresBothAutoScheduleEnabledAndTickedProfile()
+    {
+        var now = new DateTime(2026, 12, 25, 11, 30, 0);
+        var p1 = _db.SaveProfile(new ProfileSaveInput(null, "Tick1", "xem", "subaccount", "tick1@sub"));
+        var p2 = _db.SaveProfile(new ProfileSaveInput(null, "Tick2", "xem", "subaccount", "tick2@sub"));
+        _db.UpsertShopsFromPicker(p1.Id, [new PickerShopInput("s1", "Shop 1", "shop_1")], complete: true);
+        _db.UpsertShopsFromPicker(p2.Id, [new PickerShopInput("s2", "Shop 2", "shop_2")], complete: true);
+
+        _db.SaveMarketingConfig(KmConfig.MacDinh(p1.Id) with { TuDong = true, GioBatDau = "10:00" });
+        _db.SaveMarketingConfig(KmConfig.MacDinh(p2.Id) with { TuDong = true, GioBatDau = "10:00" });
+
+        var mgr = new MarketingSidecarManager(_db, new HubSyncClient(), () => now);
+
+        // (a) Default settings: AutoScheduleEnabled=false and AutoScheduleProfileIds=[] -> 0 items.
+        var defaultSettings = _db.GetMarketingSettings();
+        Assert.False(defaultSettings.AutoScheduleEnabled);
+        Assert.Empty(defaultSettings.AutoScheduleProfileIds!);
+        var resDefault = mgr.CheckDueSchedules(new MktCheckDueSchedulesRequest(NowLocal: now, IncludePlan: false));
+        Assert.False(resDefault.AutoScheduleEnabled);
+        Assert.Empty(resDefault.Items);
+
+        // (b) AutoScheduleEnabled=true + empty allowlist -> 0 items.
+        _db.SaveMarketingSettings(new MktGlobalSettingsDto(AutoScheduleEnabled: true, AutoScheduleProfileIds: []));
+        var resEmpty = mgr.CheckDueSchedules(new MktCheckDueSchedulesRequest(NowLocal: now, IncludePlan: false));
+        Assert.True(resEmpty.AutoScheduleEnabled);
+        Assert.Empty(resEmpty.Items);
+
+        // (c) AutoScheduleEnabled=true + [p1.Id] (with normalization) -> only p1 returned, p2 skipped.
+        var saved = _db.SaveMarketingSettings(new MktGlobalSettingsDto(
+            ParallelCount: 2,
+            AutoScheduleEnabled: true,
+            AutoScheduleProfileIds: [p1.Id, p1.Id, 0, -5]));
+        Assert.Equal([p1.Id], saved.AutoScheduleProfileIds);
+        var resP1 = mgr.CheckDueSchedules(new MktCheckDueSchedulesRequest(NowLocal: now, IncludePlan: false));
+        Assert.Single(resP1.Items);
+        Assert.Equal(p1.Id, resP1.Items[0].ProfileId);
+
+        // (d) Saving with AutoScheduleProfileIds=null preserves existing list; [] clears it.
+        var preserved = _db.SaveMarketingSettings(new MktGlobalSettingsDto(
+            ParallelCount: 3,
+            AutoScheduleEnabled: true,
+            AutoScheduleProfileIds: null));
+        Assert.Equal([p1.Id], preserved.AutoScheduleProfileIds);
+
+        var cleared = _db.SaveMarketingSettings(new MktGlobalSettingsDto(
+            ParallelCount: 3,
+            AutoScheduleEnabled: true,
+            AutoScheduleProfileIds: []));
+        Assert.Empty(cleared.AutoScheduleProfileIds!);
+    }
+
+    [Fact]
+    public async Task SyncHubProfiles_DoesNotAutoEnableSchedulesForForeignOrNewProfiles()
+    {
+        var dispatcher = CreateDispatcher();
+        _db.SaveHubConfig(new HubConfigSaveInput("https://hub.example.test", "tok", false, "MACHINE-A", false));
+
+        var existing = _db.SaveProfile(new ProfileSaveInput(null, "Existing Foreign", "orders", "subaccount", "existing@sub"));
+        _db.SaveMarketingConfig(KmConfig.MacDinh(existing.Id) with
+        {
+            TuDong = false,
+            ComboBat = false,
+            FlashBat = false,
+            PhanTram = 5,
+            CfgUpdatedAt = KmMocThoiGian.VeMay(_nowUtc.AddMinutes(-10)),
+        });
+
+        var remoteLastRun = _nowUtc.AddHours(-3);
+        _handler.OnSend = req =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri?.AbsolutePath == HubRoutes.KmProfiles)
+            {
+                var remote = new[]
+                {
+                    new KmProfileItemDto
+                    {
+                        Login = "new_other_pc@sub",
+                        OwnerMachine = "MACHINE-B",
+                        TuDong = true,
+                        ComboBat = true,
+                        FlashBat = true,
+                        PhanTram = 13,
+                        LanChayCuoi = remoteLastRun,
+                        CfgUpdatedAt = _nowUtc.AddMinutes(5),
+                    },
+                    new KmProfileItemDto
+                    {
+                        Login = "new_empty_owner@sub",
+                        OwnerMachine = "",
+                        TuDong = true,
+                        ComboBat = true,
+                        FlashBat = true,
+                        PhanTram = 11,
+                        LanChayCuoi = remoteLastRun,
+                        CfgUpdatedAt = _nowUtc.AddMinutes(5),
+                    },
+                    new KmProfileItemDto
+                    {
+                        Login = "existing@sub",
+                        OwnerMachine = "MACHINE-B",
+                        TuDong = true,
+                        ComboBat = true,
+                        FlashBat = true,
+                        PhanTram = 17,
+                        CfgUpdatedAt = _nowUtc.AddMinutes(5),
+                    },
+                };
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(remote, SidecarJson.HubJsonOptions), Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Post && req.RequestUri?.AbsolutePath == HubRoutes.KmProfiles)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"hoSoDaGop":[]}""", Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        var syncRes = await CallRpcAsync(dispatcher, "mkt.syncHubProfiles");
+        Assert.True(syncRes.GetProperty("ok").GetBoolean());
+
+        var otherProf = Assert.Single(_db.ListProfiles(), p => p.SubaccountUser == "new_other_pc@sub");
+        var otherCfg = _db.GetMarketingConfig(otherProf.Id);
+        Assert.False(otherCfg.TuDong);
+        Assert.False(otherCfg.ComboBat);
+        Assert.False(otherCfg.FlashBat);
+        Assert.Equal(13, otherCfg.PhanTram);
+        Assert.Equal(KmMocThoiGian.VeMay(remoteLastRun), otherCfg.LanChayCuoi);
+
+        var emptyOwnerProf = Assert.Single(_db.ListProfiles(), p => p.SubaccountUser == "new_empty_owner@sub");
+        var emptyOwnerCfg = _db.GetMarketingConfig(emptyOwnerProf.Id);
+        Assert.False(emptyOwnerCfg.TuDong);
+        Assert.False(emptyOwnerCfg.ComboBat);
+        Assert.False(emptyOwnerCfg.FlashBat);
+        Assert.Equal(11, emptyOwnerCfg.PhanTram);
+        Assert.Equal(KmMocThoiGian.VeMay(remoteLastRun), emptyOwnerCfg.LanChayCuoi);
+
+        var existingCfg = _db.GetMarketingConfig(existing.Id);
+        Assert.False(existingCfg.TuDong);
+        Assert.False(existingCfg.ComboBat);
+        Assert.False(existingCfg.FlashBat);
+        Assert.Equal(17, existingCfg.PhanTram);
     }
 }
