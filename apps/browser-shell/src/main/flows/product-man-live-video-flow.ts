@@ -1277,63 +1277,80 @@ export async function runLiveVideoUploadForShop(
         }
       }
 
-      // Bước 5a: Thêm sản phẩm TRƯỚC để lấy tên SP đầu tiên
-      shopProgress.stepLabel = `Đợt ${curBatchIdx}/${batches.length} · Gắn SP ${file.code}`;
-      emit(
-        `[${deps.target.label}] (${curVideoIdx}/${validFiles.length}) Tìm & gắn SP mã "${file.code}"…`
-      );
-      const prodRes = await deps.io.selectProductsInModal(
-        file.code,
-        MAX_CREATOR_VIDEO_PRODUCTS,
-        deps.signal
-      );
-      if (checkGuard()) break;
-
-      const selectedProducts = prodRes.ok ? Math.max(0, prodRes.selectedCount) : 0;
-      const firstProductName = prodRes.ok ? prodRes.firstProductName : null;
-      if (selectedProducts > 0) {
-        deps.onLog?.(
-          'info',
-          'live-video',
-          `[${deps.target.label}] ${file.fileName}: đã chọn ${selectedProducts} SP${firstProductName ? ` (đầu tiên: "${trunc(firstProductName, 60)}")` : ''}.`
-        );
-      } else {
-        deps.onLog?.(
-          'warn',
-          'live-video',
-          `[${deps.target.label}] ${file.fileName}: không tìm thấy SP khớp mã "${file.code}"${prodRes.reason ? ` (${prodRes.reason})` : ''} — vẫn tiếp tục với tiêu đề từ Excel.`
-        );
-      }
-
-      // Bước 5b: Ghép & điền Tiêu đề + Hashtag (<= 150 ký tự)
-      const caption = composeCreatorVideoCaption({
-        excelTitle: deps.usingExcel ? (file.excelTitle ?? '') : undefined,
-        firstProductName,
-        defaultTitle: deps.defaultTitle,
-        hashtags: deps.hashtags,
-        useFirstProductNameAsTitle: deps.useFirstProductNameAsTitle,
-        maxLen: MAX_CREATOR_VIDEO_CAPTION_LEN
-      });
-
+      const needsFirstProductForTitle =
+        !deps.usingExcel && Boolean(deps.useFirstProductNameAsTitle);
+      let selectedProducts = 0;
+      let firstProductName: string | null = null;
       let captionUsed = '';
       let note: string | undefined;
-      if (caption) {
-        shopProgress.stepLabel = `Đợt ${curBatchIdx}/${batches.length} · Điền tiêu đề ${file.code}`;
+
+      const runSelectProducts = async (): Promise<boolean> => {
+        shopProgress.stepLabel = `Đợt ${curBatchIdx}/${batches.length} · Gắn SP ${file.code}`;
         emit(
-          `[${deps.target.label}] (${curVideoIdx}/${validFiles.length}) Điền tiêu đề (${caption.length}/${MAX_CREATOR_VIDEO_CAPTION_LEN} ký tự)…`
+          `[${deps.target.label}] (${curVideoIdx}/${validFiles.length}) Tìm & gắn SP mã "${file.code}"…`
         );
-        const capRes = await deps.io.fillCaption(caption, deps.signal);
-        if (checkGuard()) break;
-        if (capRes.ok) {
-          captionUsed = capRes.captionApplied || caption;
+        const prodRes = await deps.io.selectProductsInModal(
+          file.code,
+          MAX_CREATOR_VIDEO_PRODUCTS,
+          deps.signal
+        );
+        if (checkGuard()) return false;
+
+        selectedProducts = prodRes.ok ? Math.max(0, prodRes.selectedCount) : 0;
+        firstProductName = prodRes.ok ? prodRes.firstProductName : null;
+        if (selectedProducts > 0) {
+          deps.onLog?.(
+            'info',
+            'live-video',
+            `[${deps.target.label}] ${file.fileName}: đã chọn ${selectedProducts} SP${firstProductName ? ` (đầu tiên: "${trunc(firstProductName, 60)}")` : ''}.`
+          );
         } else {
-          note = capRes.reason || 'Không điền được tiêu đề';
           deps.onLog?.(
             'warn',
             'live-video',
-            `[${deps.target.label}] ${file.fileName}: ${note}`
+            `[${deps.target.label}] ${file.fileName}: không tìm thấy SP khớp mã "${file.code}"${prodRes.reason ? ` (${prodRes.reason})` : ''} — vẫn tiếp tục với tiêu đề từ Excel.`
           );
         }
+        return true;
+      };
+
+      const runFillCaption = async (): Promise<boolean> => {
+        const caption = composeCreatorVideoCaption({
+          excelTitle: deps.usingExcel ? (file.excelTitle ?? '') : undefined,
+          firstProductName,
+          defaultTitle: deps.defaultTitle,
+          hashtags: deps.hashtags,
+          useFirstProductNameAsTitle: deps.useFirstProductNameAsTitle,
+          maxLen: MAX_CREATOR_VIDEO_CAPTION_LEN
+        });
+
+        if (caption) {
+          shopProgress.stepLabel = `Đợt ${curBatchIdx}/${batches.length} · Điền tiêu đề ${file.code}`;
+          emit(
+            `[${deps.target.label}] (${curVideoIdx}/${validFiles.length}) Điền tiêu đề (${caption.length}/${MAX_CREATOR_VIDEO_CAPTION_LEN} ký tự)…`
+          );
+          const capRes = await deps.io.fillCaption(caption, deps.signal);
+          if (checkGuard()) return false;
+          if (capRes.ok) {
+            captionUsed = capRes.captionApplied || caption;
+          } else {
+            note = capRes.reason || 'Không điền được tiêu đề';
+            deps.onLog?.(
+              'warn',
+              'live-video',
+              `[${deps.target.label}] ${file.fileName}: ${note}`
+            );
+          }
+        }
+        return true;
+      };
+
+      if (needsFirstProductForTitle) {
+        if (!(await runSelectProducts())) break;
+        if (!(await runFillCaption())) break;
+      } else {
+        if (!(await runFillCaption())) break;
+        if (!(await runSelectProducts())) break;
       }
 
       // Bước 5c: Nếu multi thì Lưu và quay lại danh sách

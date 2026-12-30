@@ -3253,3 +3253,79 @@ describe('Terms checkbox inspection & saveDetailAndReturnToList', () => {
     expect(clicks).toEqual([{ x: 880, y: 732 }]);
   });
 });
+
+describe('Step 5 ordering (Excel mode: fillCaption before selectProductsInModal)', () => {
+  it('calls fillCaption before selectProductsInModal in both multi and single Excel modes', async () => {
+    const makeOrderedIo = (order: string[]) =>
+      createMockIo({
+        openMultiRowDetail: vi.fn(async (fileName) => {
+          order.push(`open:${fileName}`);
+          return { ok: true };
+        }),
+        fillCaption: vi.fn(async (caption) => {
+          order.push(`caption:${caption}`);
+          return { ok: true, captionApplied: caption };
+        }),
+        selectProductsInModal: vi.fn(async (keyword) => {
+          order.push(`products:${keyword}`);
+          return { ok: true, selectedCount: 2, firstProductName: `IGNORED ${keyword}` };
+        }),
+        saveDetailAndReturnToList: vi.fn(async () => {
+          order.push('save');
+          return { ok: true };
+        }),
+        ensureTermsAccepted: vi.fn(async () => {
+          order.push('terms');
+          return { ok: true, alreadyChecked: false };
+        }),
+        clickPublishAndWait: vi.fn(async (count, mode) => {
+          order.push(`publish:${mode}:${count}`);
+          return { ok: true };
+        })
+      });
+
+    // Multi mode
+    const multiOrder: string[] = [];
+    const multiRes = await runLiveVideoUploadForShop({
+      target: { discoveredShopId: 1, rowKey: 'rk-ord-m', shopId: 1101, label: 'Shop Order Multi' },
+      files: makeFileEntries(2).map((f, idx) => ({ ...f, excelTitle: `Tiêu đề Excel ${idx + 1}` })),
+      usingExcel: true,
+      useFirstProductNameAsTitle: false,
+      autoChainBatches: false,
+      io: makeOrderedIo(multiOrder),
+      timings: { batchPauseMs: 0 }
+    });
+    expect(multiRes.shopProgress.status).toBe('done');
+    expect(multiOrder).toEqual([
+      'open:N0001.mp4',
+      'caption:Tiêu đề Excel 1',
+      'products:N0001',
+      'save',
+      'open:N0002.mp4',
+      'caption:Tiêu đề Excel 2',
+      'products:N0002',
+      'save',
+      'terms',
+      'publish:multi:2'
+    ]);
+
+    // Single mode
+    const singleOrder: string[] = [];
+    const singleRes = await runLiveVideoUploadForShop({
+      target: { discoveredShopId: 2, rowKey: 'rk-ord-s', shopId: 1102, label: 'Shop Order Single' },
+      files: [{ ...makeFileEntries(1)[0], excelTitle: 'Tiêu đề đơn' }],
+      usingExcel: true,
+      useFirstProductNameAsTitle: false,
+      autoChainBatches: false,
+      io: makeOrderedIo(singleOrder),
+      timings: { batchPauseMs: 0 }
+    });
+    expect(singleRes.shopProgress.status).toBe('done');
+    expect(singleOrder).toEqual([
+      'caption:Tiêu đề đơn',
+      'products:N0001',
+      'terms',
+      'publish:single:1'
+    ]);
+  });
+});
